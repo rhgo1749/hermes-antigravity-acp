@@ -52,6 +52,17 @@ def test_allowlisted_ci_and_product_homes_pass():
     assert audit.scan_text("/home/$USER/app") == []
 
 
+def test_clean_room_probe_account_home_passes():
+    # The hosted clean-room integrity scan feeds installed provider configs
+    # through these same rules; they legitimately carry the CI probe
+    # account's own home path (this interaction failed the first PR run).
+    config = (
+        '{"command": "/home/acpcr94/upstream-hermes/.venv/bin/python", '
+        '"home": "/home/acpcr94/hermes-home/plugins/model-providers/antigravity-acp"}'
+    )
+    assert audit.scan_text(config) == []
+
+
 def test_personal_users_path_shape_is_flagged():
     assert audit.scan_text("/Users/" + "operator" + "/Desktop") == ["personal_users_path"]
     assert audit.scan_text("/Users/runner/work/acp") == []

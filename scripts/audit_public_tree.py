@@ -38,13 +38,17 @@ CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The allowlist covers CI/product/placeholder names (safe direction:
     # fewer false positives); known personal names stay in
     # PERSONAL_OPS_TOKENS. Leading-dot components and mid-word slashes
-    # (prose like "candidate/home/runtime") are not usernames.
+    # (prose like "candidate/home/runtime") are not usernames. acpcr94 is
+    # the CI-created clean-room probe account (ci.yml); its own home path
+    # legitimately appears in installed clean-room provider configs, which
+    # the hosted clean-room integrity scan feeds through these rules.
     (
         "personal_home_path",
         re.compile(
             r"(?<![A-Za-z0-9._-])/home/"
             r"(?!(?i:runner|hermes|user|username|example|other|someone|victim|"
-            r"shared|vagrant|ubuntu|admin|dev|test|testing|ci|actions|acpuser)\b)"
+            r"shared|vagrant|ubuntu|admin|dev|test|testing|ci|actions|acpuser|"
+            r"acpcr94)\b)"
             r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
         ),
     ),

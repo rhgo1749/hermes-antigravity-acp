@@ -184,9 +184,9 @@ jobs:
       stages: ${{ steps.attest.outputs.stages }}
     env:
       CLEAN_ROOM_USER: acpcr94
-      CLEAN_ROOM_HOME: /home/acpcr94  # audit-allow: personal_home_path (reason: CI-created clean-room probe account, uid 1002; expires: 2027-11-30)
-      CLEAN_ROOM_HERMES_HOME: /home/acpcr94/hermes-home  # audit-allow: personal_home_path (reason: CI-created clean-room probe account, uid 1002; expires: 2027-11-30)
-      CLEAN_ROOM_UPSTREAM: /home/acpcr94/upstream-hermes  # audit-allow: personal_home_path (reason: CI-created clean-room probe account, uid 1002; expires: 2027-11-30)
+      CLEAN_ROOM_HOME: /home/acpcr94
+      CLEAN_ROOM_HERMES_HOME: /home/acpcr94/hermes-home
+      CLEAN_ROOM_UPSTREAM: /home/acpcr94/upstream-hermes
       ACP_EXPECTED_SHA256: 99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852
       HERMES_CORE_REF: a9ff9799e273f525b82718cdc69fdec71b1dca5a
       CLEAN_ROOM_EVIDENCE_FILE: /tmp/clean-room-evidence.jsonl
