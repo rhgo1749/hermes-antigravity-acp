@@ -105,6 +105,134 @@ def test_corrupt_non_utf8_checkpoint_never_breaks_completion(tmp_path, monkeypat
     assert payload["usage_drop_counters"]["frames_seen"] == 1
 
 
+def test_huge_int_literal_checkpoint_never_breaks_completion(tmp_path, monkeypatch):
+    """Adversarial-review P2-1: CPython's >4300-digit int literal limit raises
+    a plain ValueError from json.loads — NOT a JSONDecodeError — and escaped
+    the read boundary, aborting the completion. Recovery: treat as empty."""
+    monkeypatch.setattr(_CAPTURE, lambda: ("hermes-huge-int-store", ""))
+    state_file = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_bytes(b'{"version":1,"states":{},"x":' + b"9" * 5000 + b"}")
+
+    conv = _make(tmp_path, {"script": [[
+        {"usage": {"used": 77, "size": 1_048_576}},
+        {"text": "huge-int-ok"},
+    ]]})
+    try:
+        result = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
+        assert result["text"] == "huge-int-ok"
+    finally:
+        conv.close()
+
+    entry = _payload()["usage_totals"]["hermes-huge-int-store"]
+    assert entry["summed_tokens"] == 77
+
+
+def test_lone_surrogate_checkpoint_never_breaks_tool_handout(tmp_path, monkeypatch):
+    """Adversarial-review P2-2a: valid ASCII JSON that decodes to a lone
+    surrogate made the ensure_ascii=False dump raise UnicodeEncodeError
+    mid-write, aborting the tool handout. The store now serializes pure ASCII
+    and the unrelated corrupt entry survives untouched."""
+    monkeypatch.setattr(_CAPTURE, lambda: ("hermes-surrogate-store", ""))
+    state_file = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_bytes(
+        b'{"version":1,"states":{},"usage_totals":{"unrelated":{"model":"\\ud800"}}}'
+    )
+
+    conv = _make(tmp_path, {"script": [[
+        {"usage": {"used": 60, "size": 1_048_576}},
+        {"call": {"name": "fetch", "arguments": {"k": "1"}}},
+    ]]})
+    try:
+        result = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
+        assert len(result["tool_calls"]) == 1
+    finally:
+        conv.close()
+
+    payload = _payload()
+    assert payload["usage_totals"]["hermes-surrogate-store"]["summed_tokens"] == 60
+    assert payload["usage_totals"]["unrelated"]["model"] == "\ud800"
+
+
+def test_oversized_counter_write_is_telemetry_loss_not_completion_failure(
+    tmp_path, monkeypatch
+):
+    """Adversarial-review P2-2b: incrementing a stored 4300-digit counter
+    crosses CPython's int->str limit and the dump raises ValueError. The write
+    is skipped non-fatally (corrupt evidence preserved); the completion
+    returns."""
+    monkeypatch.setattr(_CAPTURE, lambda: ("hermes-oversized-counter", ""))
+    state_file = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_bytes(
+        b'{"version":1,"states":{},"usage_drop_counters":{"frames_seen":'
+        + b"9" * 4300 + b"}}",
+    )
+
+    conv = _make(tmp_path, {"script": [[
+        {"usage": {"used": 42, "size": 1_048_576}},
+        {"text": "counter-ok"},
+    ]]})
+    try:
+        result = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
+        assert result["text"] == "counter-ok"
+    finally:
+        conv.close()
+
+    # The failed counter write never replaced the file with a truncated
+    # store: the oversized counter survives verbatim and the totals write
+    # (a separate critical section) still landed.
+    payload = _payload()
+    assert payload["usage_drop_counters"]["frames_seen"] == 10 ** 4300 - 1
+    assert payload["usage_totals"]["hermes-oversized-counter"]["summed_tokens"] == 42
+
+
+def test_absurd_stored_total_meeting_float_delta_never_breaks_completion(
+    tmp_path, monkeypatch
+):
+    """Adversarial-review P2-3: a stored 10**400 int total plus a 0.5 float
+    delta raises OverflowError during accumulation. Isolated as telemetry
+    loss — no magnitude gate is added to legitimate frames."""
+    monkeypatch.setattr(_CAPTURE, lambda: ("hermes-absurd-total", ""))
+    state_file = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    huge = 10 ** 400
+    state_file.write_text(json.dumps({
+        "version": 1,
+        "states": {},
+        "usage_totals": {
+            "hermes-absurd-total": {
+                "schema": "antigravity-acp-usage-totals-v1",
+                "hermes_session_id": "hermes-absurd-total",
+                "model": "m",
+                "summed_tokens": huge,
+                "by_model": {"m": huge},
+                "frames_observed": 1,
+                "first_seen": 1,
+                "last_seen": 1,
+                "native_session_id_hash": "sha256:old",
+                "provenance": "x",
+                "semantics": "unverified_server_semantics",
+            },
+        },
+    }), encoding="utf-8")
+
+    conv = _make(tmp_path, {"script": [[
+        {"usage": {"used": 0.5, "size": 1_048_576}},
+        {"text": "absurd-ok"},
+    ]]})
+    try:
+        result = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
+        assert result["text"] == "absurd-ok"
+    finally:
+        conv.close()
+
+    # The failed accumulation write was skipped: stored total untouched.
+    entry = _payload()["usage_totals"]["hermes-absurd-total"]
+    assert entry["summed_tokens"] == huge
+
+
 def test_turns_accumulate_into_one_entry(tmp_path, monkeypatch):
     """A second turn on the same conversation adds to the SAME entry."""
     monkeypatch.setattr(_CAPTURE, lambda: ("hermes-c-two-turns", ""))

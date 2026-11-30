@@ -20,6 +20,7 @@ the new session.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from dataclasses import asdict, dataclass
@@ -83,13 +84,22 @@ def _decode_state(raw: object) -> ACPConversationState | None:
         fingerprints_raw = raw.get("request_fingerprints") or []
         request_fingerprints = tuple(str(item) for item in fingerprints_raw)
         updated_at = float(raw.get("updated_at") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a stored int beyond float range (e.g. 10**400) or
+        # JSON Infinity into int(); a malformed record must not poison the
+        # whole registry decode.
         return None
-    if not session_id or not context_fingerprint or not response_fingerprint or not updated_at:
+    if (
+        not session_id
+        or not context_fingerprint
+        or not response_fingerprint
+        or not updated_at
+        or not math.isfinite(updated_at)
+    ):
         return None
     try:
         native_tokens = int(raw.get("native_tokens") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         native_tokens = 0
     denied_request_fingerprint = str(raw.get("denied_request_fingerprint") or "")
     effective_model = str(raw.get("effective_model") or "").strip()

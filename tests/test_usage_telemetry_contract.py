@@ -692,3 +692,46 @@ def test_parked_and_replay_frames_land_in_one_schema(monkeypatch, tmp_path) -> N
     assert "native-parity-replay" not in json.dumps(payload)
     assert payload["usage_drop_counters"]["frames_seen"] == 2
 
+
+def test_registry_decode_rejects_malformed_records_without_poisoning_valid_ones(
+    monkeypatch, tmp_path
+) -> None:
+    """Adversarial-review P2-4: OverflowError from hostile stored records
+    (updated_at=10**400, native_tokens=Infinity) escaped _decode_state and
+    aborted registry.get() for every Replay caller; a non-finite updated_at
+    would also live forever. Malformed records are rejected individually."""
+    import os
+    import time
+
+    client, _ = _load_client_module(monkeypatch, tmp_path)
+    state_path = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+
+    def record(session_id: str, updated_at: object, native_tokens: object) -> dict:
+        return {
+            "session_id": session_id,
+            "context_fingerprint": "context-fingerprint",
+            "response_fingerprint": "response-fingerprint",
+            "updated_at": updated_at,
+            "native_tokens": native_tokens,
+        }
+
+    state_path.write_text(json.dumps({
+        "version": 1,
+        "states": {
+            "bad-updated": record("s1", 10 ** 400, 1),
+            "bad-infinity": record("s1b", float("inf"), 1),
+            "bad-tokens": record("s2", now, float("inf")),
+            "good": record("s3", now, 5),
+        },
+    }), encoding="utf-8")
+
+    registry = client.conversation_registry
+    assert registry.get("bad-updated") is None
+    assert registry.get("bad-infinity") is None
+    tolerant = registry.get("bad-tokens")
+    assert tolerant is not None and tolerant.native_tokens == 0
+    good = registry.get("good")
+    assert good is not None and good.session_id == "s3"
+

@@ -89,12 +89,13 @@ def cross_process_lock(path: Path) -> Iterator[None]:
 def read_payload(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
-        # The checkpoint is optional telemetry: an unreadable file (missing,
-        # malformed JSON, or undecodable bytes) is treated as empty and the
-        # next atomic write replaces it.  A corrupt store must never abort a
-        # completion — UnicodeDecodeError is a ValueError, not an OSError,
-        # so it needs its own arm here.
+    except (FileNotFoundError, ValueError, OSError):
+        # The checkpoint is optional telemetry: an unreadable file is treated
+        # as empty and the next atomic write replaces it.  A corrupt store
+        # must never abort a completion.  ValueError covers every data-shaped
+        # parse failure: JSONDecodeError, UnicodeDecodeError, and CPython's
+        # >4300-digit int literal limit (a plain ValueError, not a
+        # JSONDecodeError).
         return {"version": STATE_VERSION, "states": {}}
     if not isinstance(payload, dict) or payload.get("version") != STATE_VERSION:
         return {"version": STATE_VERSION, "states": {}}
@@ -136,7 +137,10 @@ def write_payload(path: Path, payload: dict[str, Any]) -> None:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            # ensure_ascii=True keeps the file pure ASCII: a lone surrogate
+            # loaded from hostile/corrupt data round-trips as a \uXXXX escape
+            # instead of raising UnicodeEncodeError at dump time.
+            json.dump(payload, fh, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
@@ -270,7 +274,10 @@ def add_usage_delta(
                     totals[session_id]["semantics"] = USAGE_TOTALS_SEMANTICS
                 payload["usage_totals"] = totals
                 write_payload(path, payload)
-        except OSError as exc:
+        except (OSError, ValueError, OverflowError) as exc:
+            # Data-dependent serialization/arithmetic failure (e.g. a stored
+            # >4300-digit counter or a 10**400 total meeting a float delta) is
+            # a telemetry loss, never a completion failure.
             logger.warning(
                 "Antigravity ACP usage totals checkpoint write failed; "
                 "response continues without the latest usage total: %s",
@@ -302,7 +309,7 @@ def note_usage_frame(key: str) -> None:
                 counters[key] = counted + 1
                 payload["usage_drop_counters"] = counters
                 write_payload(path, payload)
-        except OSError as exc:
+        except (OSError, ValueError, OverflowError) as exc:
             logger.warning(
                 "Antigravity ACP usage frame counters checkpoint write failed; "
                 "response continues without the diagnostic counter: %s",
