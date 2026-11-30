@@ -78,6 +78,33 @@ def test_parked_turn_persists_usage_totals(tmp_path, monkeypatch):
     assert "key-must-not-appear" not in json.dumps(payload)
 
 
+def test_corrupt_non_utf8_checkpoint_never_breaks_completion(tmp_path, monkeypatch):
+    """Adversarial-review P2: a checkpoint holding undecodable bytes is
+    optional telemetry.  UnicodeDecodeError is a ValueError, not an OSError,
+    so it escaped the read boundary and aborted Conversation.run.  Recovery:
+    treat the corrupt file as empty; the next atomic write replaces it."""
+    monkeypatch.setattr(_CAPTURE, lambda: ("hermes-corrupt-checkpoint", ""))
+    state_file = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_bytes(b"\xff\xfe\x00not-utf8")
+
+    conv = _make(tmp_path, {"script": [[
+        {"usage": {"used": 123, "size": 1_048_576}},
+        {"text": "should-complete"},
+    ]]})
+    try:
+        result = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
+        assert result["text"] == "should-complete"
+    finally:
+        conv.close()
+
+    payload = _payload()
+    entry = payload["usage_totals"]["hermes-corrupt-checkpoint"]
+    assert entry["summed_tokens"] == 123
+    assert entry["frames_observed"] == 1
+    assert payload["usage_drop_counters"]["frames_seen"] == 1
+
+
 def test_turns_accumulate_into_one_entry(tmp_path, monkeypatch):
     """A second turn on the same conversation adds to the SAME entry."""
     monkeypatch.setattr(_CAPTURE, lambda: ("hermes-c-two-turns", ""))

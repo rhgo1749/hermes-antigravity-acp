@@ -89,7 +89,12 @@ def cross_process_lock(path: Path) -> Iterator[None]:
 def read_payload(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):
+        # The checkpoint is optional telemetry: an unreadable file (missing,
+        # malformed JSON, or undecodable bytes) is treated as empty and the
+        # next atomic write replaces it.  A corrupt store must never abort a
+        # completion — UnicodeDecodeError is a ValueError, not an OSError,
+        # so it needs its own arm here.
         return {"version": STATE_VERSION, "states": {}}
     if not isinstance(payload, dict) or payload.get("version") != STATE_VERSION:
         return {"version": STATE_VERSION, "states": {}}
