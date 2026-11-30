@@ -653,7 +653,7 @@ def _capture_hermes_session_id() -> str:
         return str(session_id or "").strip()
 
     try:
-        from gateway.session_context import get_session_env
+        import gateway.session_context as sc
     except ImportError:
         if _gateway_session_context_available():
             return ""
@@ -662,9 +662,26 @@ def _capture_hermes_session_id() -> str:
         except Exception:
             return ""
         return str(session_id or "").strip()
+    except Exception:
+        return ""
 
     try:
-        return str(get_session_env("HERMES_SESSION_ID", "") or "").strip()
+        bound_fn = getattr(sc, "bound_session_env", None)
+        if callable(bound_fn):
+            return str(bound_fn("HERMES_SESSION_ID") or "").strip()
+        bound_value_fn = getattr(sc, "_bound_session_value", None)
+        unset = getattr(sc, "_UNSET", None)
+        if callable(bound_value_fn) and unset is not None:
+            val = bound_value_fn("HERMES_SESSION_ID")
+            return "" if val is unset else str(val or "").strip()
+        session_id_var = getattr(sc, "_SESSION_ID", None)
+        if session_id_var is not None and unset is not None and callable(getattr(session_id_var, "get", None)):
+            val = session_id_var.get()
+            return "" if val is unset else str(val or "").strip()
+        get_fn = getattr(sc, "get_session_env", None)
+        if callable(get_fn):
+            return str(get_fn("HERMES_SESSION_ID", "") or "").strip()
+        return ""
     except Exception:
         return ""
 
@@ -911,7 +928,7 @@ class Conversation:
                 conn.close()
         finally:
             if retired_session is not None:
-                _, post_close_usage = self._drain_session_usage(retired_session)
+                _, post_close_usage = self._drain_session_usage(retired_session, seal=True)
                 retired_usage.extend(post_close_usage)
             self._flush_usage(retired_usage)
             if owns_cwd and cwd is not None:
@@ -928,7 +945,7 @@ class Conversation:
                 conn.close()
         finally:
             if retired_session is not None:
-                _, post_close_usage = self._drain_session_usage(retired_session)
+                _, post_close_usage = self._drain_session_usage(retired_session, seal=True)
                 retired_usage.extend(post_close_usage)
             self._flush_usage(retired_usage)
             if self._owns_cwd:
@@ -1044,7 +1061,7 @@ class Conversation:
                 server.release_parked(reason, drop_connection=True)
                 server.close()
             session.close()
-            _, straggler_usage = self._drain_session_usage(session)
+            _, straggler_usage = self._drain_session_usage(session, seal=True)
             self._flush_usage(straggler_usage)
 
         threading.Thread(target=release, name="acp-retire", daemon=True).start()
@@ -1108,10 +1125,19 @@ class Conversation:
         return (0, [])
 
     @staticmethod
-    def _drain_session_usage(session: Any) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
+    def _drain_session_usage(
+        session: Any, *, seal: bool = False
+    ) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
         drain: Any = getattr(session, "drain_usage", None)
         if callable(drain):
-            return drain()
+            if seal:
+                try:
+                    result: Any = drain(seal=True)
+                    return result
+                except TypeError:
+                    pass
+            result_unsealed: Any = drain()
+            return result_unsealed
         return (0, [])
 
     @staticmethod

@@ -67,6 +67,7 @@ class AcpSession:
         # through self.updates, never blocked on conversation lock or disk I/O).
         self._usage_lock = threading.Lock()
         self._prompt_active = False
+        self._usage_sealed = False
         self._usage_hermes_id = ""
         self._usage_model = ""
         self._usage_step_seq = 0
@@ -85,7 +86,7 @@ class AcpSession:
 
     def record_usage_update(self, update: dict[str, Any]) -> None:
         with self._usage_lock:
-            if not self._prompt_active:
+            if self._usage_sealed or not self._prompt_active:
                 return
             self._pending_usage.append((
                 dict(update),
@@ -106,8 +107,12 @@ class AcpSession:
             self._usage_step_seq += 1
             return self._usage_step_seq, drained
 
-    def drain_usage(self) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
+    def drain_usage(
+        self, *, seal: bool = False
+    ) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
         with self._usage_lock:
+            if seal:
+                self._usage_sealed = True
             drained = list(self._pending_usage)
             self._pending_usage.clear()
             return self._usage_step_seq, drained

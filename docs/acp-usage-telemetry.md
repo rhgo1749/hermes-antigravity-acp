@@ -105,7 +105,8 @@ pre-existing attributes and state file above.
   semantics unverified)`. `by_model` keys are the engine-recorded model
   string (the session's effective model id when known, otherwise the
   requested model or `antigravity-acp` — which may include a thinking-suffix
-  composite id when selected).
+  composite id when selected), except the reserved `__unattributed__` bucket
+  used when carrying forward legacy/pre-`by_model` mixed sums.
 
 Accumulation is gated on structural lifecycle only, each rejection naming
 itself in `usage_drop_counters`: whole-frame validity (`dropped_invalid`),

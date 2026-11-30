@@ -369,3 +369,183 @@ def test_parked_admitted_usage_flushes_on_supersede_and_cancel_and_close(tmp_pat
             assert entry["frames_observed"] == 2
         finally:
             conv2.close()
+
+
+def test_real_gateway_unbound_context_and_import_error_fail_closed_with_stale_env(
+    tmp_path, monkeypatch
+):
+    """When gateway.session_context is present (with ContextVar-backed
+    bound_session_env + env-fallback get_session_env), an UNBOUND context
+    must fail closed even when HERMES_SESSION_ID is set in os.environ; a
+    non-ImportError import failure must likewise fail closed."""
+    import contextvars
+    import importlib
+
+    conv_mod = importlib.import_module("antigravity_acp_mcp.conversation")
+
+    unset = object()
+    ctx_sid: contextvars.ContextVar[object] = contextvars.ContextVar(
+        "TEST_HERMES_SESSION_ID", default=unset
+    )
+
+    gw = types.ModuleType("gateway")
+    setattr(gw, "__path__", [])
+    sc = types.ModuleType("gateway.session_context")
+
+    def bound_session_env(name: str) -> str:
+        if name == "HERMES_SESSION_ID":
+            val = ctx_sid.get()
+            return "" if val is unset else str(val or "")
+        return ""
+
+    def get_session_env(name: str, default: str = "") -> str:
+        if name == "HERMES_SESSION_ID":
+            val = ctx_sid.get()
+            if val is not unset:
+                return str(val or "")
+            return os.getenv(name, default)
+        return os.getenv(name, default)
+
+    setattr(sc, "bound_session_env", bound_session_env)
+    setattr(sc, "get_session_env", get_session_env)
+    agent_pkg = types.ModuleType("agent")
+    setattr(agent_pkg, "__path__", [])
+    delegation = types.ModuleType("agent.delegation_context")
+    setattr(delegation, "is_delegated_child_context", lambda: False)
+    constants = types.ModuleType("hermes_constants")
+    setattr(constants, "get_hermes_home", lambda: tmp_path / "hermes-home")
+    setattr(constants, "apply_subprocess_home_env", lambda env: True)
+
+    monkeypatch.setitem(sys.modules, "gateway", gw)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", sc)
+    monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    monkeypatch.setitem(sys.modules, "agent.delegation_context", delegation)
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setenv("HERMES_SESSION_ID", "stale-other-conversation")
+
+    # 1) Unbound ContextVar with stale os.environ["HERMES_SESSION_ID"]:
+    #    must fail closed as dropped_no_session_identity, never attribute to stale env.
+    def run_unbound() -> None:
+        assert conv_mod._capture_hermes_session_id() == ""
+        conv = _make(tmp_path / "unbound", {"script": [
+            [{"usage": {"used": 123, "size": 1_048_576}}, {"text": "unbound-ok"}],
+        ]})
+        try:
+            res = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
+            assert res["text"] == "unbound-ok"
+            assert res["usage"] is None
+        finally:
+            conv.close()
+
+    contextvars.Context().run(run_unbound)
+    payload = _payload()
+    assert "stale-other-conversation" not in json.dumps(payload)
+    assert payload.get("usage_totals", {}) == {}
+    assert payload["usage_drop_counters"]["frames_seen"] == 1
+    assert payload["usage_drop_counters"]["dropped_no_session_identity"] == 1
+
+    # 2) Bound ContextVar with stale os.environ still set: attributes to bound ID.
+    def run_bound() -> None:
+        tok = ctx_sid.set("live-bound-session")
+        try:
+            assert conv_mod._capture_hermes_session_id() == "live-bound-session"
+            conv = _make(tmp_path / "bound", {"script": [
+                [{"usage": {"used": 50, "size": 1_048_576}}, {"text": "bound-ok"}],
+            ]})
+            try:
+                res = conv.run([{"role": "user", "content": "q2"}], TOOLS, "m")
+                assert res["text"] == "bound-ok"
+            finally:
+                conv.close()
+        finally:
+            ctx_sid.reset(tok)
+
+    contextvars.Context().run(run_bound)
+    payload = _payload()
+    assert set(payload["usage_totals"]) == {"live-bound-session"}
+    assert payload["usage_totals"]["live-bound-session"]["summed_tokens"] == 50
+
+    # 3) Non-ImportError failure when importing gateway.session_context must fail closed.
+    broken_dir = tmp_path / "broken_gw"
+    gw_dir = broken_dir / "gateway"
+    gw_dir.mkdir(parents=True)
+    (gw_dir / "__init__.py").write_text("", encoding="utf-8")
+    (gw_dir / "session_context.py").write_text(
+        "raise RuntimeError('gateway session_context crashed during import')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delitem(sys.modules, "gateway", raising=False)
+    monkeypatch.delitem(sys.modules, "gateway.session_context", raising=False)
+    monkeypatch.syspath_prepend(str(broken_dir))
+    assert conv_mod._capture_hermes_session_id() == ""
+
+
+def test_retirement_barrier_seals_late_callback_against_post_drain_admission(tmp_path):
+    """If an in-flight on_update callback already holds the handler reference
+    across AcpConnection.detach_session and runs after release() finishes its
+    final drain, the terminal admission seal prevents stranding a pending frame."""
+    import importlib
+
+    perm_mod = importlib.import_module("antigravity_acp_mcp.permission")
+    sess_mod = importlib.import_module("antigravity_acp_mcp.session")
+
+    conv = Conversation("k-barrier", lambda *_a: None, cwd=str(tmp_path))
+    conn = AcpConnection(sys.executable, ["-c", "pass"], str(tmp_path))
+    conn._proc = types.SimpleNamespace(stdin=types.SimpleNamespace(closed=True))  # type: ignore[assignment]
+    gate = perm_mod.PermissionGate("srv", ())
+    session = sess_mod.AcpSession(conn, "native-barrier", gate)
+    session.prompt_active = True
+    session.rebind_usage("hermes-barrier-sess", "m")
+
+    callback_entered = threading.Event()
+    allow_callback = threading.Event()
+    release_flushed = threading.Event()
+
+    def paused_on_update(update: dict) -> None:
+        callback_entered.set()
+        assert allow_callback.wait(timeout=5.0)
+        if update.get("sessionUpdate") == "usage_update":
+            session.record_usage_update(update)
+
+    conn.attach_session(session.session_id, paused_on_update, gate.decide)
+
+    orig_flush = conv._flush_usage
+
+    def spy_flush(entries: list) -> None:
+        orig_flush(entries)
+        release_flushed.set()
+
+    conv._flush_usage = spy_flush  # type: ignore[method-assign]
+
+    reader_done = threading.Event()
+
+    def run_reader() -> None:
+        try:
+            conn._handle_update({
+                "sessionId": session.session_id,
+                "update": {"sessionUpdate": "usage_update", "used": 77, "size": 1_048_576},
+            })
+        finally:
+            reader_done.set()
+
+    rt = threading.Thread(target=run_reader, daemon=True)
+    rt.start()
+    assert callback_entered.wait(timeout=5.0)
+
+    # Simulate an expired prompt join: session is still prompt_active, no thread left.
+    with conv.lock:
+        conv.conn = conn
+        conv.session = session
+        conv.prompt_thread = None
+        retired_usage = conv._retire("superseded")
+
+    assert retired_usage == []
+    assert release_flushed.wait(timeout=5.0)
+
+    # Now unblock the late in-flight callback: admission must be sealed,
+    # leaving zero stranded frames in _pending_usage.
+    allow_callback.set()
+    assert reader_done.wait(timeout=5.0)
+    _, leftover = session.drain_usage()
+    assert leftover == []
+    assert _payload() == {}
