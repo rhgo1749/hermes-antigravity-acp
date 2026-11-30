@@ -24,6 +24,12 @@ Witnesses replaying the historical drifts:
   existed as two hand-copies;
 - against ``c52bc8e`` (pre-#102): the removal pin fails — the retired gate
   names are all bound in the engines.
+
+New in #124: the DURABLE usage store (``parked/usage_store.py``) joins the
+single-owner discipline.  Neither engine may bind a store-owned name, the
+store owns its full definition set, and the Replay registry
+(``conversation_state.py``) keeps its API only as pure delegation — a spy
+proves every registry usage write lands in the store module.
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ ENGINE_FILES = {
     "Parked-MCP conversation": PLUGIN_DIR / "parked" / "conversation.py",
 }
 CONTRACT_FILE = PLUGIN_DIR / "parked" / "usage_contract.py"
+STORE_FILE = PLUGIN_DIR / "parked" / "usage_store.py"
 
 # Names the surviving contract owns; an engine BINDING any of these (plain,
 # annotated, nested, destructured, walrus) is a re-fork.
@@ -56,6 +63,20 @@ CONTRACT_NAMES = {
     "transcript_tokens",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
+
+# Issue #124: names the durable usage store owns.  An engine BINDING any of
+# these re-forks the persistence layer; the Replay registry may only delegate.
+STORE_NAMES = {
+    "add_usage_delta",
+    "note_usage_frame",
+    "record_in_turn_usage_delta",
+    "state_path",
+    "cross_process_lock",
+    "read_payload",
+    "write_payload",
+    "opaque_native_session_id",
+    "store_lock",
+}
 
 # Issue #102 removal pin: the retired gate/verdict/limit machinery may not be
 # bound ANYWHERE in the plugin tree (both engines, state, contract, bridge).
@@ -122,6 +143,25 @@ def test_contract_module_owns_the_full_contract() -> None:
     owned = _owned_names(CONTRACT_FILE)
     missing = CONTRACT_NAMES - owned
     assert not missing, f"contract module lost its definitions of: {sorted(missing)}"
+
+
+def test_engines_never_rebind_a_store_name() -> None:
+    """Issue #124: persistence lives in parked/usage_store.py, once."""
+    for label, path in ENGINE_FILES.items():
+        stolen = _owned_names(path) & STORE_NAMES
+        assert not stolen, f"{label} re-binds store-owned name(s): {sorted(stolen)}"
+
+
+def test_store_never_rebinds_a_contract_name() -> None:
+    """The shared store validates frames through the contract, never its own copy."""
+    stolen = _owned_names(STORE_FILE) & FORBIDDEN_OWN_NAMES
+    assert not stolen, f"usage store re-binds contract-owned name(s): {sorted(stolen)}"
+
+
+def test_store_module_owns_the_full_store() -> None:
+    owned = _owned_names(STORE_FILE)
+    missing = STORE_NAMES - owned
+    assert not missing, f"store module lost its definitions of: {sorted(missing)}"
 
 
 def test_retired_gate_machinery_is_gone_from_the_whole_plugin_tree() -> None:
@@ -191,6 +231,28 @@ def test_engines_import_the_contract_objects_themselves(monkeypatch, tmp_path) -
     assert client.nonnegative_usage_number is contract.nonnegative_usage_number
     assert client.estimate_tokens is contract.estimate_tokens
     assert conversation.usage_update_valid is contract.usage_update_valid
+
+
+def test_replay_registry_delegates_usage_writes_to_the_store(monkeypatch, tmp_path) -> None:
+    """Issue #124: conversation_state keeps the registry API but owns no
+    persistence logic — every usage write lands in the shared store module."""
+    client, _contract, conversation = _load_package(monkeypatch, tmp_path)
+    state = importlib.import_module(str(client.__package__) + ".conversation_state")
+    store = importlib.import_module(str(client.__package__) + ".parked.usage_store")
+    assert state._usage_store is store
+    assert conversation.record_in_turn_usage_delta is store.record_in_turn_usage_delta
+
+    calls: list = []
+    monkeypatch.setattr(store, "add_usage_delta", lambda *a, **k: calls.append(("delta", a, k)))
+    monkeypatch.setattr(store, "note_usage_frame", lambda *a, **k: calls.append(("frame", a, k)))
+    state.conversation_registry.add_usage_delta(
+        "s1", model="m", used=5, native_session_id_hash="sha256:x",
+    )
+    state.conversation_registry.note_usage_frame("frames_seen")
+    assert calls == [
+        ("delta", ("s1",), {"model": "m", "used": 5, "native_session_id_hash": "sha256:x"}),
+        ("frame", ("frames_seen",), {}),
+    ]
 
 
 @pytest.mark.parametrize("update,expected", [

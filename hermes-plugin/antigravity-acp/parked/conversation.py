@@ -34,8 +34,10 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, TypeGuard
 
+from ._hermes_seam import get_runtime_session_env
 from .acp_connection import AcpConnection, AcpError
 from .usage_contract import usage_update_valid
+from .usage_store import record_in_turn_usage_delta
 from .matcher import (
     TurnView,
     IMAGE_PART_TYPES,
@@ -615,6 +617,21 @@ def tool_answer(content: Any, seen_sys: set[str] | None = None) -> tuple[str, li
     return dedupe_system_messages(_text(content), seen_sys), images(content)
 
 
+def _capture_hermes_session_id() -> str:
+    """Capture the CURRENT request thread's explicit Hermes session id (fail-closed).
+
+    Called on the request thread at turn start (issue #124). A lookup failure
+    (e.g. an ambiguous delegated child) yields an empty binding: frames then
+    drop as ``dropped_no_session_identity`` instead of inheriting another
+    conversation's id.
+    """
+    try:
+        session_id, _session_key = get_runtime_session_env()
+    except Exception:
+        return ""
+    return str(session_id or "").strip()
+
+
 def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
     msgs = [m for m in messages if isinstance(m, dict)]
     return TurnView(consumed=len(msgs), prefix_fp=fingerprint(msgs), live=True, seen=tuple(project(m) for m in msgs))
@@ -652,6 +669,12 @@ class Conversation:
         self.prompt_thread: threading.Thread | None = None
         self.tools_fp = ""
         self.model = ""
+        # Issue #124: the explicit Hermes session id and requested model captured
+        # on the request thread at turn start. usage_update frames are attributed
+        # ONLY through this binding (the connection reader thread has no Hermes
+        # session context); an empty binding fails closed as dropped_no_session_identity.
+        self._turn_session_id = ""
+        self._turn_model = ""
         self.view = TurnView()
         self.handed: list[ParkedCall] = []
         self.guard: set[tuple[str, str]] = set()
@@ -689,8 +712,14 @@ class Conversation:
         token = token or threading.Event()
         if token.is_set():
             raise CancelledByUser("request cancelled")
+        # Issue #124: capture the durable-usage binding on THIS request thread at
+        # turn start; frames are attributed through it, never through whatever
+        # context the connection reader thread happens to hold.
+        req_session_id = _capture_hermes_session_id()
+        req_model = str(model or "").strip()
         tools_fp = json.dumps(mcp_tools(tools), sort_keys=True)
         need_open = False
+        pre_resume_usage: list[dict[str, Any]] = []
         with self.lock:
             decision = classify(messages, self.view, tools)
             why = ""
@@ -719,6 +748,31 @@ class Conversation:
             self.owner_token = token
             if decision.kind == "resume_held":
                 gen = self.gen
+                # Frames already queued for the still-in-flight prompt belong to the
+                # PREVIOUS binding (the create that started this prompt): drain them
+                # for durable usage under that binding before rebinding to this
+                # create's request thread. Non-usage frames are re-queued in order.
+                prev = self.session
+                if prev is not None:
+                    leftover: list[dict[str, Any]] = []
+                    while True:
+                        try:
+                            stale = prev.updates.get_nowait()
+                        except queue.Empty:
+                            break
+                        if stale.get("sessionUpdate") == "usage_update" and "used" in stale:
+                            pre_resume_usage.append({
+                                "frame": stale,
+                                "session_id": self._turn_session_id,
+                                "model": prev.effective_model or self._turn_model or "antigravity-acp",
+                                "native_id": prev.session_id,
+                            })
+                        else:
+                            leftover.append(stale)
+                    for item in leftover:
+                        prev.updates.put(item)
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
                 if self.server is not None:
                     self.server.clear_completed(preserve_parked=True)
                 for call in self.handed:
@@ -729,6 +783,8 @@ class Conversation:
                 self.occupancy, self.frame_usage = None, None
             elif decision.kind == "continue":
                 gen = self.gen
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
                 self.nudged = False
                 self.guard, self.guard_refusals = set(), 0
                 self.view = _inflight_view(messages)
@@ -736,9 +792,20 @@ class Conversation:
             else:  # supersede / replay
                 self._retire("superseded" if decision.kind == "supersede" else "replay")
                 gen = self.gen
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
                 self.nudged = False
                 self.view = _inflight_view(messages)  # live while opening: a concurrent /btw is a guest (F2)
                 need_open = True
+        # Durable usage writes run OUTSIDE self.lock (never file I/O under the
+        # conversation lock; the lock contract forbids blocking cancel on I/O).
+        for entry in pre_resume_usage:
+            record_in_turn_usage_delta(
+                entry["frame"],
+                hermes_session_id=entry["session_id"],
+                model=entry["model"],
+                native_session_id=entry["native_id"],
+            )
         return {"gen": gen, "need_open": need_open, "messages": messages, "tools": tools, "model": model,
                 "tools_fp": tools_fp, "token": token, "thinking": thinking}
 
@@ -971,6 +1038,8 @@ class Conversation:
     def _drain_updates(self, gen: int) -> None:
         with self.lock:
             session = self.session if self.gen == gen else None
+            turn_session_id = self._turn_session_id
+            turn_model = self._turn_model
         if session is None:
             return
         while True:
@@ -1008,6 +1077,20 @@ class Conversation:
                         fu[dst_k] = int(val)
                 if fu:
                     self.frame_usage = fu
+                # Issue #124: the same frames feed the durable per-session totals
+                # through the SINGLE shared writer (parked/usage_store.py). Only
+                # frames that reached the queue are candidates: session.py's
+                # prompt_active filter already keeps window-external re-reports
+                # out, and the store re-applies whole-frame validity, the zero
+                # placeholder gate, and the explicit-identity gates (identical
+                # rules to the Replay engine's _capture_usage_delta).
+                if "used" in u:
+                    record_in_turn_usage_delta(
+                        u,
+                        hermes_session_id=turn_session_id,
+                        model=session.effective_model or turn_model or "antigravity-acp",
+                        native_session_id=session.session_id,
+                    )
 
     def _usage_observation(self) -> dict[str, Any] | None:
         """Latest ``usage_update`` frame readings as ONE explicitly-unverified observation channel.

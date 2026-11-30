@@ -620,3 +620,52 @@ def test_context_occupancy_requires_active_turn_and_valid_numbers(monkeypatch, t
         client._capture_context_occupancy(update, stats)
     assert "context_occupancy" not in stats
 
+
+def test_parked_and_replay_frames_land_in_one_schema(monkeypatch, tmp_path) -> None:
+    """Issue #124: both engines' writers merge into ONE schema per session.
+
+    A Replay frame and a Parked frame for the same Hermes session, native
+    session, and model produce a single totals entry — downstream readers
+    (hermes-kanban-capacity) sum per session with no engine split, and an
+    engine switch mid-conversation never loses or forks the running sum.
+    """
+    import os
+
+    client, _ = _load_client_module(monkeypatch, tmp_path)
+    store = importlib.import_module(str(client.__package__) + ".parked.usage_store")
+    state_path = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+
+    monkeypatch.setattr(
+        client, "get_runtime_session_env", lambda: ("parity-session", ""),
+    )
+    client._capture_usage_delta(
+        {"sessionUpdate": "usage_update", "used": 400, "size": 1048576},
+        {
+            "native_session_id": "native-parity",
+            "model": "parity-model",
+            client._PROMPT_TURN_ACTIVE_KEY: True,
+        },
+    )
+    store.record_in_turn_usage_delta(
+        {"sessionUpdate": "usage_update", "used": 100, "size": 1048576},
+        hermes_session_id="parity-session",
+        model="parity-model",
+        native_session_id="native-parity",
+    )
+
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    assert set(payload["usage_totals"]) == {"parity-session"}
+    entry = payload["usage_totals"]["parity-session"]
+    assert entry["schema"] == "antigravity-acp-usage-totals-v1"
+    assert entry["summed_tokens"] == 500
+    assert entry["by_model"] == {"parity-model": 500}
+    assert entry["frames_observed"] == 2
+    assert entry["semantics"] == "unverified_server_semantics"
+    assert entry["provenance"] == (
+        "acp.usage_update.delta_sum(main-agent-only, may under-report, "
+        "semantics unverified)"
+    )
+    assert entry["native_session_id_hash"].startswith("sha256:")
+    assert "native-parity" not in json.dumps(payload)
+    assert payload["usage_drop_counters"]["frames_seen"] == 2
+
