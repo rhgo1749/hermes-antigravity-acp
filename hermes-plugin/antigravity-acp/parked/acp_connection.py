@@ -562,7 +562,11 @@ class AcpConnection:
             in_partial_line = not raw.endswith(b"\n")
             if info_line:
                 continue
-            cls = _acp_stderr_retry_class([line])
+            # This state machine owns severity: every chunk reaching the
+            # classifier belongs to a NON-INFO physical line, so the
+            # classifier must not re-gate continuation bytes that merely
+            # start with an INFO header (issue #127).
+            cls = _acp_stderr_retry_class([line], gate_info=False)
             if self._stderr_class is None:
                 self._stderr_class = cls
             if cls == "rate-limit":

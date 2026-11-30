@@ -261,7 +261,7 @@ _ACP_STDERR_RETRY_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _FAILOVER_RETRY_CLASSES = frozenset(name for name, _ in _ACP_STDERR_RETRY_CLASSES)
 
 
-def _acp_stderr_retry_class(lines: list[str]) -> str | None:
+def _acp_stderr_retry_class(lines: list[str], *, gate_info: bool = True) -> str | None:
     """Structured retry/failure class derived from captured child stderr.
 
     Returns one of the fixed ``_FAILOVER_RETRY_CLASSES`` names, or ``None``.
@@ -270,8 +270,16 @@ def _acp_stderr_retry_class(lines: list[str]) -> str | None:
     with a neutral placeholder: diagnostics never contribute to a signature,
     and removing them must never splice two records into a signature that no
     single line contained (issue #127).
+
+    ``gate_info=False`` skips that placeholder for callers that already own
+    severity themselves: the parked reader's physical-line state machine has
+    decided the whole line is not INFO, so a continuation chunk whose bytes
+    merely start with an INFO header must still classify (issue #127).
     """
-    text = "\n".join("[glog-info]" if _is_glog_info_line(line) else line for line in lines)
+    text = "\n".join(
+        ("[glog-info]" if gate_info and _is_glog_info_line(line) else line)
+        for line in lines
+    )
     return next(
         (name for name, pattern in _ACP_STDERR_RETRY_CLASSES if pattern.search(text)),
         None,

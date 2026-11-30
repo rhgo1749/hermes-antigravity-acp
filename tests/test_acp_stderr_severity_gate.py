@@ -241,6 +241,27 @@ def test_gate_and_signature_patterns_do_not_drift_across_surfaces():
     assert replay._GLOG_INFO_RE.pattern == mux._GLOG_INFO_RE.pattern
 
 
+def test_classifier_lockstep_signature_and_gate_info_semantics():
+    # The vendored copy must keep the same signature and the same
+    # gate_info opt-out semantics as the Replay original: an INFO-headered
+    # line carrying its own signature is gated by default and classified
+    # when the caller (the parked physical-line state machine) owns severity.
+    import inspect
+
+    replay, parked, _mux = _surfaces()
+    assert (inspect.signature(replay._acp_stderr_retry_class)
+            == inspect.signature(parked._acp_stderr_retry_class))
+    info_shaped_with_signature = (
+        "I1130 09:15:32.114512     1 echo.py:1] plan echo: "
+        "Error 429, Message: Resource has been exhausted (check quota)."
+    )
+    for classifier in (replay._acp_stderr_retry_class, parked._acp_stderr_retry_class):
+        assert classifier([info_shaped_with_signature]) is None
+        assert classifier([info_shaped_with_signature], gate_info=False) == "rate-limit"
+        assert classifier([ERROR_429_LINE], gate_info=False) == "rate-limit"
+        assert classifier([BENIGN_LINE], gate_info=False) is None
+
+
 def test_gate_is_severity_only_no_vendor_wording():
     # The gate matches the glog INFO header alone: identical text with an
     # ERROR header still classifies, and INFO lines are exempt regardless of

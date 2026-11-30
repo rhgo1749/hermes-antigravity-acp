@@ -301,6 +301,34 @@ def test_error_record_with_info_shaped_middle_chunk_still_fast_fails(tmp_path):
         conv.close()
 
 
+# Same ownership rule, harder placement: the signature lives INSIDE the
+# INFO-shaped continuation chunk itself.  The reader's physical-line state
+# machine already decided this line is not INFO, so the classifier must not
+# re-gate the chunk on its header-shaped bytes — pre-gate code classified
+# this input as rate-limit, and the severity gate must not lose it.
+ERROR_LONG_SIG_IN_CHUNK2 = (
+    _E_HEAD + "x" * (4096 - len(_E_HEAD))          # chunk 1 ends at byte 4096
+    + _INFOISH + "z" * 100                         # chunk 2 starts INFO-shaped
+    + "Error 429, Message: Resource has been exhausted (check quota)."
+    + "w" * 50                                     # signature inside chunk 2
+)
+
+
+def test_error_record_with_info_shaped_chunk2_carrying_its_own_signature_fast_fails(tmp_path):
+    idx = ERROR_LONG_SIG_IN_CHUNK2.index("Error 429")
+    assert 4096 <= idx < 2 * 4096                  # signature inside chunk 2
+    assert ERROR_LONG_SIG_IN_CHUNK2[4096:].startswith(_INFOISH)
+    conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_SIG_IN_CHUNK2},
+                                    {"silent": 3}, {"text": "LATE"}]])
+    try:
+        t = time.monotonic()
+        with pytest.raises(RateLimited):
+            conv.run([SYS, U1], TOOLS, "m")
+        assert time.monotonic() - t < 5
+    finally:
+        conv.close()
+
+
 def test_facade_tool_calls_stream_and_cancel(tmp_path, monkeypatch):
     log = tmp_path / "agy.log"
     behaviour = json.dumps({"script": [[{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "done"}]],
