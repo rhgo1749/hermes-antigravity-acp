@@ -545,18 +545,22 @@ class AcpConnection:
     def _read_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
         # readline(limit) bounds a single huge line; the deque bounds the rest.
-        # A chunk without a trailing newline is a partial physical line whose
-        # continuation carries no severity header: an INFO record longer than
-        # the readline bound must not classify through its headerless tail
-        # chunks (issue #127).  All chunks stay in the diagnostic deque.
-        info_tail = False
+        # Severity belongs to the PHYSICAL LINE, not to a chunk: only the
+        # first chunk of a line carries the glog header, so INFO ownership is
+        # decided there and every continuation chunk of that line inherits it
+        # (issue #127).  A continuation chunk of a NON-INFO line keeps
+        # classifying even when its bytes happen to start with INFO-header
+        # text — that is pre-gate behavior and suppressing it would hide real
+        # signatures.  All chunks stay in the diagnostic deque.
+        in_partial_line = False
+        info_line = False
         for raw in iter(lambda: self._proc.stderr.readline(_STDERR_LINE_CHARS), b""):
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             self._stderr.append(line)
-            is_info = _is_glog_info_line(line)
-            classify = not (is_info or info_tail)
-            info_tail = (not raw.endswith(b"\n")) and (is_info or info_tail)
-            if not classify:
+            if not in_partial_line:
+                info_line = _is_glog_info_line(line)
+            in_partial_line = not raw.endswith(b"\n")
+            if info_line:
                 continue
             cls = _acp_stderr_retry_class([line])
             if self._stderr_class is None:

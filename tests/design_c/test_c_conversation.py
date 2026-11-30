@@ -274,6 +274,32 @@ def test_startup_info_line_beyond_the_readline_bound_does_not_kill_a_turn(tmp_pa
         conv.close()
 
 
+# The INFO suppression must follow PHYSICAL LINE ownership, not per-chunk
+# header looks: a long ERROR record whose middle chunk happens to begin with
+# INFO-header-shaped text is still one ERROR record — its signature-bearing
+# tail chunk must keep classifying (pre-gate behavior preserved).
+_E_HEAD = "E1130 02:31:21.478230     119 errorreport.go:273] "
+_INFOISH = "I1130 09:15:32.114512     1 echo.py:1] plan echo: "
+ERROR_LONG_MID_INFO = (
+    _E_HEAD + "x" * (4096 - len(_E_HEAD))          # chunk 1 ends at byte 4096
+    + _INFOISH + "y" * 4100                         # chunk 2 starts INFO-shaped, no signature
+    + "Error 429, Message: Resource has been exhausted (check quota)."  # chunk 3
+)
+
+
+def test_error_record_with_info_shaped_middle_chunk_still_fast_fails(tmp_path):
+    assert ERROR_LONG_MID_INFO[4096:].startswith(_INFOISH)  # boundary lands as designed
+    conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_MID_INFO},
+                                    {"silent": 3}, {"text": "LATE"}]])
+    try:
+        t = time.monotonic()
+        with pytest.raises(RateLimited):
+            conv.run([SYS, U1], TOOLS, "m")
+        assert time.monotonic() - t < 5
+    finally:
+        conv.close()
+
+
 def test_facade_tool_calls_stream_and_cancel(tmp_path, monkeypatch):
     log = tmp_path / "agy.log"
     behaviour = json.dumps({"script": [[{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "done"}]],
