@@ -319,6 +319,22 @@ _AUTH_RE = re.compile(
     r"(?:access|refresh|id)?\s*token\s+(?:expired|revoked|invalid))",
     re.IGNORECASE,
 )
+# glog/absl severity header observed on the official server's stderr:
+#   [IWEF]mmdd hh:mm:ss.uuuuuu threadid file:line] msg
+# An I-prefixed line is vendor INFO-severity diagnostics (plan dumps, billing
+# summaries, login hints) and is never a failure signal, whatever words its
+# message happens to contain (issue #127: a plan dump containing "higher rate
+# limits" killed every healthy Parked-MCP turn as a fake 429).  W/E/F-prefixed
+# and unprefixed lines still classify: the real stderr-only stuck-provider
+# case is a glog ERROR line followed by silence.
+_GLOG_INFO_RE = re.compile(r"^I\d{4} \d{2}:\d{2}:\d{2}")
+
+
+def _is_glog_info_line(line: str) -> bool:
+    """True for lines that begin with the glog INFO severity header."""
+    return bool(_GLOG_INFO_RE.match(line))
+
+
 _ACP_DIAGNOSTIC_MAX_CHARS = 512
 _ACP_DIAGNOSTIC_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _ACP_OAUTH_URL_RE = re.compile(
@@ -447,9 +463,12 @@ def _acp_stderr_retry_class(lines: list[str]) -> str | None:
 
     Returns one of the fixed ``_FAILOVER_RETRY_CLASSES`` names, or ``None``.
     The return value is always one of the client's own constants — never a
-    substring of the child's output.
+    substring of the child's output.  glog INFO-severity lines are replaced
+    with a neutral placeholder: diagnostics never contribute to a signature,
+    and removing them must never splice two records into a signature that no
+    single line contained (issue #127).
     """
-    text = "\n".join(lines)
+    text = "\n".join("[glog-info]" if _is_glog_info_line(line) else line for line in lines)
     return next(
         (name for name, pattern in _ACP_STDERR_RETRY_CLASSES if pattern.search(text)),
         None,

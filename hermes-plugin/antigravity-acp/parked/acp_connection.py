@@ -29,6 +29,7 @@ from ._upstream import (
     _acp_stderr_diagnostic,
     _acp_stderr_retry_class,
     _build_subprocess_env,
+    _is_glog_info_line,
     _redact_acp_error_detail,
 )
 
@@ -544,9 +545,19 @@ class AcpConnection:
     def _read_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
         # readline(limit) bounds a single huge line; the deque bounds the rest.
+        # A chunk without a trailing newline is a partial physical line whose
+        # continuation carries no severity header: an INFO record longer than
+        # the readline bound must not classify through its headerless tail
+        # chunks (issue #127).  All chunks stay in the diagnostic deque.
+        info_tail = False
         for raw in iter(lambda: self._proc.stderr.readline(_STDERR_LINE_CHARS), b""):
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             self._stderr.append(line)
+            is_info = _is_glog_info_line(line)
+            classify = not (is_info or info_tail)
+            info_tail = (not raw.endswith(b"\n")) and (is_info or info_tail)
+            if not classify:
+                continue
             cls = _acp_stderr_retry_class([line])
             if self._stderr_class is None:
                 self._stderr_class = cls

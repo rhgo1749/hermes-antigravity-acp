@@ -217,6 +217,63 @@ def test_real_429_line_raises_rate_limited_fast(tmp_path):
         conv.close()
 
 
+# Issue #127: the official server's glog INFO plan dump contains "higher rate
+# limits"; it is diagnostics and must never kill a healthy in-flight turn.
+INFO_PLAN_LINE = (
+    "I1130 09:15:32.114512     1 onboard.py:417] loadCodeAssist response: "
+    "{'paidTier': {'id': 'g1-pro-tier', 'name': 'Google AI Pro', "
+    "'upgradeSubscriptionText': 'You can upgrade to a Google AI Ultra plan to "
+    "receive higher rate limits.'}}"
+)
+
+
+def test_startup_info_plan_line_does_not_kill_a_normal_turn(tmp_path):
+    conv, log = make_conv(tmp_path, [[{"text": "OK"}]],
+                          behaviour_extra={"startup_stderr": [INFO_PLAN_LINE]})
+    try:
+        r = conv.run([SYS, U1], TOOLS, "m")  # no RateLimited kill (issue #127)
+        assert r["text"] == "OK"
+        ev = events(log)
+        assert [e["n"] for e in ev if e["ev"] == "prompt"] == [0]
+        assert not any(e["ev"] == "cancel" for e in ev)  # healthy turn: no fake-429 session kill
+    finally:
+        conv.close()
+
+
+def test_startup_info_line_does_not_mask_a_real_429(tmp_path):
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]],
+                        behaviour_extra={"startup_stderr": [INFO_PLAN_LINE]})
+    try:
+        t = time.monotonic()
+        with pytest.raises(RateLimited):
+            conv.run([SYS, U1], TOOLS, "m")
+        assert time.monotonic() - t < 5
+    finally:
+        conv.close()
+
+
+# The plan dump can exceed the connection's per-readline bound; its tail
+# chunk carries no severity header and must not classify either (issue #127).
+INFO_LONG_LINE = (
+    "I1130 09:15:32.114512     1 onboard.py:417] loadCodeAssist response: "
+    + "x" * 4200
+    + " {'upgradeSubscriptionText': 'You can upgrade to a Google AI Ultra "
+    "plan to receive higher rate limits.'}"
+)
+
+
+def test_startup_info_line_beyond_the_readline_bound_does_not_kill_a_turn(tmp_path):
+    assert len(INFO_LONG_LINE) > 4096  # the phrase must land in a tail chunk
+    conv, log = make_conv(tmp_path, [[{"text": "OK"}]],
+                          behaviour_extra={"startup_stderr": [INFO_LONG_LINE]})
+    try:
+        r = conv.run([SYS, U1], TOOLS, "m")
+        assert r["text"] == "OK"
+        assert not any(e["ev"] == "cancel" for e in events(log))
+    finally:
+        conv.close()
+
+
 def test_facade_tool_calls_stream_and_cancel(tmp_path, monkeypatch):
     log = tmp_path / "agy.log"
     behaviour = json.dumps({"script": [[{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "done"}]],
