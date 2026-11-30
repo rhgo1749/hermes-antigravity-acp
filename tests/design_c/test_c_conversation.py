@@ -289,6 +289,7 @@ ERROR_LONG_MID_INFO = (
 
 def test_error_record_with_info_shaped_middle_chunk_still_fast_fails(tmp_path):
     assert ERROR_LONG_MID_INFO[4096:].startswith(_INFOISH)  # boundary lands as designed
+    assert ERROR_LONG_MID_INFO.index("Error 429") >= 2 * 4096  # signature in chunk 3
     conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_MID_INFO},
                                     {"silent": 3}, {"text": "LATE"}]])
     try:
