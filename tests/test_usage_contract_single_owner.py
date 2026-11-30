@@ -235,16 +235,23 @@ def test_engines_import_the_contract_objects_themselves(monkeypatch, tmp_path) -
 
 def test_replay_registry_delegates_usage_writes_to_the_store(monkeypatch, tmp_path) -> None:
     """Issue #124: conversation_state keeps the registry API but owns no
-    persistence logic — every usage write lands in the shared store module."""
+    persistence logic — every usage write lands in the shared store module,
+    and both modules share the exact same lock object."""
     client, _contract, conversation = _load_package(monkeypatch, tmp_path)
     state = importlib.import_module(str(client.__package__) + ".conversation_state")
     store = importlib.import_module(str(client.__package__) + ".parked.usage_store")
     assert state._usage_store is store
+    assert state._STORE_LOCK is store.store_lock
     assert conversation.record_in_turn_usage_delta is store.record_in_turn_usage_delta
 
     calls: list = []
     monkeypatch.setattr(store, "add_usage_delta", lambda *a, **k: calls.append(("delta", a, k)))
     monkeypatch.setattr(store, "note_usage_frame", lambda *a, **k: calls.append(("frame", a, k)))
+    monkeypatch.setattr(
+        store,
+        "write_payload",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("delegation test must not write directly")),
+    )
     state.conversation_registry.add_usage_delta(
         "s1", model="m", used=5, native_session_id_hash="sha256:x",
     )
@@ -253,6 +260,77 @@ def test_replay_registry_delegates_usage_writes_to_the_store(monkeypatch, tmp_pa
         ("delta", ("s1",), {"model": "m", "used": 5, "native_session_id_hash": "sha256:x"}),
         ("frame", ("frames_seen",), {}),
     ]
+
+
+def test_concurrent_mixed_usage_and_state_writes_preserve_all_updates(monkeypatch, tmp_path) -> None:
+    """Concurrent state saves (Replay registry), usage deltas (Parked store),
+    and diagnostic frame counters share store_lock and never drop updates."""
+    import json
+    import os
+    import threading
+    import time
+
+    client, _contract, _conversation = _load_package(monkeypatch, tmp_path)
+    state = importlib.import_module(str(client.__package__) + ".conversation_state")
+    store = importlib.import_module(str(client.__package__) + ".parked.usage_store")
+    state_path = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(3)
+
+    def write_usage() -> None:
+        try:
+            barrier.wait(timeout=5)
+            for i in range(15):
+                store.record_in_turn_usage_delta(
+                    {"sessionUpdate": "usage_update", "used": 10 + i, "size": 1048576},
+                    hermes_session_id="concurrent-sess",
+                    model="m",
+                    native_session_id="native-1",
+                )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def write_states() -> None:
+        try:
+            barrier.wait(timeout=5)
+            for i in range(15):
+                state.conversation_registry.put(
+                    f"aff-{i}",
+                    state.ACPConversationState(
+                        session_id=f"native-{i}",
+                        context_fingerprint=f"ctx-{i}",
+                        request_fingerprints=(f"fp-{i}",),
+                        response_fingerprint=f"resp-{i}",
+                        updated_at=time.time(),
+                        effective_model="m",
+                    ),
+                )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def write_counters() -> None:
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(15):
+                state.conversation_registry.note_usage_frame("dropped_zero")
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fn) for fn in (write_usage, write_states, write_counters)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors
+
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    assert len(payload["states"]) == 15
+    entry = payload["usage_totals"]["concurrent-sess"]
+    assert entry["frames_observed"] == 15
+    assert entry["summed_tokens"] == sum(10 + i for i in range(15))
+    assert payload["usage_drop_counters"]["frames_seen"] == 15
+    assert payload["usage_drop_counters"]["dropped_zero"] == 15
 
 
 @pytest.mark.parametrize("update,expected", [

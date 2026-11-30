@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import types
 from pathlib import Path
 
 from antigravity_acp_mcp.acp_connection import AcpConnection
@@ -37,6 +39,7 @@ def _payload() -> dict:
 def _make(tmp_path: Path, behaviour: dict) -> Conversation:
     # The fake indexes its script by the count of prompt events in this log;
     # without a log path every prompt would replay script[0].
+    tmp_path.mkdir(parents=True, exist_ok=True)
     blob = json.dumps({**behaviour, "log": str(tmp_path / "agy.log")})
 
     def spawn(key: str, cwd: str) -> AcpConnection:
@@ -98,14 +101,14 @@ def test_turns_accumulate_into_one_entry(tmp_path, monkeypatch):
 
 def test_window_external_frames_never_reach_the_store(tmp_path, monkeypatch):
     """Parked filters window-external frames at the session boundary
-    (session.py's prompt_active gate) BEFORE the durable writer: model-switch
-    re-reports and session-init placeholders neither sum nor count.  Replay
-    counts the same frames as dropped_outside_prompt_turn; the divergence is
-    diagnostic-only and pinned here so neither engine may silently start
-    accumulating re-reports (issue #124 decision)."""
+    (session.py's prompt_active gate) BEFORE the durable writer: both
+    pre-prompt placeholders and post-response re-reports neither sum nor count.
+    Replay counts the same frames as dropped_outside_prompt_turn; the
+    divergence is diagnostic-only and pinned here so neither engine may
+    silently start accumulating re-reports (issue #124 decision)."""
     monkeypatch.setattr(_CAPTURE, lambda: ("hermes-c-window", ""))
     conv = _make(tmp_path, {
-        "script": [[{"text": "ok"}]],
+        "script": [[{"text": "ok"}, {"post_prompt_usage": {"used": 8888, "size": 1}}]],
         "pre_prompt_usage": {"used": 9999, "size": 1},
     })
     try:
@@ -117,7 +120,6 @@ def test_window_external_frames_never_reach_the_store(tmp_path, monkeypatch):
     payload = _payload()
     assert "hermes-c-window" not in payload.get("usage_totals", {})
     assert payload.get("usage_drop_counters", {}).get("frames_seen", 0) == 0
-
 
 
 def test_missing_session_identity_fails_closed(tmp_path, monkeypatch):
@@ -139,3 +141,231 @@ def test_missing_session_identity_fails_closed(tmp_path, monkeypatch):
     counters = payload["usage_drop_counters"]
     assert counters["frames_seen"] == 1
     assert counters["dropped_no_session_identity"] == 1
+
+
+def test_rebinding_across_held_tool_and_continue(tmp_path, monkeypatch):
+    """Each begin() rebinds the active Hermes session ID on the SAME
+    Conversation across resume_held and continue."""
+    current = {"sid": "hermes-c-s1"}
+    monkeypatch.setattr(_CAPTURE, lambda: (current["sid"], ""))
+    conv = _make(tmp_path, {"script": [
+        [
+            {"usage": {"used": 10, "size": 1_048_576}},
+            {"call": {"name": "fetch", "arguments": {"k": "1"}}},
+            {"usage": {"used": 20, "size": 1_048_576}},
+            {"text": "step2"},
+        ],
+        [
+            {"usage": {"used": 30, "size": 1_048_576}},
+            {"text": "step3"},
+        ],
+    ]})
+    msgs: list[dict] = [{"role": "user", "content": "q1"}]
+    try:
+        r1 = conv.run(msgs, TOOLS, "m")
+        assert len(r1["tool_calls"]) == 1
+        call = r1["tool_calls"][0]
+        current["sid"] = "hermes-c-s2"
+        msgs = [
+            *msgs,
+            {"role": "assistant", "content": r1["text"], "tool_calls": [
+                {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": call.id, "content": "ok"},
+        ]
+        r2 = conv.run(msgs, TOOLS, "m")
+        assert r2["text"] == "step2"
+        current["sid"] = "hermes-c-s3"
+        msgs = [*msgs, {"role": "assistant", "content": r2["text"]}, {"role": "user", "content": "q2"}]
+        r3 = conv.run(msgs, TOOLS, "m")
+        assert r3["text"] == "step3"
+    finally:
+        conv.close()
+
+    totals = _payload()["usage_totals"]
+    assert totals["hermes-c-s1"]["summed_tokens"] == 10
+    assert totals["hermes-c-s2"]["summed_tokens"] == 20
+    assert totals["hermes-c-s3"]["summed_tokens"] == 30
+
+
+def test_atomic_resume_handoff_preserves_chunk_order_and_attribution(tmp_path, monkeypatch):
+    """Concurrent reader updates across the resume_held rebind boundary must
+    neither reorder session.updates chunks (ABC, never BAC) nor misattribute
+    pre-rebind usage frames to the new session ID."""
+    current = {"sid": "hermes-handoff-old"}
+    monkeypatch.setattr(_CAPTURE, lambda: (current["sid"], ""))
+    conv = _make(tmp_path, {"script": [[
+        {"text": "A"},
+        {"usage": {"used": 10, "size": 1_048_576}},
+        {"call": {"name": "fetch", "arguments": {"k": "1"}}},
+        {"usage": {"used": 5, "size": 1_048_576}},
+        {"text": "C"},
+    ]]})
+    msgs: list[dict] = [{"role": "user", "content": "q1"}]
+    try:
+        r1 = conv.run(msgs, TOOLS, "m")
+        assert r1["text"] == "A"
+        call = r1["tool_calls"][0]
+        session = conv.session
+        conn = conv.conn
+        assert session is not None and conn is not None
+
+        # Intercept rebind_usage right before it takes _usage_lock and inject
+        # chunk B + usage 20 on another thread via the real AcpConnection
+        # _handle_update path while the old binding and prompt_active=True hold.
+        orig_rebind = session.rebind_usage
+        injected = threading.Event()
+
+        def racing_rebind(hermes_session_id: str, model: str):
+            if not injected.is_set():
+                injected.set()
+                err: list[BaseException] = []
+
+                def reader_push() -> None:
+                    try:
+                        conn._handle_update({
+                            "sessionId": session.session_id,
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "B"}},
+                        })
+                        conn._handle_update({
+                            "sessionId": session.session_id,
+                            "update": {"sessionUpdate": "usage_update", "used": 20, "size": 1_048_576},
+                        })
+                    except BaseException as exc:  # pragma: no cover
+                        err.append(exc)
+
+                t = threading.Thread(target=reader_push)
+                t.start()
+                t.join(5)
+                assert not err
+            return orig_rebind(hermes_session_id, model)
+
+        monkeypatch.setattr(session, "rebind_usage", racing_rebind)
+        current["sid"] = "hermes-handoff-new"
+        msgs = [
+            *msgs,
+            {"role": "assistant", "content": r1["text"], "tool_calls": [
+                {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": call.id, "content": "ok"},
+        ]
+        r2 = conv.run(msgs, TOOLS, "m")
+        assert r1["text"] + r2["text"] == "ABC"
+    finally:
+        conv.close()
+
+    totals = _payload()["usage_totals"]
+    assert totals["hermes-handoff-old"]["summed_tokens"] == 30
+    assert totals["hermes-handoff-old"]["frames_observed"] == 2
+    assert totals["hermes-handoff-new"]["summed_tokens"] == 5
+    assert totals["hermes-handoff-new"]["frames_observed"] == 1
+
+
+def test_available_gateway_lookup_failure_fails_closed_even_with_stale_env(tmp_path, monkeypatch):
+    """With gateway.session_context present, a runtime lookup exception on a
+    non-delegated request MUST fail closed (dropped_no_session_identity) and
+    never attribute to process-global HERMES_SESSION_ID — even after an earlier
+    valid turn on the same Conversation."""
+    gw = types.ModuleType("gateway")
+    setattr(gw, "__path__", [])
+    sc = types.ModuleType("gateway.session_context")
+    state = {"fail": False, "sid": "hermes-live-gateway-id"}
+
+    def fake_get_session_env(name: str, default: str = "") -> str:
+        if state["fail"]:
+            raise RuntimeError("session context unavailable")
+        if name == "HERMES_SESSION_ID":
+            return state["sid"]
+        return default
+
+    setattr(sc, "get_session_env", fake_get_session_env)
+    agent_pkg = types.ModuleType("agent")
+    setattr(agent_pkg, "__path__", [])
+    delegation = types.ModuleType("agent.delegation_context")
+    setattr(delegation, "is_delegated_child_context", lambda: False)
+    constants = types.ModuleType("hermes_constants")
+    setattr(constants, "get_hermes_home", lambda: tmp_path / "hermes-home")
+    setattr(constants, "apply_subprocess_home_env", lambda env: True)
+
+    monkeypatch.setitem(sys.modules, "gateway", gw)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", sc)
+    monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    monkeypatch.setitem(sys.modules, "agent.delegation_context", delegation)
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setenv("HERMES_SESSION_ID", "stale-global-env-id")
+
+    conv = _make(tmp_path, {"script": [
+        [{"usage": {"used": 100, "size": 1_048_576}}, {"text": "turn1"}],
+        [{"usage": {"used": 250, "size": 1_048_576}}, {"text": "turn2"}],
+    ]})
+    msgs: list[dict] = [{"role": "user", "content": "q1"}]
+    try:
+        r1 = conv.run(msgs, TOOLS, "m")
+        assert r1["text"] == "turn1"
+        state["fail"] = True
+        msgs = [*msgs, {"role": "assistant", "content": r1["text"]}, {"role": "user", "content": "q2"}]
+        r2 = conv.run(msgs, TOOLS, "m")
+        assert r2["text"] == "turn2"
+    finally:
+        conv.close()
+
+    payload = _payload()
+    assert set(payload["usage_totals"]) == {"hermes-live-gateway-id"}
+    assert payload["usage_totals"]["hermes-live-gateway-id"]["summed_tokens"] == 100
+    assert "stale-global-env-id" not in json.dumps(payload)
+    assert payload["usage_drop_counters"]["frames_seen"] == 2
+    assert payload["usage_drop_counters"]["dropped_no_session_identity"] == 1
+
+
+def test_parked_admitted_usage_flushes_on_supersede_and_cancel_and_close(tmp_path, monkeypatch):
+    """Frames admitted while a tool is parked must persist when the session is
+    retired by supersede, cancel, or close — never silently abandoned."""
+    current = {"sid": "hermes-retire-old"}
+    monkeypatch.setattr(_CAPTURE, lambda: (current["sid"], ""))
+
+    # 1) Supersede while parked.
+    conv1 = _make(tmp_path, {"script": [
+        [{"usage": {"used": 10, "size": 1_048_576}}, {"call": {"name": "fetch", "arguments": {"k": "1"}}}],
+        [{"usage": {"used": 40, "size": 1_048_576}}, {"text": "superseded-ok"}],
+    ]})
+    try:
+        r1 = conv1.run([{"role": "user", "content": "q1"}], TOOLS, "m")
+        assert len(r1["tool_calls"]) == 1
+        assert conv1.session is not None and conv1.conn is not None
+        conv1.conn._handle_update({
+            "sessionId": conv1.session.session_id,
+            "update": {"sessionUpdate": "usage_update", "used": 20, "size": 1_048_576},
+        })
+        current["sid"] = "hermes-retire-new"
+        r2 = conv1.run([{"role": "user", "content": "new user turn"}], TOOLS, "m")
+        assert r2["text"] == "superseded-ok"
+        totals = _payload()["usage_totals"]
+        assert totals["hermes-retire-old"]["summed_tokens"] == 30
+        assert totals["hermes-retire-old"]["frames_observed"] == 2
+        assert totals["hermes-retire-new"]["summed_tokens"] == 40
+    finally:
+        conv1.close()
+
+    # 2) Cancel and close while parked.
+    for action, sid in (("cancel", "hermes-parked-cancel"), ("close", "hermes-parked-close")):
+        current["sid"] = sid
+        conv2 = _make(tmp_path / action, {"script": [
+            [{"usage": {"used": 10, "size": 1_048_576}}, {"call": {"name": "fetch", "arguments": {"k": "2"}}}],
+        ]})
+        try:
+            r = conv2.run([{"role": "user", "content": "q"}], TOOLS, "m")
+            assert len(r["tool_calls"]) == 1
+            assert conv2.session is not None and conv2.conn is not None
+            conv2.conn._handle_update({
+                "sessionId": conv2.session.session_id,
+                "update": {"sessionUpdate": "usage_update", "used": 20, "size": 1_048_576},
+            })
+            if action == "cancel":
+                conv2.cancel()
+            else:
+                conv2.close()
+            entry = _payload()["usage_totals"][sid]
+            assert entry["summed_tokens"] == 30
+            assert entry["frames_observed"] == 2
+        finally:
+            conv2.close()

@@ -102,8 +102,10 @@ pre-existing attributes and state file above.
   switches. Schema `antigravity-acp-usage-totals-v1` with `summed_tokens`,
   `by_model`, `frames_observed`, timestamps, opaque native-session hash, and
   provenance `acp.usage_update.delta_sum(main-agent-only, may under-report,
-  semantics unverified)`. `by_model` keys are the single effective model id
-  (never a thinking-suffix composite), so readers sum without normalization.
+  semantics unverified)`. `by_model` keys are the engine-recorded model
+  string (the session's effective model id when known, otherwise the
+  requested model or `antigravity-acp` — which may include a thinking-suffix
+  composite id when selected).
 
 Accumulation is gated on structural lifecycle only, each rejection naming
 itself in `usage_drop_counters`: whole-frame validity (`dropped_invalid`),
