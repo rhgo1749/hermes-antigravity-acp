@@ -477,15 +477,19 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      # The install step below spends ~14 of this job's ~16 minutes on uv
-      # resolving and source-compiling packages that have no win_arm64 +
-      # Python 3.14 wheels. Persist the uv cache across runs; the weekly
-      # rotation key bounds a poisoned-cache regression to one week.
+      # The install step below dominates this job: uv re-resolves and
+      # source-compiles packages with no win_arm64 + Python 3.14 wheels, and
+      # the pm tool store (PortableGit, uv, Python, Node under
+      # acp-hermes\tools) is re-downloaded every run. Cache BOTH under their
+      # default paths — HERMES_RUNTIME_DIR stays default so later steps'
+      # `$env:HERMES_HOME\tools\python-*\python.exe` references keep working.
       # pm ignores any ambient UV_CACHE_DIR (pm/environment.py strips UV_*
       # and re-pins UV_CACHE_DIR to get_default_hermes_root()/cache/uv), so
-      # the cached path must be $HERMES_HOME\cache\uv — and this job's
+      # the cached uv path must be $HERMES_HOME\cache\uv — and this job's
       # HERMES_HOME is $RUNNER_TEMP\acp-hermes (set by the install step).
-      - name: Configure uv cache path and weekly rotation key
+      # The weekly rotation key bounds a poisoned-cache regression to one
+      # week.
+      - name: Configure cache paths and weekly rotation key
         id: uv-cache-meta
         shell: pwsh
         run: |
@@ -494,12 +498,24 @@ jobs:
           $now = (Get-Date).ToUniversalTime()
           $week = $now.ToString('yyyy-MM') + '-w' + [int][Math]::Ceiling($now.Day / 7.0)
           "week=$week" | Add-Content -Path $env:GITHUB_OUTPUT
-          "path=$uvCache" | Add-Content -Path $env:GITHUB_OUTPUT
-      - name: Cache uv downloads and compiled arm64 wheels
+          "uv_cache=$uvCache" | Add-Content -Path $env:GITHUB_OUTPUT
+          "tools_store=$(Join-Path $env:RUNNER_TEMP 'acp-hermes\tools')" | Add-Content -Path $env:GITHUB_OUTPUT
+      # Best-effort experiment: Defender real-time scanning of the installer's
+      # small-file churn is a large share of the bootstrap cost. The
+      # exclusion covers ONLY the cache-restore + install.ps1 window; the
+      # step immediately after the install removes it, so install-windows.cmd
+      # and the owned-cleanup / removal-refusal tests run with Defender on.
+      - name: Exclude RUNNER_TEMP from Defender during Hermes bootstrap
+        shell: pwsh
+        run: |
+          try { Add-MpPreference -ExclusionPath $env:RUNNER_TEMP } catch { Write-Warning "Defender exclusion skipped: $_" }
+      - name: Cache uv downloads, compiled arm64 wheels, and pm tool store
         uses: actions/cache@v4
         with:
-          path: ${{ steps.uv-cache-meta.outputs.path }}
-          key: pm-uv-win-arm64-${{ steps.uv-cache-meta.outputs.week }}-${{ hashFiles('.python-version') }}
+          path: |
+            ${{ steps.uv-cache-meta.outputs.uv_cache }}
+            ${{ steps.uv-cache-meta.outputs.tools_store }}
+          key: pm-uv-tools-win-arm64-${{ steps.uv-cache-meta.outputs.week }}-${{ hashFiles('.python-version') }}
       - name: Install official Hermes without interactive setup
         shell: pwsh
         run: |
@@ -510,6 +526,15 @@ jobs:
           Invoke-WebRequest -Uri 'https://hermes-agent.nousresearch.com/install.ps1' -OutFile $installer
           & $installer -HermesHome $hermesHome -NonInteractive -SkipBrowser -SkipComputerUse
           if ($LASTEXITCODE -ne 0) { throw "Hermes installer failed: $LASTEXITCODE" }
+      # Bootstrap window over: restore real-time scanning BEFORE
+      # install-windows.cmd and the owned-cleanup / removal-refusal tests so
+      # those run under Defender as they always did. always() so a failed
+      # install still removes the exclusion.
+      - name: Restore Defender scanning before installer and lifecycle tests
+        if: always()
+        shell: pwsh
+        run: |
+          try { Remove-MpPreference -ExclusionPath $env:RUNNER_TEMP } catch { Write-Warning "Defender exclusion cleanup skipped: $_" }
       - name: Run the actual Windows installer
         shell: cmd
         run: call install-windows.cmd < NUL
