@@ -481,16 +481,16 @@ jobs:
       # resolving and source-compiling packages that have no win_arm64 +
       # Python 3.14 wheels. Persist the uv cache across runs; the weekly
       # rotation key bounds a poisoned-cache regression to one week.
-      # UV_CACHE_DIR is set via GITHUB_ENV inside the step (runner context
-      # never expands in job-level env — test_ci_workflow_env.py).
+      # pm ignores any ambient UV_CACHE_DIR (pm/environment.py strips UV_*
+      # and re-pins UV_CACHE_DIR to get_default_hermes_root()/cache/uv), so
+      # the cached path must be $HERMES_HOME\cache\uv — and this job's
+      # HERMES_HOME is $RUNNER_TEMP\acp-hermes (set by the install step).
       - name: Configure uv cache path and weekly rotation key
         id: uv-cache-meta
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $uvCache = Join-Path $env:RUNNER_TEMP 'uv-cache'
-          New-Item -ItemType Directory -Force -Path $uvCache | Out-Null
-          "UV_CACHE_DIR=$uvCache" | Add-Content -Path $env:GITHUB_ENV
+          $uvCache = Join-Path $env:RUNNER_TEMP 'acp-hermes\cache\uv'
           $now = (Get-Date).ToUniversalTime()
           $week = $now.ToString('yyyy-MM') + '-w' + [int][Math]::Ceiling($now.Day / 7.0)
           "week=$week" | Add-Content -Path $env:GITHUB_OUTPUT
@@ -499,7 +499,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.uv-cache-meta.outputs.path }}
-          key: uv-win-arm64-${{ steps.uv-cache-meta.outputs.week }}-${{ hashFiles('.python-version') }}
+          key: pm-uv-win-arm64-${{ steps.uv-cache-meta.outputs.week }}-${{ hashFiles('.python-version') }}
       - name: Install official Hermes without interactive setup
         shell: pwsh
         run: |
