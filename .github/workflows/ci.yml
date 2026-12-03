@@ -477,6 +477,29 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      # The install step below spends ~14 of this job's ~16 minutes on uv
+      # resolving and source-compiling packages that have no win_arm64 +
+      # Python 3.14 wheels. Persist the uv cache across runs; the weekly
+      # rotation key bounds a poisoned-cache regression to one week.
+      # UV_CACHE_DIR is set via GITHUB_ENV inside the step (runner context
+      # never expands in job-level env — test_ci_workflow_env.py).
+      - name: Configure uv cache path and weekly rotation key
+        id: uv-cache-meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uvCache = Join-Path $env:RUNNER_TEMP 'uv-cache'
+          New-Item -ItemType Directory -Force -Path $uvCache | Out-Null
+          "UV_CACHE_DIR=$uvCache" | Add-Content -Path $env:GITHUB_ENV
+          $now = (Get-Date).ToUniversalTime()
+          $week = $now.ToString('yyyy-MM') + '-w' + [int][Math]::Ceiling($now.Day / 7.0)
+          "week=$week" | Add-Content -Path $env:GITHUB_OUTPUT
+          "path=$uvCache" | Add-Content -Path $env:GITHUB_OUTPUT
+      - name: Cache uv downloads and compiled arm64 wheels
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.uv-cache-meta.outputs.path }}
+          key: uv-win-arm64-${{ steps.uv-cache-meta.outputs.week }}-${{ hashFiles('.python-version') }}
       - name: Install official Hermes without interactive setup
         shell: pwsh
         run: |
