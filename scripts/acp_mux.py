@@ -2840,7 +2840,11 @@ def _rewrite_session_new_models(
             options = opt.get("options")
             if not isinstance(options, list):
                 continue
-            present = {value for value, _ in _iter_model_option_entries(options)}
+            present = {
+                v for v, _ in _iter_model_option_entries(options)
+            } | {
+                v for v, _ in _iter_model_option_entries(opt.get("groups"))
+            }
             for mid, name in union:
                 if mid in present:
                     continue
@@ -3473,6 +3477,7 @@ class _ModelCapabilityRelay:
             return line
         request_id = payload.get("id")
         pending_model = ""
+        is_new_session = False
         if (
             "method" not in payload
             and isinstance(request_id, (int, str))
@@ -3480,6 +3485,8 @@ class _ModelCapabilityRelay:
         ):
             with self._lock:
                 pending_model = self._pending_models.pop(request_id, "")
+                is_new_session = request_id in self._new_session_ids
+                self._new_session_ids.discard(request_id)
         out_line = line
         if "method" not in payload and "error" not in payload:
             entries = _extract_session_model_entries(payload.get("result"))
@@ -3487,9 +3494,6 @@ class _ModelCapabilityRelay:
                 _record_account_models(
                     home, label, [mid for mid, _ in entries], names=dict(entries)
                 )
-            with self._lock:
-                is_new_session = request_id in self._new_session_ids
-                self._new_session_ids.discard(request_id)
             if is_new_session:
                 rewritten = _rewrite_session_new_models(payload, time.time())
                 if rewritten is not None:

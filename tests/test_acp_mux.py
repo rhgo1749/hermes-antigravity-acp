@@ -1979,3 +1979,110 @@ def test_rewrite_session_new_models_preserves_live_surface(env):
         "result": {"stopReason": "end_turn"},
     }
     assert acp_mux._rewrite_session_new_models(untouched, now) is None
+
+
+def test_model_capability_relay_discards_errored_session_new_id(env):
+    now = time.time()
+    cached_home = str(env / "cached")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("cached", cached_home): {
+                        "models": ["fake-model-extra"],
+                        "model_names": {"fake-model-extra": "Extra One"},
+                        "models_observed_at": now - 5,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+    relay = acp_mux._ModelCapabilityRelay()
+    relay.before({"jsonrpc": "2.0", "id": 42, "method": "session/new", "params": {}})
+    err_line = json.dumps(
+        {"jsonrpc": "2.0", "id": 42, "error": {"code": -32000, "message": "failed"}}
+    ) + "\n"
+    assert relay.after(err_line, str(env / "live"), "live") == err_line
+    assert 42 not in relay._new_session_ids
+
+    # A subsequent non-session/new response reusing id=42 must not be rewritten.
+    relay.before({"jsonrpc": "2.0", "id": 42, "method": "session/load", "params": {}})
+    follow_line = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "fake-model-local",
+                        "options": [{"value": "fake-model-local"}],
+                    }
+                ]
+            },
+        }
+    ) + "\n"
+    out = relay.after(follow_line, str(env / "live"), "live")
+    assert out == follow_line
+    opts = json.loads(out)["result"]["configOptions"][0]["options"]
+    assert [entry["value"] for entry in opts] == ["fake-model-local"]
+
+
+def test_rewrite_session_new_models_deduplicates_config_options_groups(env):
+    now = 1_000_000.0
+    cached_home = str(env / "cached")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("cached", cached_home): {
+                        "models": ["fake-model-grouped", "fake-model-missing"],
+                        "model_names": {
+                            "fake-model-grouped": "Grouped One",
+                            "fake-model-missing": "Missing One",
+                        },
+                        "models_observed_at": now - 5,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-local",
+                    "options": [{"value": "fake-model-local", "name": "Local One"}],
+                    "groups": [
+                        {
+                            "group": "grouped",
+                            "options": [
+                                {"value": "fake-model-grouped", "name": "Grouped One"}
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    rewritten = acp_mux._rewrite_session_new_models(payload, now)
+    assert rewritten is not None
+    option = json.loads(rewritten)["result"]["configOptions"][0]
+    values = [entry["value"] for entry in option["options"]]
+    assert values == ["fake-model-local", "fake-model-missing"]
+    assert "fake-model-grouped" not in values
+    assert option["groups"][0]["options"] == [
+        {"value": "fake-model-grouped", "name": "Grouped One"}
+    ]
