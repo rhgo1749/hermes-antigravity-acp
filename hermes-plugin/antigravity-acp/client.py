@@ -934,20 +934,6 @@ def _desired_thinking_level(reasoning_effort: object) -> tuple[str | None, str]:
     return (mapped, "reasoning_effort") if mapped else (None, "")
 
 
-def _env_override_present() -> bool:
-    return bool(os.environ.get(_THINKING_LEVEL_ENV, "").strip())
-
-
-def _config_thinking_override_present() -> bool:
-    cfg = _plugin_config.get_setting("thinking_level")
-    if not isinstance(cfg, str):
-        return False
-    cfg_norm = cfg.strip().lower()
-    if not cfg_norm or cfg_norm == "auto":
-        return False
-    return cfg_norm in _VALID_THINKING_LEVELS or cfg_norm in _REASONING_EFFORT_TO_THINKING_LEVEL
-
-
 def _thinking_level_selection(
     session: dict[str, Any], desired: str
 ) -> tuple[str, dict[str, str]] | None:
@@ -4442,7 +4428,8 @@ class AntigravityACPClient:
         **_: Any,
     ) -> Any:
         request_messages = messages or []
-        requested_thinking_level, _ = _desired_thinking_level(reasoning_effort)
+        requested_thinking_level, requested_thinking_source = _desired_thinking_level(reasoning_effort)
+        thinking_source = requested_thinking_source or "request"
         active_tools = tools
         # llm_backend mode derives no conversation affinity: the
         # conversation_registry get/put below short-circuits on the empty key,
@@ -4611,6 +4598,7 @@ class AntigravityACPClient:
                 image_blocks=image_blocks,
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=requested_thinking_level,
+                thinking_level_source=thinking_source,
                 sent_anchor=sent_anchor,
             )
             tool_calls: list[Any] = []
@@ -4639,6 +4627,7 @@ class AntigravityACPClient:
                     full_prompt_text=full_prompt_text,
                     replay_image_blocks=replay_image_blocks,
                     thinking_level=requested_thinking_level,
+                    thinking_level_source=thinking_source,
                     timeout_seconds=timeout_seconds,
                     started=started,
                     reasoning=reasoning,
@@ -4700,6 +4689,7 @@ class AntigravityACPClient:
                         image_blocks=replay_image_blocks,
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        thinking_level_source=thinking_source,
                         sent_anchor=sent_anchor,
                     )
                     tool_calls, cleaned_text, correction_result, reasoning, _used = (
@@ -4713,6 +4703,7 @@ class AntigravityACPClient:
                             full_prompt_text=corrected_prompt,
                             replay_image_blocks=replay_image_blocks,
                             thinking_level=requested_thinking_level,
+                            thinking_level_source=thinking_source,
                             timeout_seconds=timeout_seconds,
                             started=started,
                             reasoning=reasoning,
@@ -4785,6 +4776,7 @@ class AntigravityACPClient:
                         image_blocks=(),
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        thinking_level_source=thinking_source,
                         sent_anchor=sent_anchor,
                     )
                     if correction_result.get("session_rebuilt"):
@@ -4803,6 +4795,7 @@ class AntigravityACPClient:
                             full_prompt_text=correction_full_prompt,
                             replay_image_blocks=replay_image_blocks,
                             thinking_level=requested_thinking_level,
+                            thinking_level_source=thinking_source,
                             timeout_seconds=timeout_seconds,
                             started=started,
                             reasoning=reasoning,
@@ -4885,6 +4878,7 @@ class AntigravityACPClient:
                         image_blocks=(),
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        thinking_level_source=thinking_source,
                         sent_anchor=sent_anchor,
                     )
                     if correction_result.get("session_rebuilt"):
@@ -4903,6 +4897,7 @@ class AntigravityACPClient:
                             full_prompt_text=correction_full_prompt,
                             replay_image_blocks=replay_image_blocks,
                             thinking_level=requested_thinking_level,
+                            thinking_level_source=thinking_source,
                             timeout_seconds=timeout_seconds,
                             started=started,
                             reasoning=reasoning,
@@ -5793,6 +5788,7 @@ class AntigravityACPClient:
         replay_image_blocks: tuple[dict[str, str], ...],
         thinking_level: str | None,
         timeout_seconds: float,
+        thinking_level_source: str = "request",
         started: float,
         reasoning: str = "",
         dropped_output_acc: list[int] | None = None,
@@ -5910,6 +5906,7 @@ class AntigravityACPClient:
                     image_blocks=(),
                     replay_image_blocks=replay_image_blocks,
                     thinking_level=thinking_level,
+                    thinking_level_source=thinking_level_source,
                     strict_same_session=True,
                     sent_anchor=sent_anchor,
                 )
@@ -5944,6 +5941,7 @@ class AntigravityACPClient:
         image_blocks: tuple[dict[str, str], ...] = (),
         replay_image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
+        thinking_level_source: str = "request",
         strict_same_session: bool = False,
         sent_anchor: list[str] | None = None,
     ) -> tuple[str, str]:
@@ -5974,6 +5972,7 @@ class AntigravityACPClient:
                 image_blocks=image_blocks,
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=thinking_level,
+                thinking_level_source=thinking_level_source,
                 strict_same_session=strict_same_session,
                 sent_anchor=sent_anchor,
             )
@@ -5994,6 +5993,7 @@ class AntigravityACPClient:
         image_blocks: tuple[dict[str, str], ...] = (),
         replay_image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
+        thinking_level_source: str = "request",
         strict_same_session: bool = False,
         sent_anchor: list[str] | None = None,
     ) -> tuple[str, str]:
@@ -6023,6 +6023,7 @@ class AntigravityACPClient:
                     timeout_seconds=remaining,
                     model=model,
                     thinking_level=thinking_level,
+                    thinking_level_source=thinking_level_source,
                     affinity_key=affinity_key,
                     resume_session_id=next_resume,
                     session_result=session_result,
@@ -6184,6 +6185,7 @@ class AntigravityACPClient:
         activity_out: dict[str, Any] | None = None,
         image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
+        thinking_level_source: str = "request",
         strict_same_session: bool = False,
     ) -> tuple[str, str]:
         requested_model = str(model or "").strip()
@@ -6368,11 +6370,7 @@ class AntigravityACPClient:
                             "Antigravity ACP does not offer thinking level %r (source %s); "
                             "using the session default %r.",
                             thinking_level,
-                            (
-                                "env"
-                                if _env_override_present()
-                                else ("config" if _config_thinking_override_present() else "request")
-                            ),
+                            thinking_level_source or "request",
                             thinking_option.get("currentValue") or "unreported",
                         )
                     else:

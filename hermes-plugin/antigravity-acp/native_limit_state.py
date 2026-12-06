@@ -36,14 +36,6 @@ class NativeLimitState:
     updated_at: float
 
 
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
-
-
 def _profile_neutral_hermes_home(path: Path) -> Path:
     """Collapse a profile-scoped Hermes home to the shared Hermes root."""
     resolved = path.expanduser().resolve()

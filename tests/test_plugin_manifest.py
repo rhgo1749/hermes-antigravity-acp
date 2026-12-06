@@ -33,7 +33,7 @@ def _parse_manifest() -> tuple[dict[str, str], dict[str, dict[str, str]]]:
     for raw in MANIFEST.read_text(encoding="utf-8").splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
-        if not raw.startswith((" ", "	", "-")):
+        if not raw.startswith((" ", "\t", "-")):
             key, sep, value = raw.partition(":")
             assert sep, f"manifest line is not a key/value pair: {raw!r}"
             key_name = key.strip()

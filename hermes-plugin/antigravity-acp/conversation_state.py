@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -65,14 +64,6 @@ class ACPConversationState:
     # ACP resume responses may omit model metadata; preserve the model actually
     # active for this native session so later completions remain attributable.
     effective_model: str = ""
-
-
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
 
 
 def _decode_state(raw: object) -> ACPConversationState | None:

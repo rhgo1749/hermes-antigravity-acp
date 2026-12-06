@@ -41,17 +41,6 @@ _PROBE_TIMEOUT_SECONDS = 60.0
 _DISCOVERY_TIMEOUT_SECONDS = 60.0
 
 
-def _env_timeout(name: str, default: float) -> float:
-    """Positive float from ``name`` or ``default``; junk falls back silently."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
 _DEFAULT_RATE_LIMIT_RETRIES = 2
 _MAX_RATE_LIMIT_RETRIES = 8
 # JSON-RPC code the official server returns when a session request arrives

@@ -24,8 +24,6 @@ import importlib.util
 import inspect
 import json
 import logging
-import math
-import os
 import queue
 import re
 import secrets
@@ -82,16 +80,6 @@ IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"
-
-
-def _env_number(name: str, default: float, *, minimum: float) -> float:
-    """Operator override read per call; garbage, non-finite or values below ``minimum`` fall back to the default."""
-    raw = os.environ.get(name, "").strip()
-    try:
-        value = float(raw) if raw else default
-    except ValueError:
-        return default
-    return value if math.isfinite(value) and value >= minimum else default
 
 
 def default_max_failovers() -> int:
@@ -1776,6 +1764,7 @@ class Conversation:
         return usage
 
     def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
+        step_deadline = self.step_deadline
         while True:
             if token.is_set():
                 raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
@@ -1792,7 +1781,6 @@ class Conversation:
             try:
                 egen, kind, payload = self.events.get(timeout=0.2)
             except queue.Empty:
-                step_deadline = self.step_deadline
                 if time.monotonic() - self.last_activity > step_deadline:
                     raise self._fail(gen, "step-timeout", StepTimeout(
                         f"no Antigravity activity for {step_deadline:.0f}s")) from None

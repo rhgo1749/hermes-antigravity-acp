@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -41,6 +42,11 @@ CANONICAL_PLUGIN_IDS: tuple[str, ...] = (
     "model-providers/antigravity-acp",
     "antigravity-acp",
 )
+
+try:
+    _PLUGIN_ROOT: Path | None = Path(__file__).resolve().parents[1]
+except OSError:  # pragma: no cover - defensive
+    _PLUGIN_ROOT = None
 
 _MAX_CACHED_CONFIGS = 16
 _cache_lock = threading.Lock()
@@ -82,15 +88,15 @@ def _resolve_hermes_home() -> Path | None:
 def _candidate_plugin_ids(hermes_home: Path) -> tuple[str, ...]:
     """Ordered ``plugins.entries`` keys where this plugin's settings may live."""
     ids: list[str] = []
-    try:
-        plugin_root = Path(__file__).resolve().parents[1]
-        plugins_dir = (hermes_home / "plugins").resolve()
-        if plugin_root.is_relative_to(plugins_dir):
-            rel = plugin_root.relative_to(plugins_dir).as_posix()
-            if rel and rel != ".":
-                ids.append(rel)
-    except OSError:
-        pass
+    if _PLUGIN_ROOT is not None:
+        try:
+            plugins_dir = (hermes_home / "plugins").resolve()
+            if _PLUGIN_ROOT.is_relative_to(plugins_dir):
+                rel = _PLUGIN_ROOT.relative_to(plugins_dir).as_posix()
+                if rel and rel != ".":
+                    ids.append(rel)
+        except OSError:
+            pass
     for candidate in CANONICAL_PLUGIN_IDS:
         if candidate not in ids:
             ids.append(candidate)
@@ -101,11 +107,17 @@ def _candidate_plugin_ids(hermes_home: Path) -> tuple[str, ...]:
 
 
 def _strip_yaml_comment(line: str) -> str:
-    """Remove trailing ``# comment`` outside single or double quotes."""
+    """Remove trailing ``# comment`` outside token-opening single or double quotes."""
     in_single = False
     in_double = False
     escaped = False
-    for idx, ch in enumerate(line):
+    flow_depth = 0
+    seen_kv_colon = False
+    can_open_quote = True
+    idx = 0
+    length = len(line)
+    while idx < length:
+        ch = line[idx]
         if in_double:
             if escaped:
                 escaped = False
@@ -115,14 +127,42 @@ def _strip_yaml_comment(line: str) -> str:
                 in_double = False
         elif in_single:
             if ch == "'":
+                if idx + 1 < length and line[idx + 1] == "'":
+                    idx += 2
+                    continue
                 in_single = False
         else:
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            if ch == "#" and (idx == 0 or line[idx - 1].isspace()):
                 return line[:idx]
+            if can_open_quote and ch == '"':
+                in_double = True
+                can_open_quote = False
+            elif can_open_quote and ch == "'":
+                in_single = True
+                can_open_quote = False
+            elif ch.isspace():
+                pass
+            elif idx == 0 and ch == "-" and (length == 1 or line[1].isspace()):
+                can_open_quote = True
+            elif ch in ("[", "{"):
+                flow_depth += 1
+                can_open_quote = True
+            elif ch in ("]", "}"):
+                flow_depth = max(0, flow_depth - 1)
+                can_open_quote = False
+            elif ch == "," and flow_depth > 0:
+                can_open_quote = True
+            elif ch == ":" and (idx + 1 == length or line[idx + 1].isspace()):
+                if flow_depth > 0:
+                    can_open_quote = True
+                elif not seen_kv_colon:
+                    seen_kv_colon = True
+                    can_open_quote = True
+                else:
+                    can_open_quote = False
+            else:
+                can_open_quote = False
+        idx += 1
     if in_single or in_double:
         raise ValueError("unclosed quoted string in YAML")
     return line
@@ -154,7 +194,10 @@ def _split_yaml_kv(content: str) -> tuple[str, str]:
     in_single = False
     in_double = False
     escaped = False
-    for idx, ch in enumerate(content):
+    idx = 0
+    length = len(content)
+    while idx < length:
+        ch = content[idx]
         if in_double:
             if escaped:
                 escaped = False
@@ -164,13 +207,16 @@ def _split_yaml_kv(content: str) -> tuple[str, str]:
                 in_double = False
         elif in_single:
             if ch == "'":
+                if idx + 1 < length and content[idx + 1] == "'":
+                    idx += 2
+                    continue
                 in_single = False
         else:
-            if ch == '"':
+            if idx == 0 and ch == '"':
                 in_double = True
-            elif ch == "'":
+            elif idx == 0 and ch == "'":
                 in_single = True
-            elif ch == ":" and (idx + 1 == len(content) or content[idx + 1].isspace()):
+            elif ch == ":" and (idx + 1 == length or content[idx + 1].isspace()):
                 raw_key = content[:idx].strip()
                 if not raw_key:
                     raise ValueError("empty mapping key")
@@ -181,6 +227,7 @@ def _split_yaml_kv(content: str) -> tuple[str, str]:
                 else:
                     key = raw_key
                 return key, content[idx + 1 :].strip()
+        idx += 1
     raise ValueError("expected key: value mapping entry")
 
 
@@ -239,7 +286,11 @@ def _split_flow_items(text: str) -> list[str]:
     in_single = False
     in_double = False
     escaped = False
-    for idx, ch in enumerate(text):
+    can_open_quote = True
+    idx = 0
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
         if in_double:
             if escaped:
                 escaped = False
@@ -249,21 +300,38 @@ def _split_flow_items(text: str) -> list[str]:
                 in_double = False
         elif in_single:
             if ch == "'":
+                if idx + 1 < length and text[idx + 1] == "'":
+                    idx += 2
+                    continue
                 in_single = False
         else:
-            if ch == '"':
+            if can_open_quote and ch == '"':
                 in_double = True
-            elif ch == "'":
+                can_open_quote = False
+            elif can_open_quote and ch == "'":
                 in_single = True
+                can_open_quote = False
+            elif ch.isspace():
+                pass
             elif ch in "{[":
                 depth += 1
+                can_open_quote = True
             elif ch in "}]":
                 depth -= 1
                 if depth < 0:
                     raise ValueError("unbalanced brackets in flow collection")
+                can_open_quote = False
             elif ch == "," and depth == 0:
                 items.append(text[start:idx].strip())
                 start = idx + 1
+                can_open_quote = True
+            elif ch == "," and depth > 0:
+                can_open_quote = True
+            elif ch == ":" and (idx + 1 == length or text[idx + 1].isspace()):
+                can_open_quote = True
+            else:
+                can_open_quote = False
+        idx += 1
     if depth != 0:
         raise ValueError("unbalanced brackets in flow collection")
     tail = text[start:].strip()
@@ -303,33 +371,30 @@ def _parse_yaml_mapping_stdlib(raw_text: str) -> dict[str, Any]:
         if not raw_line.strip():
             continue
         stripped_leading = raw_line.lstrip(" ")
-        if stripped_leading.startswith("\t"):
-            return {}
         indent = len(raw_line) - len(stripped_leading)
         if block_scalar_parent_indent is not None:
             if indent > block_scalar_parent_indent:
                 continue
             block_scalar_parent_indent = None
+        if stripped_leading.startswith("\t"):
+            return {}
         if stripped_leading.startswith("#"):
             continue
         if indent == 0 and stripped_leading.strip() in ("---", "..."):
             if stripped_leading.strip() == "...":
                 break
             continue
-        clean = _strip_yaml_comment(stripped_leading).rstrip()
-        if not clean:
-            continue
 
-        is_seq_item = clean == "-" or clean.startswith("- ")
+        is_seq_line = stripped_leading.rstrip() == "-" or stripped_leading.startswith("- ")
         while len(stack) > 1:
             top_frame = stack[-1]
             if top_frame[0] == "skip":
                 owner_indent = top_frame[1]
-                if indent < owner_indent or (indent == owner_indent and not is_seq_item):
+                if indent < owner_indent or (indent == owner_indent and not is_seq_line):
                     stack.pop()
                     continue
                 break
-            if is_seq_item and indent == top_frame[1] and not top_frame[2] and top_frame[3] is None:
+            if is_seq_line and indent == top_frame[1] and not top_frame[2] and top_frame[3] is None:
                 break
             if indent <= top_frame[1]:
                 stack.pop()
@@ -339,6 +404,12 @@ def _parse_yaml_mapping_stdlib(raw_text: str) -> dict[str, Any]:
         top = stack[-1]
         if top[0] == "skip":
             continue
+
+        clean = _strip_yaml_comment(stripped_leading).rstrip()
+        if not clean:
+            continue
+
+        is_seq_item = clean == "-" or clean.startswith("- ")
 
         # Sequence entry: e.g. lists inside unrelated config.yaml sections.
         if is_seq_item:
@@ -392,13 +463,13 @@ def _load_config_mapping() -> tuple[dict[str, Any], Path | None]:
         return {}, None
     config_path = hermes_home / "config.yaml"
     try:
-        stat = config_path.stat()
+        st = config_path.stat()
     except OSError:
         return {}, hermes_home
-    if not config_path.is_file():
+    if not stat.S_ISREG(st.st_mode):
         return {}, hermes_home
     cache_key = str(config_path)
-    stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
     with _cache_lock:
         cached = _config_cache.get(cache_key)
         if cached is not None and cached[0] == stamp:
@@ -464,11 +535,17 @@ def resolve_int(
         return value
 
     cfg = get_setting(key)
-    if cfg is None or isinstance(cfg, bool) or not isinstance(cfg, int):
+    if cfg is None or isinstance(cfg, bool):
         return default
-    if minimum is not None and cfg < minimum:
+    if isinstance(cfg, int):
+        value = cfg
+    elif isinstance(cfg, float) and math.isfinite(cfg) and cfg.is_integer():
+        value = int(cfg)
+    else:
         return default
-    return cfg
+    if minimum is not None and value < minimum:
+        return default
+    return value
 
 
 def resolve_float(

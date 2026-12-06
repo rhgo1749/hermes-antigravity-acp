@@ -453,3 +453,78 @@ def test_parked_spawn_initialize_timeout_and_mux_affinity_env_from_config(monkey
     assert proc.pid == 99999
     assert captured_env.get("ACP_MUX_AFFINITY_TTL_SECONDS") == "4321"
     assert captured_env.get("ACP_MUX_AFFINITY_MAX_ENTRIES") == "99"
+
+
+def test_stdlib_yaml_parser_handles_apostrophes_skipped_lists_and_tabbed_blocks(
+    monkeypatch, tmp_path
+) -> None:
+    home = tmp_path / "hermes"
+    _load_standalone_parked(monkeypatch, home)
+    pc = sys.modules["antigravity_acp_mcp.plugin_config"]
+    monkeypatch.setattr(pc, "yaml", None)
+
+    _write_config(
+        home,
+        "user:\n"
+        "  prompt: Don't panic when apostrophes appear # trailing comment\n"
+        '  quote_mid: say "hello without closing\n'
+        "  single_escaped: 'Don''t strip # inside quotes' # trailing comment\n"
+        "  flow_mixed: [Don't, 'a''b#c', \"x#y\"] # trailing comment\n"
+        "  prompts:\n"
+        "    - Don't break skipped list items\n"
+        '    - "multiline skipped\n'
+        '      continues cleanly"\n'
+        "notes: |\n"
+        "  \tindented line starting with a tab inside literal block\n"
+        "summary: >\n"
+        "  \tindented line starting with a tab inside folded block\n"
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        max_idle_warm: 6\n"
+        "        thinking_level: 'high'\n",
+    )
+    assert pc.get_setting("max_idle_warm") == 6
+    assert pc.get_setting("thinking_level") == "high"
+
+
+def test_resolve_int_accepts_whole_number_float_and_rejects_fractional(
+    monkeypatch, tmp_path
+) -> None:
+    home = tmp_path / "hermes"
+    _clear_acp_env(monkeypatch)
+    _load_standalone_parked(monkeypatch, home)
+    pc = sys.modules["antigravity_acp_mcp.plugin_config"]
+
+    cfg = _write_config(
+        home,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        max_idle_warm: 4.0\n"
+        "        max_sessions_per_conn: 1.5\n"
+        "        state_max_entries: .nan\n",
+    )
+    assert pc.resolve_int("max_idle_warm", "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM", 2, minimum=0) == 4
+    assert (
+        pc.resolve_int(
+            "max_sessions_per_conn", "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN", 3, minimum=1
+        )
+        == 3
+    )
+    assert (
+        pc.resolve_int("state_max_entries", "HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES", 512, minimum=1)
+        == 512
+    )
+
+    _bump_write(
+        cfg,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        max_idle_warm: -1.0\n",
+    )
+    assert pc.resolve_int("max_idle_warm", "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM", 2, minimum=0) == 2
