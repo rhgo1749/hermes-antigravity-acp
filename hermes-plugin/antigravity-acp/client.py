@@ -62,6 +62,7 @@ from .hermes_compat import (
     windows_hide_flags,
 )
 from .native_limit_state import native_limit_registry
+from .parked import plugin_config as _plugin_config
 from . import cgroup_containment
 from .process_teardown import (
     proc_dead_unreaped,
@@ -909,12 +910,21 @@ def _thinking_level_config_option(session: dict[str, Any]) -> dict[str, Any] | N
 
 
 def _desired_thinking_level(reasoning_effort: object) -> tuple[str | None, str]:
-    """``(level, source)`` from the profile env override, else the request's
-    ``reasoning_effort`` mapped into thinking levels. ``(None, "")`` when the
-    caller expressed nothing — the server session default then stands."""
+    """``(level, source)`` from env override, else plugin UI setting, else the
+    request's ``reasoning_effort`` mapped into thinking levels. ``(None, "")``
+    when the caller expressed nothing — the server session default then stands."""
     override = os.environ.get(_THINKING_LEVEL_ENV, "").strip().lower()
     if override:
         return (override, "env") if override in _VALID_THINKING_LEVELS else (None, "env")
+    cfg = _plugin_config.get_setting("thinking_level")
+    if isinstance(cfg, str):
+        cfg_norm = cfg.strip().lower()
+        if cfg_norm and cfg_norm != "auto":
+            if cfg_norm in _VALID_THINKING_LEVELS:
+                return cfg_norm, "config"
+            mapped = _REASONING_EFFORT_TO_THINKING_LEVEL.get(cfg_norm)
+            if mapped:
+                return mapped, "config"
     effort = str(reasoning_effort or "").strip().lower()
     if not effort:
         return None, ""
@@ -926,6 +936,16 @@ def _desired_thinking_level(reasoning_effort: object) -> tuple[str | None, str]:
 
 def _env_override_present() -> bool:
     return bool(os.environ.get(_THINKING_LEVEL_ENV, "").strip())
+
+
+def _config_thinking_override_present() -> bool:
+    cfg = _plugin_config.get_setting("thinking_level")
+    if not isinstance(cfg, str):
+        return False
+    cfg_norm = cfg.strip().lower()
+    if not cfg_norm or cfg_norm == "auto":
+        return False
+    return cfg_norm in _VALID_THINKING_LEVELS or cfg_norm in _REASONING_EFFORT_TO_THINKING_LEVEL
 
 
 def _thinking_level_selection(
@@ -3856,15 +3876,57 @@ POSTPROCESSING_POLICIES = (POSTPROCESSING_POLICY_AGENT, POSTPROCESSING_POLICY_LL
 # ``_active_processes`` so ``close()`` never kills them; ``atexit``, the
 # idle TTL, the per-key pool cap, and the process-wide pool cap bound their
 # lifetime instead.
-_WARM_IDLE_TTL_SECONDS = float(
-    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS", "30")
-)
-_WARM_POOL_MAX_PER_KEY = int(
-    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY", "2")
-)
-_WARM_POOL_MAX_TOTAL = int(
-    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL", "6")
-)
+def _warm_idle_ttl_seconds() -> float:
+    return _plugin_config.resolve_float(
+        "warm_ttl_seconds",
+        "HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS",
+        30.0,
+        minimum=0.0,
+    )
+
+
+def _warm_pool_max_per_key() -> int:
+    return _plugin_config.resolve_int(
+        "warm_max_per_key",
+        "HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY",
+        2,
+        minimum=0,
+    )
+
+
+def _warm_pool_max_total() -> int:
+    return _plugin_config.resolve_int(
+        "warm_max_total",
+        "HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL",
+        6,
+        minimum=0,
+    )
+
+
+_WARM_IDLE_TTL_SECONDS = _warm_idle_ttl_seconds()
+_WARM_POOL_MAX_PER_KEY = _warm_pool_max_per_key()
+_WARM_POOL_MAX_TOTAL = _warm_pool_max_total()
+_INITIAL_WARM_IDLE_TTL_SECONDS = _WARM_IDLE_TTL_SECONDS
+_INITIAL_WARM_POOL_MAX_PER_KEY = _WARM_POOL_MAX_PER_KEY
+_INITIAL_WARM_POOL_MAX_TOTAL = _WARM_POOL_MAX_TOTAL
+
+
+def _effective_warm_idle_ttl() -> float:
+    if _WARM_IDLE_TTL_SECONDS != _INITIAL_WARM_IDLE_TTL_SECONDS:
+        return max(0.0, float(_WARM_IDLE_TTL_SECONDS))
+    return _warm_idle_ttl_seconds()
+
+
+def _effective_warm_max_per_key() -> int:
+    if _WARM_POOL_MAX_PER_KEY != _INITIAL_WARM_POOL_MAX_PER_KEY:
+        return max(0, int(_WARM_POOL_MAX_PER_KEY))
+    return _warm_pool_max_per_key()
+
+
+def _effective_warm_max_total() -> int:
+    if _WARM_POOL_MAX_TOTAL != _INITIAL_WARM_POOL_MAX_TOTAL:
+        return max(0, int(_WARM_POOL_MAX_TOTAL))
+    return _warm_pool_max_total()
 _warm_pool_lock = threading.Lock()
 # key: (command, args tuple, cwd, affinity key) -> list of parked entries.
 # entry: {proc, inbox, stderr_tail, stderr_reader, next_id, idle_since, key}
@@ -3908,6 +3970,7 @@ def _sweep_warm_pool_locked(
     now: float, victims: list[dict[str, Any]]
 ) -> None:
     """Evict dead and TTL-expired entries across all pool keys and remove empty buckets."""
+    idle_ttl = _effective_warm_idle_ttl()
     for pool_key, entries in list(_warm_pool.items()):
         kept: list[dict[str, Any]] = []
         for parked in entries:
@@ -3915,7 +3978,7 @@ def _sweep_warm_pool_locked(
             # terminate_process_tree UNREAPED so its owned group can
             # still be captured and swept.
             if proc_dead_unreaped(parked["proc"]) or (
-                now - parked["idle_since"] > _WARM_IDLE_TTL_SECONDS
+                now - parked["idle_since"] > idle_ttl
             ):
                 victims.append(parked)
             else:
@@ -4052,7 +4115,7 @@ class AntigravityACPClient:
         acp_cwd: str | None = None,
         command: str | None = None,
         args: list[str] | None = None,
-        rate_limit_retries: int = 2,
+        rate_limit_retries: int | None = None,
         postprocessing_policy: str = POSTPROCESSING_POLICY_AGENT,
         **_: Any,
     ) -> None:
@@ -4063,7 +4126,15 @@ class AntigravityACPClient:
         selected_args = acp_args if acp_args is not None else args
         self._acp_args = list(selected_args) if selected_args is not None else []
         self._acp_cwd = _resolve_acp_working_directory(acp_cwd)
-        self._rate_limit_retries = max(0, min(int(rate_limit_retries), 8))
+        if rate_limit_retries is None:
+            resolved_retries = _plugin_config.resolve_int(
+                "rate_limit_retries",
+                "HERMES_ANTIGRAVITY_ACP_RATE_LIMIT_RETRIES",
+                2,
+            )
+        else:
+            resolved_retries = int(rate_limit_retries)
+        self._rate_limit_retries = max(0, min(resolved_retries, 8))
         # Fail closed on a misspelled policy name: silently falling back to a
         # different postprocessing set would change security-relevant behavior.
         if (
@@ -4196,7 +4267,7 @@ class AntigravityACPClient:
                 # terminate_process_tree UNREAPED so its owned group can
                 # still be captured and swept.
                 dead = proc_dead_unreaped(entry["proc"])
-                expired = now - entry["idle_since"] > _WARM_IDLE_TTL_SECONDS
+                expired = now - entry["idle_since"] > _effective_warm_idle_ttl()
                 if dead or expired:
                     victims.append(entry)
                     continue
@@ -4238,7 +4309,7 @@ class AntigravityACPClient:
             _sweep_warm_pool_locked(now, victims)
             bucket = _warm_pool.setdefault(entry["key"], [])
             bucket.append(entry)
-            max_per_key = max(0, _WARM_POOL_MAX_PER_KEY)
+            max_per_key = _effective_warm_max_per_key()
             while len(bucket) > max_per_key:
                 oldest_idx = min(
                     range(len(bucket)), key=lambda i: bucket[i]["idle_since"]
@@ -4246,7 +4317,7 @@ class AntigravityACPClient:
                 victims.append(bucket.pop(oldest_idx))
             if not bucket:
                 _warm_pool.pop(entry["key"], None)
-            max_total = max(0, _WARM_POOL_MAX_TOTAL)
+            max_total = _effective_warm_max_total()
             total_parked = sum(len(entries) for entries in _warm_pool.values())
             while total_parked > max_total:
                 oldest_key, oldest_idx, _ = min(
@@ -5094,11 +5165,11 @@ class AntigravityACPClient:
         # writes its own bounded trace file; pids are the join key.
         if self._trace is not None:
             child_env["ACP_MUX_TRACE"] = "1"
-        child_env["ACP_MUX_AFFINITY_TTL_SECONDS"] = os.environ.get(
-            "HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS", "86400"
+        child_env["ACP_MUX_AFFINITY_TTL_SECONDS"] = str(
+            conversation_registry._ttl_seconds()
         )
-        child_env["ACP_MUX_AFFINITY_MAX_ENTRIES"] = os.environ.get(
-            "HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES", "512"
+        child_env["ACP_MUX_AFFINITY_MAX_ENTRIES"] = str(
+            conversation_registry._max_entries()
         )
         par_pin = _read_par_pin()
         if par_pin is not None:
@@ -6297,7 +6368,11 @@ class AntigravityACPClient:
                             "Antigravity ACP does not offer thinking level %r (source %s); "
                             "using the session default %r.",
                             thinking_level,
-                            "env" if _env_override_present() else "request",
+                            (
+                                "env"
+                                if _env_override_present()
+                                else ("config" if _config_thinking_override_present() else "request")
+                            ),
                             thinking_option.get("currentValue") or "unreported",
                         )
                     else:

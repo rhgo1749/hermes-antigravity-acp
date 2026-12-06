@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .parked import plugin_config as _plugin_config
 from .parked import usage_store as _usage_store
 from .parked.usage_store import (
     STATE_VERSION as _STATE_VERSION,
@@ -138,14 +139,20 @@ class ConversationStateRegistry:
 
     @staticmethod
     def _ttl_seconds() -> int:
-        return _positive_int_env(
-            "HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS", _DEFAULT_TTL_SECONDS
+        return _plugin_config.resolve_int(
+            "state_ttl_seconds",
+            "HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS",
+            _DEFAULT_TTL_SECONDS,
+            minimum=1,
         )
 
     @staticmethod
     def _max_entries() -> int:
-        return _positive_int_env(
-            "HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES", _DEFAULT_MAX_ENTRIES
+        return _plugin_config.resolve_int(
+            "state_max_entries",
+            "HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES",
+            _DEFAULT_MAX_ENTRIES,
+            minimum=1,
         )
 
     def _purge(self, states: dict[str, ACPConversationState], now: float) -> bool:
