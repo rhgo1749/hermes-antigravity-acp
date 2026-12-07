@@ -178,6 +178,7 @@ Resolution precedence (strict):
 | Setting key | Type / Choices | Default | Environment override |
 |---|---|---|---|
 | `thinking_level` | `auto` / `low` / `medium` / `high` / `xhigh` | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` / `HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL` |
+| `collapse_effort_models` (Parked-MCP only) | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS` |
 | `max_idle_warm` | `int` (>=0) | `4` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` |
 | `idle_ttl_seconds` | `float` (>=0) | `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS` |
 | `max_sessions_per_conn` | `int` (>=1) | `3` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN` |
