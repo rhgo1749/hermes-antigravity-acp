@@ -198,6 +198,8 @@ Resolution precedence (strict):
 | `trace` | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_TRACE` |
 | `trace_silence_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS` |
 
+> **Note (`collapse_effort_models` mid-thread effort changes):** When switching between explicit composite models in the picker, Hermes warns about accumulated context before changing models. With `collapse_effort_models` enabled, changing `reasoning_effort` mid-conversation keeps the same base model ID in the picker so that warning does not trigger—however, Parked-MCP still opens a fresh ACP session whenever thinking changes mid-conversation and replays the accumulated context from scratch.
+
 > **Note (`plugins/model-providers/` manual installs):** Plugins installed via the catalog or `hermes plugins install` (`${HERMES_HOME}/plugins/<id>/`) appear in Hermes Desktop under `Settings > Plugins`. Manual or developer deployments placed under `${HERMES_HOME}/plugins/model-providers/<id>/` may be hidden in Hermes Desktop due to an upstream UI filter treating `model-providers/` entries as built-in providers; in that layout, configure settings via `hermes plugins config`, `${HERMES_HOME}/config.yaml` (`plugins.entries.model-providers/antigravity-acp.settings`), or `HERMES_ANTIGRAVITY_ACP_*` environment variables.
 
 ## Data, permissions, and processes (summary)
