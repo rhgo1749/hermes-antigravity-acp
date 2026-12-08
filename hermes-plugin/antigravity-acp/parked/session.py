@@ -265,6 +265,8 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
     An effort-qualified composite id offered in ``availableModels`` is an explicit selection and keeps its own
     suffix over global ``thinking``. Otherwise a composite-looking id maps to the nearest offered sibling if any,
     and ``thought_level`` is set to the nearest offered level when the picked id does not match ``thinking``.
+    A picked effort-group sibling caps that surface at the levels its family offers (issue #191: the session-new
+    ``thought_level`` options were authored for the default model).
     """
     models = new_result.get("models") or {}
     legacy = [str(m.get("modelId")) for m in models.get("availableModels") or []
@@ -280,9 +282,17 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
         _set_model(conn, session_id, new_result, picked)
     if not thinking or picked.rpartition("-")[2] == thinking:
         return picked  # the composite id carries the requested level itself
+    # Issue #191: the thought_level options were authored at session/new for the DEFAULT model (live: a
+    # carbon-family session still listed xhigh after the picker moved to a sibling offering none), so a
+    # picked effort-group sibling caps the surface at the levels its family really offers; an out-of-range
+    # request then clamps instead of being force-sent and refused with -32602.
+    group = effort_groups(legacy).get(picked.rpartition("-")[0])
+    family = {i.rpartition("-")[2] for i in group} if group and picked in group else None
     for option in new_result.get("configOptions") or []:
         if isinstance(option, dict) and option.get("category") == "thought_level":
             offered = [str(o.get("value")) for o in option.get("options") or [] if isinstance(o, dict)]
+            if family is not None:
+                offered = [o for o in offered if o in family]
             value = _nearest(thinking, offered)
             if value:
                 conn.request("session/set_config_option",

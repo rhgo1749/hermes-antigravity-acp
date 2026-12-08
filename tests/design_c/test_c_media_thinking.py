@@ -145,6 +145,23 @@ def test_thinking_selection(connect, model, thinking, expected, caplog):
     ) in caplog.text
 
 
+def test_picked_family_caps_a_stale_thought_surface(connect):
+    # Issue #191 (live: the carbon family offered low/medium/high but never xhigh, while the
+    # session-new thought_level surface still listed xhigh for the default model): when the
+    # picked sibling cannot offer the requested level, the clamp must use the levels the
+    # picked model really offers -- force-sending the stale surface's value is refused.
+    family = ["fake-model-d-low", "fake-model-d-medium", "fake-model-d-high"]
+    stale = [{"id": "thinking_level", "category": "thought_level",
+              "options": [{"value": v} for v in ("low", "medium", "high", "xhigh")]}]
+    conn = connect({"legacy_models": family, "config_options": stale})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                          model="fake-model-d", thinking="xhigh")
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_model", "fake-model-d-high"),
+                   ("session/set_config_option", "high")]
+    assert session.effective_model == "fake-model-d-high"
+
+
 COLLAPSE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"
 GROUPED = ["fake-model-a-low", "fake-model-a-high", "fake-model-a-xhigh", "fake-model-b-high"]
 
