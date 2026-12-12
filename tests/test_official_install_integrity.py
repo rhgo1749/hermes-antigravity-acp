@@ -828,3 +828,57 @@ def test_both_runtimes_coexist_and_cli_uninstall_is_isolated(tmp_path, monkeypat
     assert module.status(prefix, bin_dir, runtime="cli") == {
         "server_installed": False, "launcher_available": False,
     }
+
+
+# -------------------------------------------- verify()/download guidance by runtime
+
+
+def test_verify_missing_binary_guidance_names_the_selected_runtime(tmp_path):
+    module = _load_official_installer("integrity_verify_cli_guidance")
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+    with pytest.raises(RuntimeError) as cli_exc:
+        module.verify(prefix, bin_dir, runtime="cli")
+    text = str(cli_exc.value)
+    assert "Official ACP server binary is missing" in text
+    assert "'python3 scripts/install_official.py --runtime cli'" in text
+    with pytest.raises(RuntimeError) as sa_exc:
+        module.verify(prefix, bin_dir)
+    text = str(sa_exc.value)
+    # The standalone rendering stays the historical literal byte-for-byte:
+    # the hosted clean-room chain pins these fail-closed messages.
+    assert ("Install it first with 'python3 scripts/install_official.py' "
+            "(server-only path") in text
+    assert "--runtime cli" not in text
+
+
+def test_verify_version_mismatch_guidance_branches_per_runtime(tmp_path):
+    module = _load_official_installer("integrity_verify_mismatch_guidance")
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    (prefix / "9.9.9-other").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    with pytest.raises(RuntimeError) as cli_exc:
+        module.verify(prefix, bin_dir, runtime="cli")
+    text = str(cli_exc.value)
+    assert "'python3 scripts/install_official.py --runtime cli'" in text
+    # The standalone-only update hint must not leak into CLI guidance.
+    assert "install_acp.py update" not in text
+    with pytest.raises(RuntimeError) as sa_exc:
+        module.verify(prefix, bin_dir)
+    text = str(sa_exc.value)
+    assert "'python3 scripts/install_acp.py update' (or scripts/install_official.py)" in text
+    assert "--runtime cli" not in text
+
+
+def test_archive_digest_mismatch_guidance_names_the_selected_runtime(tmp_path):
+    module = _load_official_installer("integrity_verify_digest_guidance")
+    archive = tmp_path / "cli_linux_x64.tar.gz"
+    archive.write_bytes(b"fixture bytes")
+    with pytest.raises(RuntimeError) as cli_exc:
+        module._verify_archive_digest(archive, "0" * 64, runtime="cli")
+    assert "--runtime cli" in str(cli_exc.value)
+    with pytest.raises(RuntimeError) as sa_exc:
+        module._verify_archive_digest(archive, "0" * 64)
+    text = str(sa_exc.value)
+    assert "Re-run 'python3 scripts/install_official.py'; if the mismatch persists," in text
+    assert "--runtime cli" not in text

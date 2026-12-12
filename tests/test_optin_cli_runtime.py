@@ -12,8 +12,10 @@ import importlib.util
 import io
 import os
 import re
+import signal
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -389,6 +391,115 @@ def _cli_layout(tmp_path: Path, login, *, content: bytes = FAKE_BINARY,
     return registry, executable
 
 
+def test_safe_cli_auth_url_allows_both_google_oauth_paths_and_refuses_the_typo():
+    """Regression: the allowlist matches _safe_auth_url's two Google paths exactly."""
+    login = load_login()
+    for path in ("/o/oauth2/auth", "/o/oauth2/v2/auth"):
+        url = (
+            "https://accounts.google.com" + path
+            + "?client_id=fake-client&response_type=code"
+            "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+        )
+        assert login._safe_cli_auth_url(url) == url
+    # The historical typo shape (v2 path missing its /o prefix) is refused.
+    typo = (
+        "https://accounts.google.com/oauth2/v2/auth?client_id=fake-client&response_type=code"
+        "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+    )
+    with pytest.raises(login.LoginError, match="invalid login URL"):
+        login._safe_cli_auth_url(typo)
+
+
+def test_safe_cli_auth_url_requires_the_exact_relay_callback():
+    """Component-wise relay comparison: scheme/host/path/query/fragment all exact."""
+    login = load_login()
+    base = (
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&response_type=code"
+        "&redirect_uri="
+    )
+    for bad_callback in (
+        "https%3A%2F%2Fantigravity.google.evil%2Foauth-callback",   # suffix host
+        "https%3A%2F%2Fc%40antigravity.google%2Foauth-callback",   # userinfo carrier
+        "https%3A%2F%2Fantigravity.google%3A8443%2Foauth-callback",  # explicit port
+        "https%3A%2F%2Fantigravity.google%2Foauth-callback%2F",    # trailing-slash path
+        "https%3A%2F%2Fantigravity.google%2Foauth-callback%3Fx%3D1",  # query on callback
+        "http%3A%2F%2Fantigravity.google%2Foauth-callback",        # scheme downgrade
+    ):
+        with pytest.raises(login.LoginError, match="invalid login URL"):
+            login._safe_cli_auth_url(base + bad_callback)
+
+
+FAKE_STUBBORN_LOGIN = r'''
+import os, signal, subprocess, sys, time
+record = os.environ["FAKE_RECORD"]
+url = ("https://accounts.google.com/o/oauth2/v2/auth?client_id=fake-client&response_type=code"
+       "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s")
+signal.signal(signal.SIGTERM, signal.SIG_IGN)  # only SIGKILL ends this tree
+print("Open this link in a browser to log in with Google:", flush=True)
+print(url, flush=True)
+helper = subprocess.Popen(["sleep", "120"])    # joins the child's process group
+with open(record, "w", encoding="utf-8") as f:
+    f.write(f"{os.getpid()} {os.getpgid(0)} {helper.pid}\n")
+sys.stdin.readline()                           # consume the forwarded code line
+time.sleep(120)                                # never exits on its own
+'''
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_paste_login_timeout_escalates_group_kill_and_reaps_helpers(tmp_path, monkeypatch):
+    """The stubborn tree ignores SIGTERM; cleanup must KILL the whole group."""
+    login = load_login()
+    script = tmp_path / "fake_stubborn_login.py"
+    script.write_text(FAKE_STUBBORN_LOGIN, encoding="utf-8")
+    record = tmp_path / "stubborn.txt"
+    env = dict(os.environ, FAKE_RECORD=str(record))
+    signals: list[tuple[int, int]] = []
+    real_killpg = os.killpg
+
+    def spy(pgid, sig):
+        signals.append((pgid, sig))
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", spy)
+    output = io.StringIO()
+    with pytest.raises(login.LoginError, match="Login timed out"):
+        login.run_cli_paste_login(
+            [sys.executable, str(script)], env=env, timeout=2.0,
+            output=output, read_code=lambda: "FAKE_CODE",
+        )
+    leader_pid, pgid, helper_pid = (int(x) for x in record.read_text().split())
+    # TERM first (ignored by the stubborn leader), then KILL escalation — both
+    # aimed at the child's own process group, never just the direct pid.
+    assert signals == [(pgid, signal.SIGTERM), (pgid, signal.SIGKILL)]
+    if not Path("/proc").is_dir():
+        pytest.skip("group-death polling needs /proc")
+    gone = time.monotonic() + 5.0
+    while time.monotonic() < gone:
+        try:
+            stat_text = Path(f"/proc/{helper_pid}/stat").read_text(encoding="utf-8")
+            state = stat_text.rsplit(")", 1)[1].split()[0]
+            if state == "Z":  # dead, awaiting a reaper: the group kill landed
+                break
+        except (OSError, UnicodeError, IndexError):
+            break  # gone entirely
+        time.sleep(0.1)
+    else:
+        pytest.fail("login helper process survived the process-group kill")
+
+
+def test_paste_login_closed_stdin_cancels_like_an_empty_paste():
+    login = load_login()
+    cmd = [
+        sys.executable, "-c",
+        "print('Open this link in a browser to log in with Google:');"
+        "print('https://accounts.google.com/o/oauth2/v2/auth?client_id=c&response_type=code"
+        "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback')",
+    ]
+    output = io.StringIO()
+    with pytest.raises(login.LoginError, match="No authorization code was entered"):
+        login.run_cli_paste_login(cmd, env=dict(os.environ), timeout=10, output=output)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout")
 def test_cli_login_command_resolves_the_verified_binary(tmp_path, monkeypatch):
     login = load_login()
@@ -436,6 +547,32 @@ def test_cli_login_command_verifies_raw_exe_by_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(login, "_normalize_platform", lambda: ("windows", "amd64"))
     command = login._resolve_cli_login_command()
     assert command == [str(executable), "acp", "--login"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout")
+def test_cli_candidate_launch_args_follow_the_loaded_pins(tmp_path, monkeypatch):
+    """Drift guard: the candidate args come from the pin table, not a literal."""
+    login = load_login()
+    # Registry-override mode: custom args in the fake registry must surface.
+    archive = _targz(b"fixture")
+    registry = _fake_cli_registry(
+        tmp_path, executable_name="antigravity", archive=archive,
+        url_basename="cli_linux_x64.tar.gz", key=("linux", "x86_64"),
+    )
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_REGISTRY", str(registry))
+    assert login._cli_candidate_launch_args(tmp_path) == (("acp", "--process-per-session"),)
+    custom = tmp_path / "custom_registry.py"
+    custom.write_text(
+        registry.read_text(encoding="utf-8").replace(
+            '("acp", "--process-per-session")', '("acp", "--custom-flag")'),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_REGISTRY", str(custom))
+    assert login._cli_candidate_launch_args(tmp_path) == (("acp", "--custom-flag"),)
+    # Embedded mode (no registry file): the embedded pins' args surface.
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_REGISTRY", raising=False)
+    monkeypatch.setattr(login, "_registry_path", lambda: tmp_path / "missing-registry.py")
+    assert login._cli_candidate_launch_args(tmp_path) == (("acp", "--process-per-session"),)
 
 
 # ------------------------------------------------------------- main gates

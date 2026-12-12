@@ -37,6 +37,18 @@ _RUNTIME_CLI = "cli"
 _RUNTIMES = (_RUNTIME_STANDALONE, _RUNTIME_CLI)
 
 
+def _installer_command(runtime: str) -> str:
+    """The user-facing re-run command for this runtime's lifecycle guidance.
+
+    The standalone rendering is the historical literal byte-for-byte (the
+    hosted clean-room chain pins its fail-closed messages via stderr
+    contracts); the opt-in CLI adds its explicit selection flag so guidance
+    never points at the wrong runtime's install path.
+    """
+    base = "python3 scripts/install_official.py"
+    return base if runtime == _RUNTIME_STANDALONE else f"{base} --runtime {_RUNTIME_CLI}"
+
+
 def _launcher_name(runtime: str = _RUNTIME_STANDALONE) -> str:
     stem = "antigravity-acp-official" if runtime == _RUNTIME_STANDALONE else "antigravity-acp-cli"
     return stem + ".cmd" if os.name == "nt" else stem
@@ -121,7 +133,9 @@ def _validate_archive_pin(expected_sha256: str) -> str:
     return normalized
 
 
-def _verify_archive_digest(archive: Path, expected_sha256: str) -> None:
+def _verify_archive_digest(
+    archive: Path, expected_sha256: str, *, runtime: str = _RUNTIME_STANDALONE
+) -> None:
     """Compare the downloaded archive against the publisher pin before use."""
     expected = _validate_archive_pin(expected_sha256)
     digest = hashlib.sha256()
@@ -136,7 +150,7 @@ def _verify_archive_digest(archive: Path, expected_sha256: str) -> None:
             f"(expected {expected[:12]}..., got {actual[:12]}...). This is a "
             "tampered or corrupted download; the archive was rejected before "
             "extraction and no existing server or launcher was changed. Re-run "
-            "'python3 scripts/install_official.py'; if the mismatch persists, "
+            f"'{_installer_command(runtime)}'; if the mismatch persists, "
             "do NOT install these bytes — re-verify the pin against Google's "
             "first-party update feed documented in antigravity_acp/registry.py"
         )
@@ -303,12 +317,12 @@ def install(
         if retained.is_symlink():
             raise RuntimeError("Refusing a symlinked official ACP archive")
         if retained.exists():
-            _verify_archive_digest(retained, dist.sha256)
+            _verify_archive_digest(retained, dist.sha256, runtime=runtime)
         else:
             with tempfile.TemporaryDirectory(prefix=".antigravity-acp-archive-", dir=version_dir.parent) as tmp:
                 archive = Path(tmp) / "official.archive"
                 urllib.request.urlretrieve(dist.url, archive)
-                _verify_archive_digest(archive, dist.sha256)
+                _verify_archive_digest(archive, dist.sha256, runtime=runtime)
                 # Do not replace an existing file if another writer raced us.
                 os.link(archive, retained)
     else:
@@ -334,10 +348,10 @@ def install(
                     "installed or changed, and any previously installed "
                     f"version under {prefix} is untouched. Check network "
                     "access to the publisher archive URL documented in "
-                    "antigravity_acp/registry.py and re-run 'python3 "
-                    "scripts/install_official.py' (the action is idempotent)"
+                    f"antigravity_acp/registry.py and re-run '{_installer_command(runtime)}' "
+                    "(the action is idempotent)"
                 ) from exc
-            _verify_archive_digest(archive, expected_sha256)
+            _verify_archive_digest(archive, expected_sha256, runtime=runtime)
             stage = temporary / "stage"
             stage.mkdir()
             if kind == "zip":
@@ -420,7 +434,7 @@ def verify(
     if version_dir.is_symlink():
         raise RuntimeError(
             f"Official ACP installation path {version_dir} is unsafe (symlinked); "
-            "remove it manually and re-run 'python3 scripts/install_official.py'"
+            f"remove it manually and re-run '{_installer_command(runtime)}'"
         )
     if not version_dir.is_dir():
         other_versions = (
@@ -436,19 +450,23 @@ def verify(
             raise RuntimeError(
                 f"Official ACP server version mismatch: pinned {version_str} is not installed "
                 f"under {prefix} (installed: {', '.join(other_versions)}). Run "
-                "'python3 scripts/install_acp.py update' (or scripts/install_official.py) "
-                "to install the pinned version; never point Hermes at another version's launcher"
+                + (
+                    "'python3 scripts/install_acp.py update' (or scripts/install_official.py) "
+                    if runtime == _RUNTIME_STANDALONE
+                    else f"'{_installer_command(runtime)}' "
+                )
+                + "to install the pinned version; never point Hermes at another version's launcher"
             )
         raise RuntimeError(
             f"Official ACP server binary is missing: pinned {version_str} is not installed "
-            f"under {prefix}. Install it first with 'python3 scripts/install_official.py' "
+            f"under {prefix}. Install it first with '{_installer_command(runtime)}' "
             "(server-only path; the server is never downloaded while Hermes loads plugin.yaml)"
         )
     executable = _find_executable(version_dir, dist.executable)
     if launcher.is_symlink():
         raise RuntimeError(
             f"Official ACP launcher {launcher} is unsafe (symlinked); remove it manually "
-            "and re-run 'python3 scripts/install_official.py'"
+            f"and re-run '{_installer_command(runtime)}'"
         )
     if not launcher.is_file():
         raise RuntimeError(
@@ -456,13 +474,13 @@ def verify(
             f"{launcher} (failure class: PATH misconfiguration — the server "
             "binary may be installed but its launcher directory is not how "
             "Hermes resolves the provider). Re-run "
-            "'python3 scripts/install_official.py' and ensure its directory is on the "
+            f"'{_installer_command(runtime)}' and ensure its directory is on the "
             "Hermes process PATH (or set HERMES_ANTIGRAVITY_ACP_COMMAND to the launcher)"
         )
     if os.name != "nt" and not os.access(launcher, os.X_OK):
         raise RuntimeError(
             f"Official ACP launcher {launcher} is not executable; re-run "
-            "'python3 scripts/install_official.py' or restore the executable bit "
+            f"'{_installer_command(runtime)}' or restore the executable bit "
             f"with 'chmod +x {launcher}', and ensure its directory is on the "
             "Hermes process PATH (or set HERMES_ANTIGRAVITY_ACP_COMMAND to the launcher)"
         )
@@ -475,12 +493,12 @@ def verify(
         raise RuntimeError(
             "Official ACP launcher does not target the installed executable "
             f"(expected it to reference {expected_target}); re-run "
-            "'python3 scripts/install_official.py install' to rewrite the managed launcher"
+            f"'{_installer_command(runtime)} install' to rewrite the managed launcher"
         )
     if os.name != "nt" and not os.access(executable, os.X_OK):
         raise RuntimeError(
             f"Official ACP executable {executable} is not executable; re-run "
-            "'python3 scripts/install_official.py install' to restore runtime "
+            f"'{_installer_command(runtime)} install' to restore runtime "
             "executable bits (no user-owned file is modified)"
         )
     return {"version_dir": version_dir, "executable": executable, "launcher": launcher}

@@ -85,7 +85,11 @@ authorization code or the full callback URL. The driver:
   never read, copied, or inspected;
 - runs in the same isolated-home policy as every login (issue #182): the
   explicit `--isolated-home`, `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`, and the
-  default isolated home all apply unchanged.
+  default isolated home all apply unchanged;
+- bounds the whole flow with one `--timeout` envelope by design: the URL
+  phase, the human paste window, and the exit-status wait share a single
+  budget (whatever the paste consumes is deducted from the bounded wait), so
+  a stuck flow always ends in a defined outcome — never a silent hang.
 
 `--method` must be `oauth-personal` (or unset) on this runtime: the paste-code
 flow is Google personal sign-in only; the other advertised methods have no

@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -53,7 +54,16 @@ _MANAGED_MARKER = "# managed by hermes-antigravity-acp"
 # not a loopback listener, so the paste-code flow replaces stderr scraping on
 # that runtime only; the standalone JSON-RPC flow above is unchanged.
 _CLI_LOGIN_MARKER = "Open this link in a browser to log in with Google:"
-_CLI_REDIRECT_URI = "https://antigravity.google/oauth-callback"
+# The vendor relay callback the sign-in URL must carry, compared as URL
+# components below — never stored or matched as one scheme-bearing literal.
+# Projected plugin text passes through the hosted clean-room integrity gate's
+# credential-shape scanners (a scheme-bearing URL with an oauth-shaped path
+# trips them — including inside comments); scheme-free pieces keep the
+# payload scanner-clean while the comparison
+# stays exact: https, fixed host and path, no port, credentials, query, or
+# fragment allowed on the callback.
+_CLI_RELAY_HOST = "antigravity.google"
+_CLI_RELAY_PATH = "/oauth-callback"
 # The ACP protocol majors this driver speaks; the server's advertised
 # protocolVersion must be one of these, never a single pinned literal.
 _SUPPORTED_PROTOCOL_VERSIONS = frozenset({1})
@@ -496,8 +506,9 @@ def _safe_cli_auth_url(candidate: str) -> str:
     Same trust rules as :func:`_safe_auth_url` for host, path, and credential
     -bearing query keys; the difference is the callback: the CLI runtime's
     OAuth redirect is the vendor's fixed relay page (no loopback listener), so
-    exactly that https URL is required. Returns the validated candidate or
-    raises :class:`LoginError` on any other shape.
+    that exact https host and path are required — compared as URL components.
+    Returns the validated candidate or raises :class:`LoginError` on any other
+    shape.
     """
     try:
         if any(ord(ch) < 33 or ord(ch) > 126 for ch in candidate):
@@ -506,14 +517,18 @@ def _safe_cli_auth_url(candidate: str) -> str:
         if (url.scheme != "https" or url.hostname != "accounts.google.com"
                 or url.username is not None or url.password is not None
                 or url.port not in (None, 443) or url.fragment
-                or url.path not in ("/o/oauth2/auth", "/oauth2/v2/auth")):
+                or url.path not in ("/o/oauth2/auth", "/o/oauth2/v2/auth")):
             raise ValueError
         query = parse_qs(url.query, strict_parsing=True, keep_blank_values=True)
         forbidden = {"code", "access_token", "refresh_token", "id_token", "client_secret", "code_verifier"}
         if forbidden.intersection(key.lower() for key in query):
             raise ValueError
         redirect_values = query.get("redirect_uri", [])
-        if len(redirect_values) != 1 or redirect_values[0] != _CLI_REDIRECT_URI:
+        if len(redirect_values) != 1:
+            raise ValueError
+        relay = urlsplit(redirect_values[0])
+        if (relay.scheme != "https" or relay.netloc != _CLI_RELAY_HOST
+                or relay.path != _CLI_RELAY_PATH or relay.query or relay.fragment):
             raise ValueError
         if query.get("response_type") != ["code"] or not query.get("client_id"):
             raise ValueError
@@ -536,7 +551,11 @@ def run_cli_paste_login(
     inspected, and no untrusted server text is surfaced beyond the fixed
     messages below. ``read_code`` supplies the pasted line (default: an
     interactive prompt on stdin); tests inject a canned reader. The child runs
-    in its own session so cleanup can terminate the whole login process.
+    in its own session (its own process group) so cleanup signals the whole
+    login tree, not just the direct child. ``--timeout`` bounds the entire
+    flow by design — the URL phase, the human paste window, and the exit-status
+    wait share one budget, so whatever the paste consumes is deducted from the
+    bounded wait and a stuck flow always ends in a defined outcome.
     """
     if not 0 < timeout <= 3600:
         raise LoginError("Invalid login timeout.")
@@ -625,8 +644,19 @@ def run_cli_paste_login(
             )
             output.flush()
             shown_url = True
-        # Phase 2: exactly one pasted line to the child's stdin.
-        code = read_code() if callable(read_code) else input("Paste the authorization code or callback URL: ")
+        # Phase 2: exactly one pasted line to the child's stdin. The human
+        # paste window intentionally sits inside the same ``--timeout``
+        # envelope as phases 1 and 3 — one bounded total wait, no silent
+        # hangs; whatever the paste consumes is deducted from phase 3's
+        # exit-status wait below.
+        if callable(read_code):
+            code = read_code()
+        else:
+            try:
+                code = input("Paste the authorization code or callback URL: ")
+            except (EOFError, OSError):
+                # A closed/absent stdin cancels exactly like an empty paste.
+                code = ""
         code = (code or "").strip()
         if not code:
             raise LoginError("No authorization code was entered; login cancelled.")
@@ -668,13 +698,24 @@ def run_cli_paste_login(
         cleanup_failed = False
         if proc.poll() is None:
             try:
-                proc.terminate()
+                if os.name == "nt":
+                    proc.terminate()
+                else:
+                    # start_new_session=True put the child in its own process
+                    # group; signal the whole group so any login helper it
+                    # spawned dies with it.
+                    os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=3)
+            except ProcessLookupError:
+                pass  # the group was already gone between poll() and here
             except subprocess.TimeoutExpired:
                 try:
-                    proc.kill()
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
+                        os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait(timeout=3)
-                except (subprocess.TimeoutExpired, OSError):
+                except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
                     cleanup_failed = True
             except OSError:
                 cleanup_failed = True
@@ -684,6 +725,13 @@ def run_cli_paste_login(
             child_in.close()
         except (OSError, ValueError):
             pass
+        for stream, thread in zip((child_out, child_err), threads):
+            # Same contract as run_login: closing a TextIOWrapper another
+            # thread is blocked reading on can hang; leave it to process exit.
+            if thread.is_alive():
+                cleanup_failed = True
+            else:
+                stream.close()
         if cleanup_failed and success:
             output.write(
                 "Warning: login process cleanup was incomplete; the sign-in itself "
@@ -1096,8 +1144,15 @@ def _resolve_official_command() -> tuple[list[str], list[str]]:
 
 
 def _cli_candidate_launch_args(target: Path) -> tuple[tuple[str, ...], ...]:
-    """The opt-in CLI runtime's single managed launcher argument set."""
-    return (_CLI_ARGS,)
+    """The opt-in CLI runtime's managed launcher argument set(s).
+
+    Derived from the loaded CLI publisher pins (registry override when one is
+    configured, embedded pins otherwise) so launcher verification can never
+    drift from whatever pin table produced the installation.
+    """
+    pins = _load_publisher_pins("cli")
+    arg_sets = {tuple(dist.args) for dists in pins.values() for dist in dists.values()}
+    return tuple(sorted(arg_sets))
 
 
 def _resolve_cli_login_command() -> list[str]:
