@@ -17,6 +17,13 @@ an explicit home, and ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME=0`` (or
 Run as ``python /path/to/plugins/model-providers/antigravity-acp/login.py``
 from an interactive terminal, or let ``hermes model`` start it inline when
 the server reports it is not logged in.
+
+Since issue #204 the driver also supports the opt-in unified-CLI runtime
+(``--runtime cli``): the managed CLI launcher is byte-verified against the
+registry's CLI pins exactly like the standalone one, and sign-in uses the
+vendor's TTY-free paste-code flow (``acp --login``) because headless JSON-RPC
+``authenticate`` no longer prints a URL. The default standalone path above is
+unchanged; nothing selects the CLI runtime unless asked explicitly.
 """
 from __future__ import annotations
 
@@ -40,6 +47,13 @@ class LoginError(RuntimeError):
 _MAX_LINE = 65536
 _PROMPT = "Open the following link to authenticate the ACP server: "
 _MANAGED_MARKER = "# managed by hermes-antigravity-acp"
+# Opt-in CLI runtime (issue #204): ``acp --login`` prints this marker before
+# the sign-in URL and then reads a pasted authorization code (or full
+# callback URL) from stdin. Its OAuth callback is the vendor's relay page,
+# not a loopback listener, so the paste-code flow replaces stderr scraping on
+# that runtime only; the standalone JSON-RPC flow above is unchanged.
+_CLI_LOGIN_MARKER = "Open this link in a browser to log in with Google:"
+_CLI_REDIRECT_URI = "https://antigravity.google/oauth-callback"
 # The ACP protocol majors this driver speaks; the server's advertised
 # protocolVersion must be one of these, never a single pinned literal.
 _SUPPORTED_PROTOCOL_VERSIONS = frozenset({1})
@@ -476,6 +490,212 @@ def run_login(command: list[str], *, env: dict[str, str], method: str,
         )
 
 
+def _safe_cli_auth_url(candidate: str) -> str:
+    """Validate the paste-code sign-in URL emitted by ``acp --login``.
+
+    Same trust rules as :func:`_safe_auth_url` for host, path, and credential
+    -bearing query keys; the difference is the callback: the CLI runtime's
+    OAuth redirect is the vendor's fixed relay page (no loopback listener), so
+    exactly that https URL is required. Returns the validated candidate or
+    raises :class:`LoginError` on any other shape.
+    """
+    try:
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in candidate):
+            raise ValueError
+        url = urlsplit(candidate)
+        if (url.scheme != "https" or url.hostname != "accounts.google.com"
+                or url.username is not None or url.password is not None
+                or url.port not in (None, 443) or url.fragment
+                or url.path not in ("/o/oauth2/auth", "/oauth2/v2/auth")):
+            raise ValueError
+        query = parse_qs(url.query, strict_parsing=True, keep_blank_values=True)
+        forbidden = {"code", "access_token", "refresh_token", "id_token", "client_secret", "code_verifier"}
+        if forbidden.intersection(key.lower() for key in query):
+            raise ValueError
+        redirect_values = query.get("redirect_uri", [])
+        if len(redirect_values) != 1 or redirect_values[0] != _CLI_REDIRECT_URI:
+            raise ValueError
+        if query.get("response_type") != ["code"] or not query.get("client_id"):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise LoginError("Opt-in CLI runtime supplied an invalid login URL; refused.") from None
+    return candidate
+
+
+def run_cli_paste_login(
+    command: list[str], *, env: dict[str, str], timeout: float, output: TextIO,
+    read_code=None,
+) -> None:
+    """TTY-free paste-code login for the opt-in CLI runtime (issue #204).
+
+    ``acp --login`` prints a Google sign-in URL after its marker line and reads
+    one stdin line — an authorization code or the full callback URL. This
+    driver shows only the validated URL, forwards exactly what the user pasted
+    to the child without echoing it back, and decides success solely from the
+    child's exit status: vendor token files are never read, copied, or
+    inspected, and no untrusted server text is surfaced beyond the fixed
+    messages below. ``read_code`` supplies the pasted line (default: an
+    interactive prompt on stdin); tests inject a canned reader. The child runs
+    in its own session so cleanup can terminate the whole login process.
+    """
+    if not 0 < timeout <= 3600:
+        raise LoginError("Invalid login timeout.")
+    try:
+        proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8",
+            errors="replace", bufsize=1, start_new_session=True,
+        )
+    except OSError:
+        raise LoginError("Could not start the opt-in CLI login flow.") from None
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    child_in, child_out, child_err = proc.stdin, proc.stdout, proc.stderr
+
+    stdout_lines: queue.Queue[str | None] = queue.Queue()
+    overflow = threading.Event()
+
+    def pump_stdout() -> None:
+        try:
+            while True:
+                line = child_out.readline(_MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > _MAX_LINE or not line.endswith("\n"):
+                    overflow.set()
+                    break
+                stdout_lines.put(line)
+        finally:
+            stdout_lines.put(None)
+
+    def drain_stderr() -> None:
+        # Diagnostics only: never surfaced, classified, or echoed.
+        try:
+            for _raw in child_err:
+                pass
+        except (OSError, ValueError):
+            pass
+
+    threads = [threading.Thread(target=pump_stdout, daemon=True),
+               threading.Thread(target=drain_stderr, daemon=True)]
+    for thread in threads:
+        thread.start()
+
+    deadline = time.monotonic() + timeout
+    success = False
+    auth_phase = False
+    reported: LoginError | None = None
+    try:
+        # Phase 1: the marker line, then the sign-in URL on stdout.
+        expect_url = False
+        shown_url = False
+        while not shown_url:
+            if overflow.is_set():
+                raise LoginError("Opt-in CLI login output exceeded safety limits.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LoginError("Login timed out; no automatic retry was attempted.")
+            try:
+                line = stdout_lines.get(timeout=remaining)
+            except queue.Empty:
+                raise LoginError("Login timed out; no automatic retry was attempted.") from None
+            if line is None:
+                raise LoginError(
+                    "Opt-in CLI login flow stopped before printing a sign-in URL."
+                )
+            stripped = line.strip()
+            if not expect_url:
+                if stripped.startswith(_CLI_LOGIN_MARKER):
+                    expect_url = True
+                continue
+            if not stripped:
+                continue
+            if not stripped.startswith("https://"):
+                raise LoginError(
+                    "Opt-in CLI login flow printed an unexpected sign-in prompt; refused."
+                )
+            url = _safe_cli_auth_url(stripped)
+            auth_phase = True
+            output.write(
+                "Open this Google sign-in URL privately in your browser:\n" + url + "\n"
+            )
+            output.write(
+                "Complete the sign-in in any browser, then paste the authorization code — "
+                "or the full URL of the page you land on — at the prompt. The pasted line "
+                "goes only to this login process and is never echoed back.\n"
+            )
+            output.flush()
+            shown_url = True
+        # Phase 2: exactly one pasted line to the child's stdin.
+        code = read_code() if callable(read_code) else input("Paste the authorization code or callback URL: ")
+        code = (code or "").strip()
+        if not code:
+            raise LoginError("No authorization code was entered; login cancelled.")
+        try:
+            child_in.write(code + "\n")
+            child_in.flush()
+        except (OSError, ValueError):
+            raise LoginError(
+                "Opt-in CLI login flow stopped before the code was accepted."
+            ) from None
+        # Phase 3: the child's exit status alone decides; bounded wait.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LoginError("Login timed out; no automatic retry was attempted.")
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise LoginError("Login timed out; no automatic retry was attempted.") from None
+        if overflow.is_set():
+            raise LoginError(
+                "Opt-in CLI login output exceeded safety limits; sign-in may have "
+                "completed. Check before retrying."
+            )
+        if returncode == 0:
+            success = True
+        else:
+            raise LoginError(
+                f"Opt-in CLI sign-in did not complete (exit status {returncode}); "
+                "check the account and the browser prompt, then retry. Sign-in may "
+                "have partially completed; check before retrying."
+            )
+    except LoginError as exc:
+        if auth_phase:
+            reported = LoginError(f"{exc} Check the Google account state before retrying.")
+        else:
+            reported = exc
+        raise reported from None
+    finally:
+        cleanup_failed = False
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except (subprocess.TimeoutExpired, OSError):
+                    cleanup_failed = True
+            except OSError:
+                cleanup_failed = True
+        for thread in threads:
+            thread.join(timeout=2)
+        try:
+            child_in.close()
+        except (OSError, ValueError):
+            pass
+        if cleanup_failed and success:
+            output.write(
+                "Warning: login process cleanup was incomplete; the sign-in itself "
+                "completed.\n"
+            )
+        elif cleanup_failed:
+            raise LoginError(
+                "Login process cleanup did not complete; the authentication outcome "
+                "may be unknown. Check before retrying."
+            ) from None
+
+
 def _launcher_name() -> str:
     return "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
 
@@ -559,6 +779,52 @@ _PUBLISHER_PINS: dict[tuple[str, str], _DistributionPin] = {
     ),
 }
 
+# Opt-in unified-CLI runtime pins (issue #204), mirroring the registry's
+# ``_CLI_DISTRIBUTIONS`` table byte-for-byte (a parity test enforces it).
+# Same first-party provenance rules: Google's ACP update feed channel that
+# advertises this CLI version, fetched 2026-12-12 and cross-checked against
+# agentclientprotocol/registry@3947e4d039bd5bcd1f250516161bdf7d98dff1a2.
+_CLI_PUBLISHER_VERSION = "1.5.29"
+_CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592"
+_CLI_ARGS = ("acp", "--process-per-session")
+
+_CLI_PUBLISHER_PINS: dict[tuple[str, str], _DistributionPin] = {
+    ("linux", "x86_64"): _DistributionPin(
+        url=f"{_CLI_BASE_URL}/linux-x64/cli_linux_x64.tar.gz",
+        executable="antigravity",
+        sha256="617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555",
+        args=_CLI_ARGS,
+    ),
+    ("linux", "aarch64"): _DistributionPin(
+        url=f"{_CLI_BASE_URL}/linux-arm/cli_linux_arm64.tar.gz",
+        executable="antigravity",
+        sha256="b9669b72775e0fe604ae71389b2b4fd34bf4a0dc8ed4edae7806349a677a6a20",
+        args=_CLI_ARGS,
+    ),
+    ("darwin", "arm64"): _DistributionPin(
+        url=f"{_CLI_BASE_URL}/darwin-arm/cli_mac_arm64.tar.gz",
+        executable="antigravity",
+        sha256="66fd36a9d337ab7328d1c5fc617724c2bc1e4cd42918c4cb59dcaa8e4c26e664",
+        args=_CLI_ARGS,
+    ),
+    ("windows", "amd64"): _DistributionPin(
+        url=f"{_CLI_BASE_URL}/windows-x64/cli_windows_x64.exe",
+        executable="cli_windows_x64.exe",
+        sha256="1e6bc614f11310a6c6e9c6d643d3309f071d7d9f099e7e24c9007f0fea59e88c",
+        args=_CLI_ARGS,
+    ),
+    ("windows", "arm64"): _DistributionPin(
+        url=f"{_CLI_BASE_URL}/windows-arm/cli_windows_arm64.exe",
+        executable="cli_windows_arm64.exe",
+        sha256="be5ea15ffb58c82f7f59ee028b0d59bde28e9ef18287671c6325810d4573fb59",
+        args=_CLI_ARGS,
+    ),
+}
+
+
+def _cli_launcher_name() -> str:
+    return "antigravity-acp-cli.cmd" if os.name == "nt" else "antigravity-acp-cli"
+
 
 def _normalize_platform(system: str | None = None, machine: str | None = None) -> tuple[str, str]:
     import platform as _platform
@@ -589,15 +855,21 @@ def _registry_path() -> Path:
     return Path(__file__).resolve().parents[2] / "antigravity_acp" / "registry.py"
 
 
-def _load_publisher_pins() -> dict[str, dict[tuple[str, str], _DistributionPin]]:
+def _load_publisher_pins(
+    runtime: str = "standalone",
+) -> dict[str, dict[tuple[str, str], _DistributionPin]]:
     """``{version: {(system, machine): DistributionPin}}`` from registry or embedded pins.
 
     When running inside an installed plugin without a repository checkout,
     the trustworthy publisher pins embedded in this plugin are used.
     ``HERMES_ANTIGRAVITY_ACP_REGISTRY`` may point to an explicit registry file
     (used by offline tests and custom layouts); missing explicit registry files
-    fail closed.
+    fail closed. ``runtime="cli"`` selects the opt-in unified-CLI table
+    (issue #204) instead of the unchanged standalone default; a registry that
+    carries no CLI pins fails closed for that runtime.
     """
+    if runtime not in ("standalone", "cli"):
+        raise LoginError(f"Unknown ACP runtime {runtime!r}; login refused.")
     override = os.environ.get("HERMES_ANTIGRAVITY_ACP_REGISTRY", "").strip()
     if override:
         registry_path = Path(override).expanduser()
@@ -611,8 +883,12 @@ def _load_publisher_pins() -> dict[str, dict[tuple[str, str], _DistributionPin]]
             source = registry_path.read_text(encoding="utf-8")
             namespace: dict = {}
             exec(compile(source, str(registry_path), "exec"), namespace)
-            version = str(namespace["VERSION"])
-            raw_dists = namespace["_DISTRIBUTIONS"]
+            if runtime == "cli":
+                version = str(namespace["CLI_VERSION"])
+                raw_dists = namespace["_CLI_DISTRIBUTIONS"]
+            else:
+                version = str(namespace["VERSION"])
+                raw_dists = namespace["_DISTRIBUTIONS"]
             pins: dict[tuple[str, str], _DistributionPin] = {}
             for key, dist in raw_dists.items():
                 pins[key] = _DistributionPin(
@@ -625,6 +901,8 @@ def _load_publisher_pins() -> dict[str, dict[tuple[str, str], _DistributionPin]]
         except (OSError, UnicodeError, SyntaxError, KeyError, TypeError, ValueError):
             raise LoginError("Publisher pin registry is unreadable; login refused.") from None
 
+    if runtime == "cli":
+        return {_CLI_PUBLISHER_VERSION: dict(_CLI_PUBLISHER_PINS)}
     return {_PUBLISHER_VERSION: dict(_PUBLISHER_PINS)}
 
 
@@ -656,9 +934,12 @@ def _find_or_acquire_archive(version_dir: Path, dist: _DistributionPin) -> Path 
     candidates: list[Path] = [version_dir / name for name in candidate_names]
     if version_dir.is_dir():
         for p in sorted(version_dir.iterdir()):
-            if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".zip":
-                if p not in candidates:
-                    candidates.append(p)
+            if p.is_file() and not p.is_symlink():
+                lowered = p.name.lower()
+                if (lowered.endswith(".zip") or lowered.endswith((".tar.gz", ".tgz"))
+                        or lowered.endswith(".exe")):
+                    if p not in candidates:
+                        candidates.append(p)
 
     for candidate in candidates:
         if candidate.is_file() and not candidate.is_symlink():
@@ -679,27 +960,102 @@ def _find_or_acquire_archive(version_dir: Path, dist: _DistributionPin) -> Path 
 def _verify_binary_against_archive(
     target: Path, archive_path: Path, executable_name: str
 ) -> bool:
-    """Verify that target executable bytes match the publisher archive member."""
+    """Verify that target executable bytes match the publisher distribution.
+
+    Zip archives compare against their named member; ``.tar.gz``/``.tgz``
+    tarballs likewise (regular members only); a raw ``.exe`` distribution is
+    placed as the executable itself, so an identical retained path verifies
+    by identity after its digest was checked against the publisher pin.
+    Anything else fails closed.
+    """
+    import tarfile as _tarfile
     import zipfile as _zipfile
 
     try:
-        with _zipfile.ZipFile(archive_path) as zf:
-            members = [
-                m
-                for m in zf.infolist()
-                if not m.is_dir() and Path(m.filename).name == executable_name
-            ]
-            if len(members) != 1:
-                return False
-            with zf.open(members[0]) as archived, target.open("rb") as installed:
-                while True:
-                    chunk = archived.read(1024 * 1024)
-                    if chunk != installed.read(1024 * 1024):
-                        return False
-                    if not chunk:
-                        return True
-    except (OSError, _zipfile.BadZipFile, KeyError, RuntimeError):
+        if target.resolve(strict=False) == archive_path.resolve(strict=False):
+            # Raw distribution: the verified retained artifact IS the binary.
+            return True
+        lowered = archive_path.name.lower()
+        if lowered.endswith(".zip"):
+            with _zipfile.ZipFile(archive_path) as zf:
+                members = [
+                    m
+                    for m in zf.infolist()
+                    if not m.is_dir() and Path(m.filename).name == executable_name
+                ]
+                if len(members) != 1:
+                    return False
+                with zf.open(members[0]) as archived, target.open("rb") as installed:
+                    while True:
+                        chunk = archived.read(1024 * 1024)
+                        if chunk != installed.read(1024 * 1024):
+                            return False
+                        if not chunk:
+                            return True
+        elif lowered.endswith(".tar.gz") or lowered.endswith(".tgz"):
+            with _tarfile.open(archive_path, "r:gz") as tf:
+                members = [
+                    m for m in tf.getmembers()
+                    if m.isfile() and Path(m.name).name == executable_name
+                ]
+                if len(members) != 1:
+                    return False
+                archived = tf.extractfile(members[0])
+                if archived is None:
+                    return False
+                with archived, target.open("rb") as installed:
+                    while True:
+                        chunk = archived.read(1024 * 1024)
+                        if chunk != installed.read(1024 * 1024):
+                            return False
+                        if not chunk:
+                            return True
+        else:
+            return False
+    except (OSError, _zipfile.BadZipFile, _tarfile.TarError, KeyError, RuntimeError):
         return False
+
+
+def _match_managed_launcher(
+    texts: set[str],
+    pins: dict[str, dict[tuple[str, str], _DistributionPin]],
+    prefix: Path,
+    candidate_args_fn,
+) -> tuple[tuple[str, tuple[str, ...]] | None, bool, bool]:
+    """The verified launcher match shared by both runtime resolvers.
+
+    Walks the installed version directories under ``prefix``, verifies each
+    platform's executable against its retained publisher-pinned archive, and
+    returns the first exact managed-launcher body match as
+    ``(target_path, args)``. The two booleans report whether any version
+    directory lacked a verifiable archive / had one verified at all, so each
+    caller keeps its own refusal wording. Nothing here is executed or read
+    into a shell.
+    """
+    missing_archive = False
+    verified_archive = False
+    for version, dists in pins.items():
+        version_dir = prefix / version
+        if version_dir.is_symlink() or not version_dir.is_dir():
+            continue
+        dist = dists.get(_normalize_platform())
+        if dist is None:
+            continue
+        target = version_dir / dist.executable
+        if target.is_symlink() or not target.is_file():
+            continue
+        archive_path = _find_or_acquire_archive(version_dir, dist)
+        if archive_path is None:
+            missing_archive = True
+            continue
+        verified_archive = True
+        if not _verify_binary_against_archive(target, archive_path, dist.executable):
+            continue
+        for args in candidate_args_fn(target):
+            for body in _managed_launcher_bodies(str(target), args):
+                if body in texts:
+                    return (str(target), tuple(args)), missing_archive, verified_archive
+    return None, missing_archive, verified_archive
 
 
 def _resolve_official_command() -> tuple[list[str], list[str]]:
@@ -721,38 +1077,67 @@ def _resolve_official_command() -> tuple[list[str], list[str]]:
         raise LoginError("Official ACP launcher is unreadable; login refused.") from None
     texts = {raw, raw.replace("\r\n", "\n")}
 
-    pins = _load_publisher_pins()
-    missing_archive = False
-    verified_archive = False
-    prefix = Path.home() / ".local" / "opt" / "antigravity-acp"
-    for version, dists in pins.items():
-        version_dir = prefix / version
-        if version_dir.is_symlink() or not version_dir.is_dir():
-            continue
-        dist = dists.get(_normalize_platform())
-        if dist is None:
-            continue
-        target = version_dir / dist.executable
-        if target.is_symlink() or not target.is_file():
-            continue
-        archive_path = _find_or_acquire_archive(version_dir, dist)
-        if archive_path is None:
-            missing_archive = True
-            continue
-        verified_archive = True
-        if not _verify_binary_against_archive(target, archive_path, dist.executable):
-            continue
-        for args in _candidate_launch_args(target):
-            for body in _managed_launcher_bodies(str(target), args):
-                if body in texts:
-                    # Windows CreateProcess cannot execute a .cmd directly.
-                    # After validating it, start the pinned executable itself.
-                    if os.name == "nt":
-                        return [str(target), *args], list(args)
-                    return [command], list(args)
-    if missing_archive and not verified_archive:
-        raise LoginError("Verified official ACP archive is missing or invalid; run the project installer again.")
-    raise LoginError("Official ACP launcher is not managed; login refused.")
+    matched, missing_archive, verified_archive = _match_managed_launcher(
+        texts,
+        _load_publisher_pins(),
+        Path.home() / ".local" / "opt" / "antigravity-acp",
+        _candidate_launch_args,
+    )
+    if matched is None:
+        if missing_archive and not verified_archive:
+            raise LoginError("Verified official ACP archive is missing or invalid; run the project installer again.")
+        raise LoginError("Official ACP launcher is not managed; login refused.")
+    target, args = matched
+    # Windows CreateProcess cannot execute a .cmd directly.
+    # After validating it, start the pinned executable itself.
+    if os.name == "nt":
+        return [target, *args], list(args)
+    return [command], list(args)
+
+
+def _cli_candidate_launch_args(target: Path) -> tuple[tuple[str, ...], ...]:
+    """The opt-in CLI runtime's single managed launcher argument set."""
+    return (_CLI_ARGS,)
+
+
+def _resolve_cli_login_command() -> list[str]:
+    """Verified opt-in CLI binary plus its fixed ``acp --login`` argv (issue #204).
+
+    The managed ``antigravity-acp-cli`` launcher is byte-verified against the
+    CLI publisher pins exactly like the standalone launcher. The spawn then
+    targets the verified versioned binary directly, because the paste-code
+    login replaces the launcher's own ACP args with ``acp --login`` (the
+    ``--process-per-session`` serving contract applies to sessions, not to
+    this one-shot terminal login).
+    """
+    command = str(Path.home() / ".local" / "bin" / _cli_launcher_name())
+    launcher = Path(command)
+    if not launcher.is_file() or launcher.is_symlink():
+        raise LoginError(
+            "Opt-in CLI ACP launcher is missing; run the project installer with "
+            "'--runtime cli' first."
+        )
+    try:
+        raw = launcher.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        raise LoginError("Opt-in CLI ACP launcher is unreadable; login refused.") from None
+    texts = {raw, raw.replace("\r\n", "\n")}
+
+    matched, missing_archive, verified_archive = _match_managed_launcher(
+        texts,
+        _load_publisher_pins("cli"),
+        Path.home() / ".local" / "opt" / "antigravity-acp",
+        _cli_candidate_launch_args,
+    )
+    if matched is None:
+        if missing_archive and not verified_archive:
+            raise LoginError(
+                "Verified opt-in CLI ACP archive is missing or invalid; run the "
+                "project installer with '--runtime cli' again."
+            )
+        raise LoginError("Opt-in CLI ACP launcher is not managed; login refused.")
+    target, _args = matched
+    return [target, "acp", "--login"]
 
 
 def _candidate_launch_args(target: Path) -> tuple[tuple[str, ...], ...]:
@@ -770,6 +1155,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--method", default=None,
                         help="ACP authentication method id; defaults to oauth-personal "
                              "and is always re-validated against the server's advertised methods.")
+    parser.add_argument("--runtime", choices=("standalone", "cli"), default="standalone",
+                        help="Official ACP runtime to authenticate into (issue #204 opt-in). "
+                             "'standalone' (default) is the unchanged JSON-RPC browser flow of "
+                             "the pinned official server; 'cli' uses the unified CLI paste-code "
+                             "sign-in of an installer-managed '--runtime cli' deployment.")
     parser.add_argument("--timeout", type=float, default=330.0)
     parser.add_argument("--isolated-home", default=None,
                         help="Absolute directory to authenticate into (the isolated home); "
@@ -790,16 +1180,27 @@ def main(argv: list[str] | None = None) -> int:
         print("Custom provider launch configuration detected; direct login refused.", file=sys.stderr)
         return 2
     method = args.method or "oauth-personal"
+    runtime = args.runtime
+    if runtime == "cli" and method != "oauth-personal":
+        print("The opt-in CLI paste-code login signs in with a personal Google account; "
+              "--method must be oauth-personal (or unset).", file=sys.stderr)
+        return 2
     try:
         isolated_home = _resolve_isolated_home(override=args.isolated_home)
     except LoginError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    print("The official server performs login and manages its own credentials.")
+    if runtime == "cli":
+        print("The official antigravity CLI performs login and manages its own credentials.")
+    else:
+        print("The official server performs login and manages its own credentials.")
     if isolated_home:
         print(f"This login authenticates into the isolated home: {isolated_home}")
         print("Existing vendor credentials are never copied into it; after the "
               "default-isolation upgrade this is a one-time attended re-login.")
+        if runtime == "cli":
+            print("The opt-in CLI runtime keeps its state under .gemini/antigravity-cli "
+                  "inside that home (the standalone server uses .gemini/antigravity-acp).")
     else:
         print("Isolation is opted out for this login "
               f"({_ISOLATED_HOME_ENV} opt-out); the server uses the regular home.")
@@ -809,9 +1210,16 @@ def main(argv: list[str] | None = None) -> int:
         if input("Type LOGIN to continue: ").strip() != "LOGIN":
             print("Login cancelled.")
             return 1
-        command, _ = _resolve_official_command()
-        run_login(command, env=_child_env(isolated_home=isolated_home), method=method,
-                  timeout=args.timeout, output=sys.stdout)
+        if runtime == "cli":
+            run_cli_paste_login(
+                _resolve_cli_login_command(),
+                env=_child_env(isolated_home=isolated_home),
+                timeout=args.timeout, output=sys.stdout,
+            )
+        else:
+            command, _ = _resolve_official_command()
+            run_login(command, env=_child_env(isolated_home=isolated_home), method=method,
+                      timeout=args.timeout, output=sys.stdout)
     except (OSError, RuntimeError, ValueError, EOFError) as exc:
         # Vendor output and exception text are not trusted.
         message = str(exc) if isinstance(exc, LoginError) else "Login could not be completed."

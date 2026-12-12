@@ -366,12 +366,24 @@ jobs:
 """
 
 
+# Reviewed first-party acquisition hosts for the official server surfaces:
+# dl.google.com serves the standalone ACP archives and the feed channels;
+# storage.googleapis.com/antigravity-public serves the opt-in unified-CLI
+# distributions (issue #204 — pinned through the same first-party feed
+# channel; see the provenance comments in registry.py). Bucket-scoped, not
+# arbitrary GCS; anything else fails closed.
+_GOOGLE_CDN_PREFIXES = (
+    "https://dl.google.com/",
+    "https://storage.googleapis.com/antigravity-public/",
+)
+
+
 def test_official_server_acquisition_stays_pinned_to_google_cdn() -> None:
     registry_text = (ROOT / "antigravity_acp" / "registry.py").read_text(encoding="utf-8")
     urls = re.findall(r"https?://[^\"'\s]+", registry_text)
     assert urls, "registry must pin explicit download URLs"
     for url in urls:
-        assert url.startswith("https://dl.google.com/"), url
+        assert url.startswith(_GOOGLE_CDN_PREFIXES), url
     registry = _load_script(ROOT / "antigravity_acp" / "registry.py", "pds_registry")
     assert registry.VERSION == "1.5.2"
 

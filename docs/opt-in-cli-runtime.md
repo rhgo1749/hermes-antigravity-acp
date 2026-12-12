@@ -1,0 +1,180 @@
+# Opt-in unified-CLI runtime (issue #204)
+
+The official Antigravity ACP update feed that advertises the pinned standalone
+server `1.5.2` now also serves a newer **unified CLI distribution** (`1.5.29`,
+single `antigravity` binary, `acp --process-per-session`). This document covers
+the repository's **opt-in** support for that runtime.
+
+**The default is unchanged.** A default install, the default launcher
+(`antigravity-acp-official`), the default login flow, and the default mux
+spawn contract all stay on standalone `1.5.2`. Nothing reads the CLI tables
+unless an operator explicitly selects the opt-in runtime. Isolated probe
+evidence for the `1.5.2` → `1.5.29` transition lives in issue #204 (including
+the comment recording the side-by-side probe results); this feature ships the
+machinery, not a default-pin decision — see the canary gates below.
+
+## What changes when you opt in
+
+| Surface | Default (standalone `1.5.2`) | Opt-in (`--runtime cli`, CLI `1.5.29`) |
+|---|---|---|
+| Version directory | `<prefix>/1.5.2/` | `<prefix>/1.5.29/` |
+| Archive format | `.zip` (`agy_acp_server.par` + `localharness_external`) | `.tar.gz` (single `antigravity` binary) on Linux/macOS; raw `.exe` on Windows |
+| Managed launcher | `~/.local/bin/antigravity-acp-official(.cmd)` | `~/.local/bin/antigravity-acp-cli(.cmd)` |
+| Spawn args | `--uid=` | `acp --process-per-session` (per-session worker processes) |
+| Vendor state dir | `<HOME>/.gemini/antigravity-acp/` | `<HOME>/.gemini/antigravity-cli/` |
+| Headless login | JSON-RPC `authenticate`, URL prompt on stderr | paste-code flow via `acp --login` (headless JSON-RPC `authenticate` returns `-32603` and prints no URL) |
+| Mux spawn contract | `ACP_MUX_PAR` + historical `--uid=` argv | `ACP_MUX_PAR` pointing at the versioned binary + `ACP_MUX_RUNTIME=cli` |
+
+Both runtimes can be installed side by side under the same prefix/bin dir;
+each uninstall removes only its own artifacts.
+
+## Install, verify, remove
+
+```sh
+# opt-in install (default prefixes; fail-closed SHA-256 before extraction)
+python3 scripts/install_official.py --runtime cli
+
+# status / integrity verification (no authentication attempted)
+python3 scripts/install_official.py --status --runtime cli
+python3 scripts/install_official.py --verify --runtime cli
+
+# rollback: removes only the CLI version directory + managed launcher
+python3 scripts/install_official.py --uninstall --runtime cli
+```
+
+Integrity contract is identical to the standalone path: the downloaded archive
+must match the publisher digest pinned in `antigravity_acp/registry.py`
+(`_CLI_DISTRIBUTIONS`, provenance comment cites the first-party feed channel,
+fetch date, and upstream registry parity commit) **before** it is opened,
+staged, or extracted. Tarball extraction additionally validates every member
+(relative names, no `..`, regular files/directories only, resolved destinations
+inside the staging root) and applies the stdlib `data` filter as a second layer.
+Windows raw `.exe` distributions are placed directly; the verified artifact is
+the executable itself. A retained archive inside the version directory lets a
+re-install re-verify without a network download.
+
+Publisher pins live in three places that parity tests keep identical: the
+registry table, the login driver's embedded pins (installed-plugin fallback),
+and the test fixtures' recorded feed digests. Rotation follows the same rule as
+the standalone table: move version and every digest together in one reviewed
+commit against a first-party feed; never promote a locally computed hash.
+
+## Login (paste-code flow)
+
+```sh
+python3 scripts/acp_login.py --runtime cli        # repo-side entry point
+# or, from an installed plugin tree:
+python /path/to/plugins/model-providers/antigravity-acp/login.py --runtime cli
+```
+
+Why a different flow: on `1.5.29`, headless JSON-RPC `authenticate` fails with
+`-32603` ("no browser … run `agy acp --login`") and prints no URL, so the
+standalone stderr-scraping contract does not exist on this runtime. The CLI
+flow instead runs the verified binary's one-shot `acp --login`, which prints a
+marker line plus a Google sign-in URL (PKCE, relay callback
+`https://antigravity.google/oauth-callback`) and reads one pasted line — an
+authorization code or the full callback URL. The driver:
+
+- byte-verifies the managed `antigravity-acp-cli` launcher against the CLI
+  publisher pins exactly like the standalone launcher (unmanaged bodies,
+  symlinked launchers, and binaries diverging from the retained archive are
+  refused), then spawns the verified versioned binary directly;
+- shows only the validated URL (`accounts.google.com`, fixed relay redirect,
+  no credential-bearing query keys) and never echoes the pasted code back;
+- decides success solely from the child's exit status — vendor token files are
+  never read, copied, or inspected;
+- runs in the same isolated-home policy as every login (issue #182): the
+  explicit `--isolated-home`, `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`, and the
+  default isolated home all apply unchanged.
+
+`--method` must be `oauth-personal` (or unset) on this runtime: the paste-code
+flow is Google personal sign-in only; the other advertised methods have no
+verified CLI equivalent here.
+
+**One-time re-login per lane.** The vendor state directory moved from
+`.gemini/antigravity-acp/` to `.gemini/antigravity-cli/`, so credentials saved
+by `1.5.2` are not picked up by `1.5.29`. Switching a lane to the CLI runtime
+means running this login once per isolated home; existing vendor credentials
+are never copied between the two layouts.
+
+## Engine wiring (Parked-MCP / Replay)
+
+No engine code change is required: both engines already spawn whatever command
+the provider configuration names. Point them at the managed CLI launcher — its
+body embeds `acp --process-per-session`, so no extra args are needed:
+
+```sh
+export HERMES_ANTIGRAVITY_ACP_COMMAND="$HOME/.local/bin/antigravity-acp-cli"
+# HERMES_ANTIGRAVITY_ACP_ARGS stays empty for the managed launcher.
+```
+
+(The profile-level `acp_command`/`acp_args` provider settings accept the same
+pair.) Note that `login.py` refuses to run while a custom command env is set —
+by design, login always selects a direct official server; use `--runtime cli`
+for the CLI login instead of exporting the override first.
+
+## Mux wiring
+
+```sh
+export ACP_MUX_PAR="$HOME/.local/opt/antigravity-acp/1.5.29/antigravity"
+export ACP_MUX_RUNTIME=cli
+```
+
+- `ACP_MUX_PAR` must name the **versioned binary** (like today's standalone
+  `.par`), not the arg-embedding managed launcher wrapper — the mux appends the
+  runtime's spawn args itself.
+- `ACP_MUX_RUNTIME` accepts `standalone` (default; historical `--uid=` argv,
+  byte-identical behavior) and `cli` (`acp --process-per-session`). Any other
+  value fails closed at bind/probe time instead of guessing an argv shape.
+  Empty means unset, like every other mux knob.
+- Per-lane isolation is unchanged: each account lane keeps its own child
+  `HOME`, with `GEMINI_HOME` pinned to `<child HOME>/.gemini`. Note that the
+  CLI runtime **ignores** `GEMINI_HOME` in `acp` mode and always resolves state
+  under `<HOME>/.gemini/antigravity-cli/`; because the mux pins both values to
+  the same root, lane isolation is preserved. A stray parent `GEMINI_HOME`
+  redirection no longer takes effect on this runtime (same for direct spawns).
+- The CLI runtime serves each session from an isolated worker process
+  (`acp --worker`, same process group as the front router); teardown contracts
+  (group signals, stdin EOF) behave the same or better than standalone — probe
+  evidence in issue #204 recorded clean SIGINT/EOF shutdown with zero stray
+  processes across six variants.
+
+## Behavioral differences to know before switching a lane
+
+Recorded by the isolated side-by-side probe (issue #204 comment,
+2026-12-12): `initialize` keeps `protocolVersion: 1` and now advertises
+`mcpCapabilities.http` in both spawn modes (the Parked-MCP loopback bridge
+requirement); `oauth-business` is gone from `authMethods` (enterprise coverage
+moves to `agent-platform`/ADC); `mcpCapabilities.sse` is gone (unused here);
+`sessionCapabilities` gains `close`/`load`/`fork` (now really implemented);
+cold-start `initialize` round-trip improves ~15x; MCP tool schemas load lazily
+through `call_mcp_tool` since CLI `1.5.26`, which can change how loopback
+bridge tools surface to the model.
+
+## Canary gates before any default-pin decision (all NOT RUN)
+
+These require an authenticated session and human browser logins; they are the
+gate between "opt-in machinery merged" and "default pin moves":
+
+- [ ] #81 zero-escape native tool matrix re-run on `1.5.29` (`fs`/`terminal`
+      capabilities false + `_meta.antigravity.disabledTools` + deny-all):
+      confirm native file/shell tools never execute without
+      `session/request_permission`.
+- [ ] #201 surfaces: `usage_update` frames, model discovery
+      (`currentModelId` / effort variants), vendor quota refusal handling.
+- [ ] Parked-MCP loopback bridge tool visibility under lazy MCP tool loading
+      (CLI 1.5.26+ behavior change).
+- [ ] macOS Keychain vs isolated-home behavior on `1.5.29` (issue #81 blocker
+      3; Linux falls back to file-based token storage without D-Bus — verified
+      by probe, macOS untested here).
+- [ ] One-time per-lane re-login runbook rehearsal (`antigravity-acp/` →
+      `antigravity-cli/` state directories) across the account registry.
+
+## Rollback to standalone 1.5.2
+
+The default path never changed, so rollback is only about removing opt-in
+artifacts: `python3 scripts/install_official.py --uninstall --runtime cli`,
+clear `ACP_MUX_RUNTIME`/`HERMES_ANTIGRAVITY_ACP_COMMAND` overrides, and point
+lanes back at the standalone launcher. The pinned `1.5.2` version directory and
+launcher are untouched by every CLI-runtime operation above; keep them installed
+during any transition so a fallback needs no re-download.
