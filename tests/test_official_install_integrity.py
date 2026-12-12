@@ -586,3 +586,299 @@ def test_symlinked_launcher_still_refused_with_prior_targets(tmp_path, monkeypat
         )
     assert launcher.is_symlink()
     assert outside.read_text(encoding="utf-8") == "#!/bin/sh\n"
+
+
+# ---------------------------------------------------------------------------
+# Opt-in unified-CLI runtime installer contract (issue #204). The default
+# standalone path above is the regression pin; these tests exercise only the
+# explicit ``runtime="cli"`` selections and their isolation from it.
+# ---------------------------------------------------------------------------
+
+CLI_LAUNCH_ARGS = ("acp", "--process-per-session")
+CLIENT_BINARY = b"#!/bin/sh\n# fake opt-in antigravity CLI body\necho fake\n"
+
+
+def _targz_bytes(payload: bytes, member_name: str = "antigravity") -> bytes:
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tf:
+        info = tarfile.TarInfo(member_name)
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def _targz_with_members(members) -> bytes:
+    """Build a tarball from ``(name, kind, data)`` tuples (file/symlink/dir)."""
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tf:
+        for name, kind, data in members:
+            info = tarfile.TarInfo(name)
+            if kind == "file":
+                info.size = len(data or b"")
+                tf.addfile(info, io.BytesIO(data or b""))
+            elif kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = data or ""
+                tf.addfile(info)
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tf.addfile(info)
+    return buffer.getvalue()
+
+
+def _patched_cli(monkeypatch, module, *, sha256: str, serve: bytes, url_basename: str,
+                 executable: str):
+    from antigravity_acp.registry import Distribution
+
+    calls: list[str] = []
+
+    def fake_cli_distribution(*_args, **_kwargs):
+        return Distribution(
+            url=f"https://fake.invalid/cli/{url_basename}",
+            executable=executable,
+            sha256=sha256,
+            args=CLI_LAUNCH_ARGS,
+        )
+
+    def fake_urlretrieve(url: str, filename: str):
+        calls.append(url)
+        Path(filename).write_bytes(serve)
+        return filename, {"Content-Length": str(len(serve))}
+
+    monkeypatch.setattr(module, "resolve_cli_distribution", fake_cli_distribution)
+    monkeypatch.setattr(module.urllib.request, "urlretrieve", fake_urlretrieve)
+    return calls
+
+
+def _cli_paths(prefix: Path, bin_dir: Path, module) -> tuple[Path, Path]:
+    version_dir = prefix / module.CLI_VERSION
+    launcher = bin_dir / (
+        "antigravity-acp-cli.cmd" if os.name == "nt" else "antigravity-acp-cli"
+    )
+    return version_dir, launcher
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake tarball body is a POSIX fixture")
+def test_optin_cli_targz_install_and_retained_reverification(tmp_path, monkeypatch):
+    module = _load_official_installer("integrity_cli_targz")
+    archive = _targz_bytes(CLIENT_BINARY)
+    calls = _patched_cli(
+        monkeypatch, module,
+        sha256=hashlib.sha256(archive).hexdigest(), serve=archive,
+        url_basename="cli_linux_x64.tar.gz", executable="antigravity",
+    )
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+
+    result = module.install(prefix, bin_dir, runtime="cli")
+
+    version_dir, launcher = _cli_paths(prefix, bin_dir, module)
+    assert calls == ["https://fake.invalid/cli/cli_linux_x64.tar.gz"]
+    assert result["version_dir"] == version_dir
+    assert (version_dir / "antigravity").read_bytes() == CLIENT_BINARY
+    # The verified artifact is retained under its real publisher name.
+    assert (version_dir / "cli_linux_x64.tar.gz").read_bytes() == archive
+    assert launcher.is_file()
+    content, legacy = module._launcher_variants(str(result["executable"]), CLI_LAUNCH_ARGS)
+    assert launcher.read_text(encoding="utf-8") in {content, legacy}
+    # The default runtime's launcher was never created or touched.
+    assert not (bin_dir / "antigravity-acp-official").exists()
+    assert not [p for p in prefix.iterdir() if p.name.startswith(".antigravity-acp-install-")]
+
+    # Second install re-verifies the retained artifact without a download.
+    module.install(prefix, bin_dir, runtime="cli")
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake binary body is a POSIX fixture")
+def test_optin_cli_raw_exe_is_placed_directly_as_the_verified_artifact(tmp_path, monkeypatch):
+    module = _load_official_installer("integrity_cli_rawexe")
+    calls = _patched_cli(
+        monkeypatch, module,
+        sha256=hashlib.sha256(CLIENT_BINARY).hexdigest(), serve=CLIENT_BINARY,
+        url_basename="cli_windows_x64.exe", executable="cli_windows_x64.exe",
+    )
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+
+    result = module.install(prefix, bin_dir, runtime="cli")
+
+    version_dir, launcher = _cli_paths(prefix, bin_dir, module)
+    assert calls == ["https://fake.invalid/cli/cli_windows_x64.exe"]
+    # Exactly one file: the placed executable doubles as the retained artifact.
+    assert sorted(p.name for p in version_dir.iterdir()) == ["cli_windows_x64.exe"]
+    assert result["executable"].read_bytes() == CLIENT_BINARY
+    content, legacy = module._launcher_variants(str(result["executable"]), CLI_LAUNCH_ARGS)
+    assert launcher.read_text(encoding="utf-8") in {content, legacy}
+
+
+@pytest.mark.parametrize("kind", ["targz", "raw"])
+def test_optin_cli_sha_mismatch_fails_closed(kind, tmp_path, monkeypatch):
+    module = _load_official_installer(f"integrity_cli_bad_{kind}")
+    if kind == "targz":
+        serve = _targz_bytes(CLIENT_BINARY)
+        url_basename, executable = "cli_linux_x64.tar.gz", "antigravity"
+    else:
+        serve = CLIENT_BINARY
+        url_basename = executable = "cli_windows_x64.exe"
+    good_sha = hashlib.sha256(serve).hexdigest()
+    _patched_cli(
+        monkeypatch, module, sha256=good_sha, serve=serve + b"tamper",
+        url_basename=url_basename, executable=executable,
+    )
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        module.install(prefix, bin_dir, runtime="cli")
+    version_dir, launcher = _cli_paths(prefix, bin_dir, module)
+    assert not version_dir.exists()
+    assert not launcher.exists()
+    assert prefix.is_dir() and not list(prefix.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("label", "members", "match"),
+    [
+        ("absolute", [("/evil-antigravity", "file", b"x")], "unsafe path"),
+        ("dotdot", [("../escape", "file", b"x")], "unsafe path"),
+        ("symlink", [("link", "symlink", "../../etc/passwd")], "non-regular member"),
+    ],
+)
+def test_optin_cli_unsafe_tar_members_are_refused(label, members, match, tmp_path, monkeypatch):
+    module = _load_official_installer(f"integrity_cli_unsafe_{label}")
+    archive = _targz_with_members(members)
+    calls = _patched_cli(
+        monkeypatch, module, sha256=hashlib.sha256(archive).hexdigest(), serve=archive,
+        url_basename="cli_linux_x64.tar.gz", executable="antigravity",
+    )
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+    with pytest.raises(RuntimeError, match=match):
+        module.install(prefix, bin_dir, runtime="cli")
+    version_dir, launcher = _cli_paths(prefix, bin_dir, module)
+    assert not version_dir.exists()
+    assert not launcher.exists()
+    assert len(calls) == 1
+
+
+def test_optin_runtime_unknown_value_fails_closed_before_network(tmp_path):
+    module = _load_official_installer("integrity_cli_badruntime")
+    with pytest.raises(ValueError, match="Unknown official ACP runtime"):
+        module.install(tmp_path / "opt", tmp_path / "bin", runtime="par")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout fixture")
+def test_both_runtimes_coexist_and_cli_uninstall_is_isolated(tmp_path, monkeypatch):
+    from antigravity_acp.registry import Distribution
+
+    module = _load_official_installer("integrity_cli_coexist")
+    sa_archive = ARCHIVE
+    cli_archive = _targz_bytes(CLIENT_BINARY)
+    calls: list[str] = []
+
+    def fake_sa(*_args, **_kwargs):
+        return Distribution(
+            url="https://fake.invalid/coexist-sa/agy-acp-server.zip",
+            executable="agy_acp_server.par",
+            sha256=hashlib.sha256(sa_archive).hexdigest(),
+            args=("--uid=",),
+        )
+
+    def fake_cli(*_args, **_kwargs):
+        return Distribution(
+            url="https://fake.invalid/coexist-cli/cli_linux_x64.tar.gz",
+            executable="antigravity",
+            sha256=hashlib.sha256(cli_archive).hexdigest(),
+            args=CLI_LAUNCH_ARGS,
+        )
+
+    def fake_urlretrieve(url: str, filename: str):
+        calls.append(url)
+        Path(filename).write_bytes(sa_archive if "coexist-sa" in url else cli_archive)
+        return filename, {"Content-Length": "0"}
+
+    monkeypatch.setattr(module, "resolve_distribution", fake_sa)
+    monkeypatch.setattr(module, "resolve_cli_distribution", fake_cli)
+    monkeypatch.setattr(module.urllib.request, "urlretrieve", fake_urlretrieve)
+
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+    module.install(prefix, bin_dir)  # unchanged default standalone install
+    module.install(prefix, bin_dir, runtime="cli")  # opt-in CLI alongside it
+
+    sa_version_dir, sa_launcher = _paths(prefix, bin_dir, module)
+    cli_version_dir, cli_launcher = _cli_paths(prefix, bin_dir, module)
+    assert sa_launcher.is_file() and cli_launcher.is_file()
+    assert sa_launcher != cli_launcher
+    assert sa_version_dir.is_dir() and cli_version_dir.is_dir()
+
+    removed = module.uninstall(prefix, bin_dir, runtime="cli")
+    assert cli_launcher in removed and cli_version_dir in removed
+    assert not cli_version_dir.exists()
+    assert not cli_launcher.exists()
+    # The default installation survived the opt-in removal untouched.
+    assert sa_version_dir.is_dir() and sa_launcher.is_file()
+    assert module.status(prefix, bin_dir) == {
+        "server_installed": True, "launcher_available": True,
+    }
+    assert module.status(prefix, bin_dir, runtime="cli") == {
+        "server_installed": False, "launcher_available": False,
+    }
+
+
+# -------------------------------------------- verify()/download guidance by runtime
+
+
+def test_verify_missing_binary_guidance_names_the_selected_runtime(tmp_path):
+    module = _load_official_installer("integrity_verify_cli_guidance")
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    bin_dir = tmp_path / "bin"
+    with pytest.raises(RuntimeError) as cli_exc:
+        module.verify(prefix, bin_dir, runtime="cli")
+    text = str(cli_exc.value)
+    assert "Official ACP server binary is missing" in text
+    assert "'python3 scripts/install_official.py --runtime cli'" in text
+    with pytest.raises(RuntimeError) as sa_exc:
+        module.verify(prefix, bin_dir)
+    text = str(sa_exc.value)
+    # The standalone rendering stays the historical literal byte-for-byte:
+    # the hosted clean-room chain pins these fail-closed messages.
+    assert ("Install it first with 'python3 scripts/install_official.py' "
+            "(server-only path") in text
+    assert "--runtime cli" not in text
+
+
+def test_verify_version_mismatch_guidance_branches_per_runtime(tmp_path):
+    module = _load_official_installer("integrity_verify_mismatch_guidance")
+    prefix = tmp_path / "opt" / "antigravity-acp"
+    (prefix / "9.9.9-other").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    with pytest.raises(RuntimeError) as cli_exc:
+        module.verify(prefix, bin_dir, runtime="cli")
+    text = str(cli_exc.value)
+    assert "'python3 scripts/install_official.py --runtime cli'" in text
+    # The standalone-only update hint must not leak into CLI guidance.
+    assert "install_acp.py update" not in text
+    with pytest.raises(RuntimeError) as sa_exc:
+        module.verify(prefix, bin_dir)
+    text = str(sa_exc.value)
+    assert "'python3 scripts/install_acp.py update' (or scripts/install_official.py)" in text
+    assert "--runtime cli" not in text
+
+
+def test_archive_digest_mismatch_guidance_names_the_selected_runtime(tmp_path):
+    module = _load_official_installer("integrity_verify_digest_guidance")
+    archive = tmp_path / "cli_linux_x64.tar.gz"
+    archive.write_bytes(b"fixture bytes")
+    with pytest.raises(RuntimeError) as cli_exc:
+        module._verify_archive_digest(archive, "0" * 64, runtime="cli")
+    assert "--runtime cli" in str(cli_exc.value)
+    with pytest.raises(RuntimeError) as sa_exc:
+        module._verify_archive_digest(archive, "0" * 64)
+    text = str(sa_exc.value)
+    assert "Re-run 'python3 scripts/install_official.py'; if the mismatch persists," in text
+    assert "--runtime cli" not in text

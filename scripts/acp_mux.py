@@ -38,7 +38,14 @@ Environment:
                           entry to the control home with a logged diagnostic,
                           while a ``schema_version: 1`` registry refuses the
                           entry instead of silently adopting process HOME.
-  ACP_MUX_PAR             official agy_acp_server.par path (required)
+  ACP_MUX_PAR             official server binary path (required): the standalone
+                          agy_acp_server.par, or — with ACP_MUX_RUNTIME=cli —
+                          the unified antigravity CLI binary
+  ACP_MUX_RUNTIME        official runtime spawn contract (opt-in, issue #204):
+                          "standalone" (default) keeps the historical ``--uid=``
+                          argv; "cli" spawns the CLI binary from ACP_MUX_PAR
+                          with its feed args ("acp", "--process-per-session").
+                          Any other value fails closed at bind/probe time.
   ACP_MUX_STATE           routing/health state (default ~/.hermes/cache/acp-mux-state.json)
   ACP_MUX_LOG             selection log (default ~/.hermes/logs/acp-mux.log)
   ACP_MUX_AFFINITY        opaque client-supplied conversation affinity key; when
@@ -195,7 +202,33 @@ _CONTROL_HOME_ENV_ORDER = ("ACP_MUX_HOME", "HERMES_REAL_HOME", "HOME")
 _REGISTRY_ENV_ORDER = ("ACP_MUX_ACCOUNTS", "HERMES_ACP_ACCOUNTS")
 _STATE_ENV_ORDER = ("ACP_MUX_STATE", "ACP_MUX_CACHE")
 _PAR_ENV_ORDER = ("ACP_MUX_PAR", "HERMES_ANTIGRAVITY_ACP_PAR")
+_RUNTIME_ENV_ORDER = ("ACP_MUX_RUNTIME",)
 _DEFAULT_HOME_ENV_ORDER = ("ACP_MUX_DEFAULT_HOME",)
+
+# Issue #204 opt-in spawn contracts for the official server child. The
+# ``standalone`` default keeps the historical ``--uid=`` argv byte-identically;
+# ``cli`` spawns the unified antigravity CLI binary named by ACP_MUX_PAR with
+# the feed's own command args. An unknown value fails closed at both spawn
+# sites instead of guessing an argv shape.
+_STANDALONE_SPAWN_ARGS = ("--uid=",)
+_CLI_SPAWN_ARGS = ("acp", "--process-per-session")
+
+
+def _upstream_spawn_args(values: Mapping[str, str]) -> tuple[tuple[str, ...], str | None]:
+    """ ``(spawn args, failure reason)`` for the configured runtime mode.
+
+    Reads ``ACP_MUX_RUNTIME`` from the given control-environment mapping with
+    the same empty-means-unset rule as every other mux knob. Returns
+    ``(args, None)`` for the two supported modes and ``((), reason)`` for any
+    other value; callers surface the reason instead of spawning anything.
+    """
+    raw, _source = _first_nonempty(values, _RUNTIME_ENV_ORDER)
+    runtime = (raw or "standalone").strip().lower()
+    if runtime == "cli":
+        return _CLI_SPAWN_ARGS, None
+    if runtime == "standalone":
+        return _STANDALONE_SPAWN_ARGS, None
+    return (), f"unsupported-runtime:{runtime}"
 
 
 def _first_nonempty(values: Mapping[str, str], names: tuple) -> tuple:
@@ -3890,6 +3923,10 @@ def _probe_lane_model_surfaces(
     child_env["HOME"] = home
     child_env["GEMINI_HOME"] = pinned_gemini_home(home)
 
+    spawn_args, runtime_reason = _upstream_spawn_args(base_env)
+    if runtime_reason is not None:
+        return None, runtime_reason
+
     probe_lease: _LaneLease | None = None
     if fcntl is not None:
         try:
@@ -3913,7 +3950,7 @@ def _probe_lane_model_surfaces(
             if probe_lease is not None:
                 popen_kwargs["pass_fds"] = (probe_lease.fd,)
             try:
-                proc = subprocess.Popen([launcher, "--uid="], **popen_kwargs)
+                proc = subprocess.Popen([launcher, *spawn_args], **popen_kwargs)
             except OSError:
                 return None, "spawn-failed"
 
@@ -4408,6 +4445,10 @@ def main(relay_guard: Any = None) -> int:
 
     def bind(home: str, label: str, reason: str) -> bool:
         nonlocal upstream, bound_home, bound_label, lease
+        spawn_args, runtime_reason = _upstream_spawn_args(os.environ)
+        if runtime_reason is not None:
+            _log(f"spawn-args {label}: {runtime_reason}")
+            return False
         # Strip every mux-only control variable (including ACP_MUX_MODEL,
         # affinity controls, session ownership/GC markers, and F3/F4 acks)
         # so none of them leak into the official vendor child environment.
@@ -4448,7 +4489,7 @@ def main(relay_guard: Any = None) -> int:
                 # descendants are NOT covered (review B5; issue #25 gates
                 # F4).
                 popen_kwargs["pass_fds"] = (new_lease.fd,)
-            upstream = subprocess.Popen([PAR, "--uid="], **popen_kwargs)
+            upstream = subprocess.Popen([PAR, *spawn_args], **popen_kwargs)
         except OSError as exc:
             _log(f"spawn-failed {label}: {exc}")
             if new_lease is not None:

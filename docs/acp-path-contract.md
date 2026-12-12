@@ -63,6 +63,14 @@ an entry omitting `home` still resolves to the control home, but the mux
 now logs `account-legacy-home idx=N resolved=control-home-fallback` and
 `doctor` reports it, so the silent case no longer exists.
 
+`ACP_MUX_RUNTIME` is not a path knob: it selects the official child's spawn
+argv for the opt-in unified-CLI runtime (issue #204; see
+[opt-in-cli-runtime.md](opt-in-cli-runtime.md)). `standalone` (default, and
+what an empty value means) keeps the historical `--uid=` contract;
+`cli` spawns the binary named by `ACP_MUX_PAR` with the feed args
+`acp --process-per-session`; any other value fails closed at bind/probe time
+instead of guessing an argv shape.
+
 ## 3. Registry schema (version 1)
 
 Non-secret by design: labels, paths, priorities. Never tokens, OAuth data,

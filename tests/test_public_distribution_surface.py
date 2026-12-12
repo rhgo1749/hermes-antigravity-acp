@@ -366,12 +366,24 @@ jobs:
 """
 
 
+# Reviewed first-party acquisition hosts for the official server surfaces:
+# dl.google.com serves the standalone ACP archives and the feed channels;
+# storage.googleapis.com/antigravity-public serves the opt-in unified-CLI
+# distributions (issue #204 — pinned through the same first-party feed
+# channel; see the provenance comments in registry.py). Bucket-scoped, not
+# arbitrary GCS; anything else fails closed.
+_GOOGLE_CDN_PREFIXES = (
+    "https://dl.google.com/",
+    "https://storage.googleapis.com/antigravity-public/",
+)
+
+
 def test_official_server_acquisition_stays_pinned_to_google_cdn() -> None:
     registry_text = (ROOT / "antigravity_acp" / "registry.py").read_text(encoding="utf-8")
     urls = re.findall(r"https?://[^\"'\s]+", registry_text)
     assert urls, "registry must pin explicit download URLs"
     for url in urls:
-        assert url.startswith("https://dl.google.com/"), url
+        assert url.startswith(_GOOGLE_CDN_PREFIXES), url
     registry = _load_script(ROOT / "antigravity_acp" / "registry.py", "pds_registry")
     assert registry.VERSION == "1.5.2"
 
@@ -433,8 +445,40 @@ def test_real_provider_tree_carries_no_personal_ops_tokens() -> None:
     assert offenders == {}
 
 
+def test_installed_plugin_payload_trips_no_credential_shape_beyond_documented_exemption() -> None:
+    """Projected provider text must stay inside the clean-room integrity exemption.
+
+    The hosted fresh-UID clean room scans every installed file under HERMES_HOME
+    with ``install_acp._CREDENTIAL_SHAPES`` plus ``audit_public_tree.scan_text``;
+    only the documented ``token-assignment`` false positive is exempted inside
+    provider source (anything else fails the run closed). A scheme-bearing
+    ``https://...oauth...`` literal in the payload would trip that gate — keep
+    vendor relay constants scheme-free and compared as URL components.
+    """
+    install_acp = _load_script(SCRIPTS / "install_acp.py", "pds_install_acp")
+    audit = _load_script(SCRIPTS / "audit_public_tree.py", "pds_audit_shapes")
+    offenders: dict[str, list[str]] = {}
+    for source in sorted(PLUGIN_DIR.rglob("*")):
+        if not source.is_file() or source.is_symlink():
+            continue
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        shapes = {
+            name
+            for name, pattern in install_acp._CREDENTIAL_SHAPES
+            if any(pattern.search(line) for line in text.splitlines())
+        }
+        extra = sorted((shapes | set(audit.scan_text(text))) - {"token-assignment"})
+        if extra:
+            offenders[source.name] = extra
+    assert offenders == {}
+
+
 # ---------------------------------------------------------------------------
-# (d) Clean vanilla install: one auth environment, one official server,
+# (d) Clean vanilla install: one auth environment, one official server,"
+
 #     no overlay, no registry, no /quota command surface.
 # ---------------------------------------------------------------------------
 
