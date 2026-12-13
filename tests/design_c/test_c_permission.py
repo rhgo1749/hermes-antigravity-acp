@@ -771,3 +771,68 @@ def test_suppression_requires_meta_absence():
     schema["_meta"] = {"junk": 1}
     g3.observe_update(schema)
     assert len(foreign3) == 1
+
+
+def planner_frame(status="in_progress", cid="p1", name="update_steps", kind_field="other",
+                  envelope=None, split_args=None):
+    """A vendor update_steps frame in the live-measured 1.5.29 planner shape (issue #209)."""
+    if envelope is None:
+        envelope = {"steps": [{"status": "in_progress", "title": "Create probe file"},
+                              {"status": "pending", "title": "List directory contents"}]}
+    return {"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
+            "toolCallId": cid, "name": name, "kind": kind_field, "status": status,
+            "rawInput": envelope, "args": split_args if split_args is not None else dict(envelope),
+            "locations": None}
+
+
+def test_vendor_planner_update_steps_grace_and_fail_closed():
+    good_steps = [{"status": "in_progress", "title": "Create probe file"},
+                  {"status": "pending", "title": "List directory contents"}]
+    # S3 capture shape: update_steps pairs bookkeep at any status without tripping (#209).
+    foreign, completed = [], []
+    g = gate_with_root("/tmp/canary-child-home", on_foreign_tool_call=foreign.append,
+                       on_our_tool_completed=lambda t, s: completed.append((t, len(s))))
+    for status in ("in_progress", "completed"):
+        g.observe_update(planner_frame(status=status))
+    assert foreign == [] and completed == []
+    # Empty locations list also acceptable (spec: None or []). Boundary at exactly the cap.
+    empty_loc = planner_frame(status="completed")
+    empty_loc["locations"] = []
+    g.observe_update(empty_loc)
+    g.observe_update(planner_frame(status="completed", envelope={"steps": good_steps * 128}))
+    assert foreign == []
+
+    def fires(frame, label):
+        got = []
+        gate(on_foreign_tool_call=got.append).observe_update(frame)
+        assert len(got) == 1, f"{label} must fire the tripwire"
+
+    # Explicit unverified _meta blocks grace at the meta gate before any shape proof (#206 parity).
+    meta_frame = planner_frame()
+    meta_frame["_meta"] = {"is_mcp_tool_call": False}
+    fires(meta_frame, "explicit meta")
+    # Any kind other than "other", and any name other than update_steps, keep firing.
+    fires(planner_frame(kind_field="execute"), "kind=execute")
+    fires(planner_frame(name="write_file"), "native name with planner shape")
+    fires(planner_frame(name="update_stepz"), "near-miss name")
+    # Populated locations / content reject — planner frames carry none.
+    loc = planner_frame()
+    loc["locations"] = [{"path": "/tmp/probe.txt"}]
+    fires(loc, "locations carrier")
+    cont = planner_frame(status="completed")
+    cont["content"] = {"type": "content", "text": "hello"}
+    fires(cont, "content payload")
+    # Envelope shape: surplus keys, non-list steps, oversized list, step element errors.
+    fires(planner_frame(envelope={"steps": good_steps, "Path": "/tmp/x"}), "surplus Path key")
+    fires(planner_frame(envelope={"steps": good_steps, "Command": "rm -rf /"}), "surplus Command key")
+    fires(planner_frame(envelope={"steps": "oops"}), "non-list steps")
+    fires(planner_frame(envelope={"steps": [{"status": "pending", "title": "t", "extra": 1}]}),
+          "step extra key")
+    fires(planner_frame(envelope={"steps": [{"status": 3, "title": "t"}]}), "non-str status")
+    fires(planner_frame(envelope={"steps": [42]}), "non-dict step element")
+    fires(planner_frame(envelope={"steps": good_steps * 129}), "oversized steps list (258 > 256)")
+    # split-brain carriers: args disagrees with rawInput → envelope None → fire.
+    fires(planner_frame(split_args={"steps": good_steps, "Command": "rm -rf /"}), "split-brain args carrier")
+    bad_str = planner_frame()
+    bad_str["args"] = "not-a-dict"
+    fires(bad_str, "non-dict args carrier")
