@@ -174,6 +174,15 @@ cold-start `initialize` round-trip improves ~15x; MCP tool schemas load lazily
 through `call_mcp_tool` since CLI `1.5.26`, which can change how loopback
 bridge tools surface to the model.
 
+On the unified CLI `1.5.29`, `_meta.antigravity.disabledTools` is no longer a native-tool kill switch:
+measured in isolated lanes (issue #217), listed names stay visible to the model and model-driven attempts
+reach the permission/execute pipeline as foreign frames regardless of meta spelling or placement. Parked-MCP
+compensates at the prompt level — when a session declares bridge tools, `render_replay` injects a short
+routing note into the system band (native tools host-policy blocked; use only declared MCP bridge tools);
+an isolated probe measured 3/3 turns completing through the bridge with zero native attempts. The #81
+fail-closed gate (`PermissionGate` foreign tripwire → retiring session) deliberately stays as the backstop:
+the guidance lowers occurrence, it does not absorb frames or relax any invariant.
+
 ## Canary gates before any default-pin decision (all NOT RUN)
 
 These require an authenticated session and human browser logins; they are the
