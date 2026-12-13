@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -157,6 +158,95 @@ def _provider_status(
     return present and not problems, problems
 
 
+# Issue #214 preflight constants. The basename pattern mirrors the plugin-side
+# mux component contract (`replay/acp_transport.py::_MUX_COMPONENT_BASENAME_RE`);
+# the body marker is the static capability check for declared CLI runtime env:
+# a current bundle's sibling daemon body references ``ACP_MUX_RUNTIME``, while a
+# stale pre-CLI copy does not — detectable without spawning anything.
+MUX_BASENAME_RE = re.compile(r"(?:^|[-_])mux(?:\.py)?$", re.IGNORECASE)
+MUX_CLI_BODY_MARKER = "ACP_MUX_RUNTIME"
+
+
+def _iter_launch_config_pins(hermes_home: Path, *, all_profiles: bool):
+    """Yield ``(label, declared_dict)`` for every readable ``launch_config.json`` pin."""
+    try:
+        targets = provider_installer.homes(hermes_home.expanduser(), all_profiles=all_profiles)
+    except (OSError, ValueError):
+        return
+    for label, profile_home in targets:
+        config_path = (
+            profile_home
+            / "plugins"
+            / "model-providers"
+            / provider_installer.PROVIDER
+            / provider_installer.LAUNCH_CONFIG_FILE
+        )
+        if not config_path.is_file():
+            continue
+        try:
+            declared = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # malformed pins are surfaced by registration verification
+        if isinstance(declared, dict):
+            yield label, declared
+
+
+def stale_launcher_report(hermes_home: Path, *, all_profiles: bool = True) -> dict[str, list[str]]:
+    """Read-only issue #214 preflight over every pinned ``process_command``.
+
+    Credential-free and network-free (no spawn, no auth reads): each absolute
+    pin is compared against other same-basename copies found on ``PATH``, and a
+    mux-shaped pin declaring ``ACP_MUX_RUNTIME=cli`` must have a sibling daemon
+    body containing the runtime marker.  ``duplicates`` are hygiene warnings;
+    stale bodies behind a declared CLI pin fail loudly in :func:`verify`.
+    """
+    duplicates: list[str] = []
+    stale_bodies: list[str] = []
+    seen_warnings: set[str] = set()
+    path_dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    for label, declared in _iter_launch_config_pins(hermes_home, all_profiles=all_profiles):
+        pin = str(declared.get("process_command") or "").strip()
+        if not pin or not os.path.isabs(pin):
+            continue  # bare/env-configured commands resolve through their own contracts
+        env = declared.get("env")
+        declared_runtime = (
+            str(env.get("ACP_MUX_RUNTIME", "")).strip().lower() if isinstance(env, dict) else ""
+        )
+        pin_name = os.path.basename(pin)
+        pin_real = os.path.normcase(os.path.realpath(pin))
+        for directory in path_dirs:
+            candidate = os.path.join(directory, pin_name)
+            if not os.path.isfile(candidate):  # isfile follows symlinks; missing/dangling skipped
+                continue
+            if os.path.normcase(os.path.realpath(candidate)) == pin_real:
+                continue  # the pinned target itself (or an alias resolving to it)
+            line = (
+                f"{label}: PATH copy {candidate} shares the pinned launcher's basename "
+                f"({pin_name}) but resolves to a different file than {pin}"
+            )
+            if line not in seen_warnings:
+                seen_warnings.add(line)
+                duplicates.append(line)
+        if MUX_BASENAME_RE.search(pin_name.lower()) and declared_runtime == "cli":
+            body_path = Path(pin).resolve().parent / "acp_mux.py"
+            try:
+                body_text = (
+                    body_path.read_text(encoding="utf-8", errors="replace")
+                    if body_path.is_file()
+                    else ""
+                )
+            except OSError:
+                body_text = ""
+            if MUX_CLI_BODY_MARKER not in body_text:
+                stale_bodies.append(
+                    f"{label}: pinned mux launcher {pin} declares ACP_MUX_RUNTIME=cli but the "
+                    f"sibling daemon body {body_path} does not contain '{MUX_CLI_BODY_MARKER}' "
+                    "support — a stale pre-CLI bundle copy; remove or replace it "
+                    "(see docs/mux-packaging.md)"
+                )
+    return {"duplicates": duplicates, "stale_bodies": stale_bodies}
+
+
 def install(
     hermes_home: Path,
     prefix: Path,
@@ -268,6 +358,17 @@ def verify(
             "provider files (catalog-managed installs are never overwritten here)"
         )
     _provider_command(bin_dir, require_existing=True)
+    report = stale_launcher_report(hermes_home, all_profiles=all_profiles)
+    for line in report["duplicates"]:
+        print(f"stale-duplicate warning: {line}")
+    if report["stale_bodies"]:
+        raise RuntimeError(
+            "pinned mux launcher verification failed (issue #214 stale duplicate bundle): "
+            + "; ".join(report["stale_bodies"][:5])
+            + ". A declared CLI runtime against a pre-CLI body hangs in a 60s initialize "
+            "timeout loop; re-run the installer to redeploy the pinned bundle or remove/"
+            "replace the stale copy (see docs/mux-packaging.md)"
+        )
     manual_probe = f"python3 {PROBE} --timeout {timeout} -- {official['launcher']}"
     try:
         result = subprocess.run(
@@ -339,6 +440,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             for name, available in result.items():
                 print(f"{name}={'available' if available else 'missing'}")
+            report = stale_launcher_report(args.hermes_home, all_profiles=args.all_profiles)
+            for line in report["duplicates"]:
+                print(f"stale-duplicate warning: {line}")
+            for line in report["stale_bodies"]:
+                print(f"stale-mux-body warning: {line}")
             return 0 if all(result.values()) else 1
         if args.action == "delete":
             for line in delete(

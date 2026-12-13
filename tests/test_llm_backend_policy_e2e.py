@@ -712,8 +712,13 @@ def test_single_official_launcher_ignores_unrelated_mux_named_args(
 ) -> None:
     """Only the executable or entry script can select MUX mode."""
     launcher = _env_probe_stub(tmp_path, "antigravity-acp-official")
+    module = _load_module(monkeypatch, tmp_path)[0]
+    # Host-independent pin shape (issue #214): the explicit launch target IS the
+    # pinned command — an identical literal passes the stale-duplicate guard
+    # silently on every host, so only args-side mux naming is under test here.
+    monkeypatch.setattr(module.antigravity_acp_replay, "process_command", str(launcher))
     env = _spawn_env(
-        _load_module(monkeypatch, tmp_path)[0], tmp_path,
+        module, tmp_path,
         command=str(launcher), args=["--config", str(tmp_path / extra_arg)],
         policy="llm_backend",
     )
