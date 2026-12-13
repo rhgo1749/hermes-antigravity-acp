@@ -133,6 +133,7 @@ def _extract_sig_keys(tool_name: str, raw_input: Any) -> tuple[bytes, ...]:
 
 _CLI_LAZY_TOOL_NAME = "call_mcp_tool"
 _EAGER_TOOL_PREFIX = "mcp_"
+_PLANNER_MAX_STEPS = 256
 
 
 def _bridge_envelope(tool_call: dict[str, Any]) -> dict[str, Any] | None:
@@ -228,6 +229,47 @@ def _cli_1529_match(
         arguments = raw_input if isinstance(raw_input, dict) else (args if isinstance(args, dict) else {})
         return tool, arguments
     return None
+
+
+def _vendor_planner_update_steps(update: dict[str, Any]) -> bool:
+    """Strict structural proof that a frame is the vendor's internal planner bookkeeping
+    notification ``update_steps`` (issue #209) — captured shape from live unified-CLI 1.5.29 runs:
+
+        {"name": "update_steps", "kind": "other", "status": in_progress|completed,
+         "rawInput"/"args": {"steps": [{"status": str, "title": str}, ...]},
+         locations absent/None/[], no content}
+
+    Pure planning metadata with no file/shell/network payload. Every deviation fails closed:
+    extra envelope keys (Path/Command/...), non-list or oversized steps, step elements with wrong
+    types or extra keys, populated locations/content, split-brain rawInput/args carriers, and any
+    other name/kind all return ``False`` so the foreign tripwire fires as before (#81 invariant).
+    The caller's meta-absence gate has already run; this helper only proves the frame shape.
+    """
+    if str(update.get("name") or "") != "update_steps":
+        return False
+    if str(update.get("kind") or "") != "other":
+        return False
+    locations = update.get("locations")
+    if locations is not None and locations != []:
+        return False  # any real file-path carrier rejects — planner frames carry none
+    if update.get("content"):
+        return False  # absent/None/empty ok; any truthy payload rejects
+    envelope = _bridge_envelope(update)
+    if not isinstance(envelope, dict):
+        return False
+    if set(envelope.keys()) != {"steps"}:
+        return False  # Path/Command/Content or any other surplus key → manipulation
+    steps = envelope.get("steps")
+    if not isinstance(steps, list) or len(steps) > _PLANNER_MAX_STEPS:
+        return False
+    for step in steps:
+        if not isinstance(step, dict):
+            return False
+        if set(step.keys()) != {"status", "title"}:
+            return False
+        if not isinstance(step.get("status"), str) or not isinstance(step.get("title"), str):
+            return False
+    return True
 
 
 def _bridge_schema_read(update: dict[str, Any], root: str, server_name: str, tool_names: Collection[str]) -> bool:
@@ -457,7 +499,9 @@ class PermissionGate:
         * a meta-less ``in_progress`` frame that :func:`_cli_1529_match` proves is this session's
           declared loopback bridge call (the vendor emits it before the permission request);
         * the lazy schema ``read_file`` of exactly ``<child home>/.gemini/antigravity-cli/mcp/
-          <server>/<declared-tool>.json`` (see :func:`_bridge_schema_read`), at any status.
+          <server>/<declared-tool>.json`` (see :func:`_bridge_schema_read`), at any status;
+        * the vendor planner bookkeeping frame ``update_steps`` in its exact captured shape
+          (:func:`_vendor_planner_update_steps`) — pure planning metadata, exempt at any status.
 
         Everything else keeps firing immediately: unapproved ``completed`` frames, native tools,
         foreign servers/tools, explicit-but-unverified ``_meta``, escape paths (#81 invariant).
@@ -465,6 +509,8 @@ class PermissionGate:
         raw_meta = update.get("_meta")
         if raw_meta is not None and raw_meta != {}:
             return False  # explicit-but-unverified _meta → same fail-closed contract as decide() (#206)
+        if _vendor_planner_update_steps(update):
+            return True  # issue #209 — vendor planner bookkeeping frame, log-only (caller warns above)
         if str(update.get("status") or "") == "in_progress":
             call_id = str(update.get("toolCallId") or "")
             if call_id and _cli_1529_match(update, self.server_name, self.tool_names) is not None:
