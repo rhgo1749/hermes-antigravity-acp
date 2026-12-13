@@ -2046,6 +2046,17 @@ def _classify_model_surface(value: Any) -> str:
     return "opaque:" + digest[:16]
 
 
+# Declared launch-config env allowlist for the direct-call defense-in-depth gate
+# in spawn_acp_process() (issue #212).  Symmetric with the load-time schema
+# allowlist (`__init__._LAUNCH_ENV_ALLOWLIST`) and the parked engine's declared
+# subset of `AcpConnection.MUX_ENV_KEYS`; keep all three name lists in sync.
+_DECLARED_LAUNCH_ENV_KEYS = frozenset({
+    "ACP_MUX_RUNTIME",
+    "ACP_MUX_PAR",
+    "ACP_MUX_ACCOUNTS",
+})
+
+
 def spawn_acp_process(
     *,
     acp_command: str,
@@ -2063,10 +2074,26 @@ def spawn_acp_process(
     pin_affinity: bool = False,
     session_id: str = "",
     model: str | None = None,
+    launch_env: Mapping[str, str] | None = None,
 ) -> subprocess.Popen[str]:
     """Spawn an ACP subprocess with filtered environment and cgroup/session-group containment."""
     launch_is_mux = _acp_launch_is_mux(acp_command, acp_args)
     child_env = build_subprocess_env_fn(launch_is_mux=launch_is_mux)
+    declared_env = dict(launch_env or {})
+    if declared_env:
+        # Defense in depth, symmetric with the Parked-MCP gate
+        # (`AcpConnection.MUX_ENV_KEYS`): a direct caller of this function must
+        # not smuggle keys past the load-time allowlist.
+        unknown_declared = set(declared_env) - _DECLARED_LAUNCH_ENV_KEYS
+        if unknown_declared:
+            raise ValueError(f"not a permitted mux control variable: {sorted(unknown_declared)}")
+        if not launch_is_mux:
+            raise RuntimeError(
+                "Antigravity launch configuration declares mux env without a mux launch target"
+            )
+    # Declared launch-config env (issue #212) merges after narrowing; every key
+    # written below is dynamic or engine-owned and therefore wins over it.
+    child_env.update(declared_env)
     child_env.pop("ACP_MUX_SESSION_ID", None)
     if affinity_key:
         child_env["ACP_MUX_AFFINITY"] = affinity_key

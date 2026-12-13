@@ -311,11 +311,54 @@ def test_legacy_launch_config_still_launches_default_only(monkeypatch, tmp_path)
         {"extra_providers": ["antigravity-acp-mcp"]},
         {"extra_providers": ["not-a-provider"]},
         {"unknown_key": []},
+        # Issue #212 declared-env rejection matrix (fail closed at load time).
+        {"env": ["not-an-object"]},
+        {"env": 7},
+        {"env": {"PATH": "/usr/bin"}},
+        {"env": {"ACP_MUX_MODEL": "fake-model-a"}},
+        {"env": {"ACP_MUX_SESSION_ID": "leak"}},
+        {"env": {"ACP_MUX_TRACE": "1"}},
+        {"env": {"ACP_MUX_RUNTIME": 1}},
+        {"env": {"ACP_MUX_RUNTIME": ""}},
+        {"env": {"ACP_MUX_RUNTIME": "bogus"}},
+        {"env": {"ACP_MUX_PAR": ""}},
+        {"env": {"ACP_MUX_PAR": "relative/path.par"}},
+        {"env": {"ACP_MUX_ACCOUNTS": "acp-accounts.json"}},
+        {"env": {"ACP_MUX_PAR": "/opt/bin\0ag-y"}},
+        {"env": {"ACP_MUX_RUNTIME": "cli\r\nX-Evil: 1"}},
     ],
 )
 def test_launch_config_fails_closed(monkeypatch, tmp_path, config) -> None:
     with pytest.raises(RuntimeError):
         _load_plugin_from_copy(monkeypatch, tmp_path, config, "_isolated_bad_acp")
+
+
+def test_declared_mux_env_loads_and_reaches_constants(monkeypatch, tmp_path) -> None:
+    # Issue #212 happy path: an allowlisted env block loads into the module
+    # constants beside the launch command; nothing is rewritten or dropped.
+    registered = _load_plugin_from_copy(
+        monkeypatch,
+        tmp_path,
+        {
+            "process_command": "/opt/bin/antigravity-acp-mux",
+            "env": {
+                "ACP_MUX_RUNTIME": "cli",
+                "ACP_MUX_PAR": "/opt/antigravity-acp/1.5.29/antigravity",
+                "ACP_MUX_ACCOUNTS": "/opt/data/acp-accounts.json",
+            },
+        },
+        "_isolated_env_acp",
+    )
+    try:
+        module = sys.modules["_isolated_env_acp"]
+        assert module._STORED_LAUNCH_ENV == {
+            "ACP_MUX_RUNTIME": "cli",
+            "ACP_MUX_PAR": "/opt/antigravity-acp/1.5.29/antigravity",
+            "ACP_MUX_ACCOUNTS": "/opt/data/acp-accounts.json",
+        }
+        assert registered[0].process_command == "/opt/bin/antigravity-acp-mux"
+    finally:
+        sys.modules.pop("_isolated_env_acp", None)
 
 
 def test_default_official_command_prefers_user_bin_then_path_then_name(monkeypatch, tmp_path) -> None:

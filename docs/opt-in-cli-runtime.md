@@ -124,6 +124,14 @@ export ACP_MUX_PAR="$HOME/.local/opt/antigravity-acp/1.5.29/antigravity"
 export ACP_MUX_RUNTIME=cli
 ```
 
+The same two knobs can be declared per install instead of exported per shell:
+the optional `"env"` block of `launch_config.json` (allowlist `ACP_MUX_RUNTIME`,
+`ACP_MUX_PAR`, `ACP_MUX_ACCOUNTS`; validation and merge contract in
+`docs/mux-packaging.md`) is merged into the mux child environment by both
+engines on mux launches. Declared values lose to dynamic per-request keys, and
+a declaration paired with a non-mux launch target fails closed; rollback is
+removing the block.
+
 - `ACP_MUX_PAR` must name the **versioned binary** (like today's standalone
   `.par`), not the arg-embedding managed launcher wrapper — the mux appends the
   runtime's spawn args itself.
@@ -178,7 +186,8 @@ gate between "opt-in machinery merged" and "default pin moves":
 
 The default path never changed, so rollback is only about removing opt-in
 artifacts: `python3 scripts/install_official.py --uninstall --runtime cli`,
-clear `ACP_MUX_RUNTIME`/`HERMES_ANTIGRAVITY_ACP_COMMAND` overrides, and point
-lanes back at the standalone launcher. The pinned `1.5.2` version directory and
-launcher are untouched by every CLI-runtime operation above; keep them installed
-during any transition so a fallback needs no re-download.
+clear `ACP_MUX_RUNTIME`/`HERMES_ANTIGRAVITY_ACP_COMMAND` overrides (or remove
+the declared `"env"` block from `launch_config.json`), and point lanes back at
+the standalone launcher. The pinned `1.5.2` version directory and launcher are
+untouched by every CLI-runtime operation above; keep them installed during any
+transition so a fallback needs no re-download.

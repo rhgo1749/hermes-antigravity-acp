@@ -81,13 +81,30 @@ def _default_official_command() -> str:
 _REPLAY_PROVIDER_ID = "antigravity-acp-replay"
 _KNOWN_EXTRA_PROVIDERS = frozenset({_REPLAY_PROVIDER_ID})
 
+# Declared mux env passthrough (issue #212): an install-time pin MAY declare a
+# small allowlisted ``env`` block that both engines merge into the mux child
+# environment after narrowing.  The allowlist is exactly the static mux runtime
+# selection contract; dynamic per-request keys (affinity, model, session
+# identity) are injected by the engines at spawn time and always win over these
+# declared values.  Inherited parent ``ACP_MUX_*`` never crosses this boundary.
+_LAUNCH_ENV_ALLOWLIST = frozenset({"ACP_MUX_RUNTIME", "ACP_MUX_PAR", "ACP_MUX_ACCOUNTS"})
+_LAUNCH_ENV_RUNTIMES = frozenset({"standalone", "cli"})
+_LAUNCH_ENV_PATH_KEYS = frozenset({"ACP_MUX_PAR", "ACP_MUX_ACCOUNTS"})
+_LAUNCH_ENV_CONTROL_CHARS = ("\0", "\r", "\n")
 
-def _stored_launch_config() -> tuple[str | None, tuple[str, ...], frozenset[str]]:
+
+def _stored_launch_config() -> tuple[str | None, tuple[str, ...], frozenset[str], dict[str, str]]:
     """Load the installer-written launch configuration (optional per field).
 
     ``extra_providers`` is the explicit install-time declaration: provider ids
     beyond the single default that this install asked to create.  A default
     install writes nothing here, so only ``antigravity-acp`` is registered.
+
+    ``env`` is the declared mux runtime selection (issue #212): an allowlisted
+    ``dict[str, str]`` merged into the mux child environment on mux launches by
+    both engines.  Every value fails closed at load time — non-string, empty,
+    control-character-bearing, unknown-key, wrong-runtime, or relative-path
+    declarations refuse the whole configuration in the existing error tones.
     """
     path = Path(__file__).with_name("launch_config.json")
     if path.is_symlink():
@@ -95,18 +112,19 @@ def _stored_launch_config() -> tuple[str | None, tuple[str, ...], frozenset[str]
     try:
         raw_config = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None, (), frozenset()
+        return None, (), frozenset(), {}
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RuntimeError("Antigravity launch configuration is unreadable") from exc
     if not isinstance(raw_config, dict):
         raise RuntimeError("Antigravity launch configuration must be an object")
     config = cast(dict[str, object], raw_config)
-    unknown = set(config) - {"process_command", "process_args", "extra_providers"}
+    unknown = set(config) - {"process_command", "process_args", "extra_providers", "env"}
     if unknown:
         raise RuntimeError("Antigravity launch configuration has unknown keys")
     command = config.get("process_command")
     args = config.get("process_args", [])
     extra = config.get("extra_providers", [])
+    env = config.get("env", {})
     if command is not None and (not isinstance(command, str) or not command):
         raise RuntimeError("Antigravity launch configuration is invalid")
     if (
@@ -114,8 +132,24 @@ def _stored_launch_config() -> tuple[str | None, tuple[str, ...], frozenset[str]
         or any(not isinstance(arg, str) for arg in args)
         or not isinstance(extra, list)
         or any(not isinstance(item, str) for item in extra)
+        or not isinstance(env, dict)
     ):
         raise RuntimeError("Antigravity launch configuration is invalid")
+    env_unknown = set(cast(dict[str, object], env)) - _LAUNCH_ENV_ALLOWLIST
+    if env_unknown:
+        raise RuntimeError("Antigravity launch configuration has unknown keys")
+    launch_env: dict[str, str] = {}
+    for key in sorted(cast(dict[str, object], env)):
+        value = cast(dict[str, object], env)[key]
+        if not isinstance(value, str) or not value:
+            raise RuntimeError("Antigravity launch configuration is invalid")
+        if any(char in value for char in _LAUNCH_ENV_CONTROL_CHARS):
+            raise RuntimeError("Antigravity launch configuration is invalid")
+        if key == "ACP_MUX_RUNTIME" and value not in _LAUNCH_ENV_RUNTIMES:
+            raise RuntimeError("Antigravity launch configuration is invalid")
+        if key in _LAUNCH_ENV_PATH_KEYS and not Path(value).is_absolute():
+            raise RuntimeError("Antigravity launch configuration is invalid")
+        launch_env[key] = value
     extra_ids = frozenset(cast(list[str], extra))
     if not extra_ids <= _KNOWN_EXTRA_PROVIDERS:
         raise RuntimeError("Antigravity launch configuration names an unknown provider")
@@ -123,10 +157,13 @@ def _stored_launch_config() -> tuple[str | None, tuple[str, ...], frozenset[str]
         cast(str, command) if command is not None else None,
         tuple(cast(list[str], args)),
         extra_ids,
+        launch_env,
     )
 
 
-_STORED_PROCESS_COMMAND, _STORED_PROCESS_ARGS, _EXTRA_PROVIDERS = _stored_launch_config()
+_STORED_PROCESS_COMMAND, _STORED_PROCESS_ARGS, _EXTRA_PROVIDERS, _STORED_LAUNCH_ENV = (
+    _stored_launch_config()
+)
 
 
 def _rate_limit_retries() -> int:
@@ -192,6 +229,9 @@ class AntigravityACPProfile(ProviderProfile):
         if not client_kwargs.get("base_url"):
             client_kwargs["base_url"] = self.base_url
         client_kwargs.setdefault("rate_limit_retries", _rate_limit_retries())
+        # Declared launch-config mux env (issue #212) reaches Replay spawns like
+        # the Parked-MCP engine; dynamic per-request keys still win at spawn time.
+        client_kwargs.setdefault("launch_env", dict(_STORED_LAUNCH_ENV))
         return AntigravityACPClient(**client_kwargs)
 
     def fetch_models(
@@ -415,4 +455,5 @@ from .parked._plugin_entry import register_parked_profiles  # noqa: E402
 register_parked_profiles(
     stored_process_command=_STORED_PROCESS_COMMAND,
     stored_process_args=_STORED_PROCESS_ARGS,
+    stored_launch_env=_STORED_LAUNCH_ENV,
 )

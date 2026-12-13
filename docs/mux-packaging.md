@@ -45,6 +45,38 @@ explicitly (see the environment table in `scripts/acp_mux.py`, e.g.
 Google's official ACP runtime; the mux never reads credential files or
 exchanges tokens.
 
+### Declared pin env (`launch_config.json`)
+
+Instead of exporting the mux contract in every shell, an install-time pin may
+declare it: the optional `"env"` block of the installer-written
+`launch_config.json` accepts exactly three allowlisted keys — `ACP_MUX_RUNTIME`,
+`ACP_MUX_PAR`, `ACP_MUX_ACCOUNTS` — and both engines (Parked-MCP and Replay)
+merge them into the mux child environment after narrowing:
+
+```json
+{
+  "process_command": "/home/user/.local/bin/antigravity-acp-mux",
+  "env": {
+    "ACP_MUX_RUNTIME": "cli",
+    "ACP_MUX_PAR": "/home/user/.local/opt/antigravity-acp/1.5.29/antigravity",
+    "ACP_MUX_ACCOUNTS": "/home/user/.config/hermes-antigravity-acp/accounts.json"
+  }
+}
+```
+
+- Paths are literal absolute paths — neither `$HOME` nor `~` is expanded in this
+  file; write the resolved path (e.g. `/home/user/...`).
+- Values fail closed at load time: unknown keys, non-string or empty values,
+  control characters (`\0`, `\r`, `\n`), an `ACP_MUX_RUNTIME` outside
+  `{standalone, cli}`, and relative `ACP_MUX_PAR`/`ACP_MUX_ACCOUNTS` paths all
+  refuse the whole configuration.
+- Dynamic per-request keys (affinity, model, session identity) are injected by
+  the engines at spawn time and always win over declared values; inherited
+  parent `ACP_MUX_*` never crosses into the child environment.
+- A declared `env` paired with a non-mux launch target fails closed instead of
+  being silently ignored. Rollback = remove the `"env"` block (and/or repoint
+  `process_command`) — no other artifact changes.
+
 ### Lane selection strategy (`accounts.json` `"strategy"`)
 
 `accounts.json` accepts an optional top-level `"strategy"` field:

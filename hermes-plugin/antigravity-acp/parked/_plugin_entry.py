@@ -24,7 +24,13 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 from . import plugin_config as _plugin_config
-from .client import _capture_turn_env, _configured_command, _default_official_command, _profile_raw_env
+from .client import (
+    _capture_turn_env,
+    _configured_command,
+    _declared_mux_env,
+    _default_official_command,
+    _profile_raw_env,
+)
 
 _DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
 _DISCOVERY_TTL_MAX_SECONDS = 86400.0
@@ -103,6 +109,10 @@ def _collapse_effort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 class AntigravityAcpMcpProfile(ProviderProfile):
+    # Declared launch-config mux env from the installer pin (issue #212); set by
+    # register_parked_profiles, empty for directly constructed profiles.
+    _declared_launch_env: Mapping[str, str] = {}
+
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityAcpMcpClient
 
@@ -130,6 +140,7 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             client_kwargs["args"] = list(self.process_args)
         if not client_kwargs.get("base_url"):
             client_kwargs["base_url"] = self.base_url
+        client_kwargs.setdefault("launch_env", dict(self._declared_launch_env))
         return AntigravityAcpMcpClient(**client_kwargs)
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
@@ -172,8 +183,19 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         try:
             from .acp_connection import AcpConnection
 
+            # Discovery spawns carry the declared mux env too, so the picker
+            # surface comes from the same runtime selection as traffic (issue #212).
+            declared_mux_env = (
+                _declared_mux_env(launcher[0], list(launcher[1]), self._declared_launch_env) or None
+            )
             with tempfile.TemporaryDirectory(prefix="hermes-acp-discover-") as discover_cwd:
-                conn = AcpConnection(launcher[0], list(launcher[1]), discover_cwd, base_env=child_env)
+                conn = AcpConnection(
+                    launcher[0],
+                    list(launcher[1]),
+                    discover_cwd,
+                    base_env=child_env,
+                    mux_env=declared_mux_env,
+                )
                 conn.start()
                 try:
                     conn.initialize(timeout=60.0)
@@ -228,6 +250,7 @@ def register_parked_profiles(
     *,
     stored_process_command: str | None = None,
     stored_process_args: tuple[str, ...] = (),
+    stored_launch_env: Mapping[str, str] | None = None,
 ) -> AntigravityAcpMcpProfile:
     """Register the single default ``antigravity-acp`` Parked-MCP profile.
 
@@ -240,7 +263,9 @@ def register_parked_profiles(
     ``stored_process_command``/``stored_process_args`` carry the
     installer-preserved launch config so a host pinned by
     ``deploy_hermes_profiles.py`` keeps its launch target across the engine
-    switch.  Returns the default profile for test introspection.
+    switch.  ``stored_launch_env`` carries the declared mux runtime selection
+    (issue #212) that both engines merge into mux child environments after
+    narrowing.  Returns the default profile for test introspection.
     """
     default = AntigravityAcpMcpProfile(
         name="antigravity-acp",
@@ -274,5 +299,6 @@ def register_parked_profiles(
         process_args_env_var="HERMES_ANTIGRAVITY_ACP_ARGS",
         fallback_models=(),
     )
+    default._declared_launch_env = dict(stored_launch_env or {})
     register_provider(default)
     return default

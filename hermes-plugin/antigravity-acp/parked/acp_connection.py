@@ -79,6 +79,13 @@ MUX_ENV_KEYS = frozenset(
         "ACP_MUX_AFFINITY_PIN",
         "ACP_MUX_AFFINITY_TTL_SECONDS",
         "ACP_MUX_AFFINITY_MAX_ENTRIES",
+        # Declared launch-config mux env (issue #212): static runtime-selection
+        # keys an installer may pin in launch_config.json.  They pass this gate
+        # only when declared there — inherited parent copies are still narrowed
+        # away before spawn, and per-request dynamic keys keep winning.
+        "ACP_MUX_RUNTIME",
+        "ACP_MUX_PAR",
+        "ACP_MUX_ACCOUNTS",
     }
 )
 INITIALIZE_PARAMS = {
