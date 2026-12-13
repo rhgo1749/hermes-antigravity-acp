@@ -200,12 +200,33 @@ class AntigravityACPProfile(ProviderProfile):
 
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityACPClient
-        from .parked._plugin_entry import _is_foreign_provider_command
+        from .parked._plugin_entry import (
+            _is_foreign_provider_command,
+            _is_stale_duplicate_command,
+        )
 
         # Hermes may reconstruct runtime metadata with explicit-but-empty launch
         # fields (command=None / args=[]) or carry over another external-process
         # provider's acp_command across a fallback switch (e.g. claude -> agy).
         own_commands = {c for c in (self.process_command, _default_official_command()) if c}
+        # Issue #214: a stale same-basename duplicate from another directory must
+        # never silently override the absolute pin — enforce the pin with a warning.
+        if _is_stale_duplicate_command(client_kwargs.get("acp_command"), self.process_command):
+            logger.warning(
+                "antigravity-acp-replay: ignoring stale duplicate acp_command=%r; same basename as pinned %r but resolves elsewhere",
+                client_kwargs.get("acp_command"),
+                self.process_command,
+            )
+            client_kwargs.pop("acp_command", None)
+            client_kwargs.pop("acp_args", None)
+        if _is_stale_duplicate_command(client_kwargs.get("command"), self.process_command):
+            logger.warning(
+                "antigravity-acp-replay: ignoring stale duplicate command=%r; same basename as pinned %r but resolves elsewhere",
+                client_kwargs.get("command"),
+                self.process_command,
+            )
+            client_kwargs["command"] = self.process_command
+            client_kwargs["args"] = list(self.process_args)
         if _is_foreign_provider_command(client_kwargs.get("acp_command"), own_commands):
             logger.warning(
                 "antigravity-acp-replay: ignoring foreign provider acp_command=%r; using %r",

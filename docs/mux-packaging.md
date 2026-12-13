@@ -179,6 +179,40 @@ resolved registry path + existence. Registry **contents**, credentials, and
 account identifiers are never read or printed. Unresolved PAR means MUX would
 fail closed; Single is unaffected.
 
+## Stale duplicate bundles on upgrade (issue #214)
+
+An older mux copy left in another directory (e.g. a previous `--bin-dir`) with
+the same basename (`antigravity-acp-mux`, `antigravity-acp-official`) can be
+reconstructed into launch metadata and silently override the pinned absolute
+`process_command`. A pre-CLI stale body ignores the declared
+`ACP_MUX_RUNTIME=cli` pin env, and every turn then hangs in a 60s `initialize`
+timeout loop instead of failing fast.
+
+Detection (credential-free — no spawn, no network, no auth reads):
+
+```sh
+python3 scripts/install_acp.py status    # prints stale-duplicate warnings for same-basename PATH copies
+python3 scripts/install_acp.py verify    # fails loudly when a declared CLI pin resolves to a pre-CLI body
+```
+
+`verify` statically checks the pinned mux target's sibling daemon body
+(`acp_mux.py` next to the launcher) for the `ACP_MUX_RUNTIME` marker; nothing
+is spawned and no credential file is read, so the check stays CI-compatible.
+
+Pin-over-stale guard: both engines' `create_client()` enforce the absolute
+`launch_config.json` pin (with a warning) when an incoming `command` /
+`acp_command` shares the pin's basename but resolves to a different `realpath`,
+or arrives as a bare basename / relative path. A symlink resolving to the
+pinned target and overrides with a distinct basename (custom wrappers, test
+stubs) pass through unchanged; an explicit absolute pin keeps precedence over
+every same-basename duplicate.
+
+Cleanup after an upgrade: enumerate every same-basename copy on disk
+(`command -v -a antigravity-acp-mux`, or scan each historical `--bin-dir`),
+compare the `.acp-mux-version` marker of each bundle directory, and remove
+copies that are not the pinned target. A deliberate rollback copy may be kept,
+but only outside every Hermes process `PATH`.
+
 ## Rollback
 
 ```sh

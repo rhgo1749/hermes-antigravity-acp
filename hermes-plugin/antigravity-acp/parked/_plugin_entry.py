@@ -87,6 +87,39 @@ def _is_foreign_provider_command(command: Any, own_commands: set[str]) -> bool:
     return False
 
 
+def _is_stale_duplicate_command(command: Any, own_cmd: Any) -> bool:
+    """True when ``command`` names the pinned launcher's basename from a different target.
+
+    Issue #214: after an upgrade, an older bundle copy left in another directory
+    (same basename as the pinned launcher) can be reconstructed into
+    ``create_client()`` metadata and silently override the absolute pin — when
+    the stale body predates declared mux runtime support, every turn then hangs
+    in a 60s ``initialize`` timeout loop.  A same-basename command is stale
+    when it is not the identical literal, is not an explicit absolute path
+    (bare basename / relative), or resolves via ``realpath`` to a different
+    file than the pin.  Symlinks that resolve to the pin's own ``realpath``
+    are legitimate aliases and pass silently; commands with a distinct
+    basename (intentional custom wrappers, test stubs) never match.  The guard
+    applies only when the pin itself is an explicit absolute path.
+    """
+    if not isinstance(command, str) or not isinstance(own_cmd, str):
+        return False
+    cmd = command.strip()
+    own = own_cmd.strip()
+    if not cmd or not own:
+        return False
+    if not os.path.isabs(own):
+        return False  # the guard only enforces explicit absolute pins
+    base = os.path.basename(cmd).lower()
+    if not base or base != os.path.basename(own).lower():
+        return False
+    if cmd == own:
+        return False  # identical literal — nothing stale about it
+    if not os.path.isabs(cmd):
+        return True  # bare basename / relative path naming the pinned launcher
+    return os.path.normcase(os.path.realpath(cmd)) != os.path.normcase(os.path.realpath(own))
+
+
 def _collapse_effort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Replace each effort sibling group with one base-id row, at the position of its first sibling."""
     from .session import effort_groups
@@ -118,6 +151,24 @@ class AntigravityAcpMcpProfile(ProviderProfile):
 
         own_cmd = _configured_command() or self.process_command
         own_commands = {c for c in (_configured_command(), self.process_command, _default_official_command()) if c}
+        # Issue #214: a stale same-basename duplicate from another directory must
+        # never silently override the absolute pin — enforce the pin with a warning.
+        if _is_stale_duplicate_command(client_kwargs.get("acp_command"), own_cmd):
+            logger.warning(
+                "antigravity-acp: ignoring stale duplicate acp_command=%r; same basename as pinned %r but resolves elsewhere",
+                client_kwargs.get("acp_command"),
+                own_cmd,
+            )
+            client_kwargs.pop("acp_command", None)
+            client_kwargs.pop("acp_args", None)
+        if _is_stale_duplicate_command(client_kwargs.get("command"), own_cmd):
+            logger.warning(
+                "antigravity-acp: ignoring stale duplicate command=%r; same basename as pinned %r but resolves elsewhere",
+                client_kwargs.get("command"),
+                own_cmd,
+            )
+            client_kwargs["command"] = own_cmd
+            client_kwargs["args"] = list(self.process_args)
         if _is_foreign_provider_command(client_kwargs.get("acp_command"), own_commands):
             logger.warning(
                 "antigravity-acp: ignoring foreign provider acp_command=%r; using %r",

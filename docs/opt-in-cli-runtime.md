@@ -151,6 +151,17 @@ removing the block.
   evidence in issue #204 recorded clean SIGINT/EOF shutdown with zero stray
   processes across six variants.
 
+### Stale duplicate copies on upgrade (issue #214)
+
+Switching lanes to the unified CLI runtime only works when the pinned mux
+launcher is the current bundle: a pre-CLI copy of `antigravity-acp-mux` left in
+another directory ignores the declared `ACP_MUX_RUNTIME=cli` env and hangs each
+turn in a 60s `initialize` timeout loop. Both engines now enforce the absolute
+pin over same-basename duplicates (warning logged), and
+`scripts/install_acp.py status` / `verify` surface stale copies and pre-CLI
+bodies before runtime — detection, cleanup, and guard details live in
+`docs/mux-packaging.md` ("Stale duplicate bundles on upgrade").
+
 ## Behavioral differences to know before switching a lane
 
 Recorded by the isolated side-by-side probe (issue #204 comment,
