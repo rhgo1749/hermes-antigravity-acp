@@ -551,3 +551,75 @@ def test_cli_1529_never_picks_allow_always_or_hangs():
     assert gate().decide(eager_request(kinds=("allow_always",))) == CANCELLED
     # reject_once remains selectable for allowed shapes when allow_once is absent.
     assert gate().decide(lazy_request(kinds=("allow_always", "reject_once"))) == selected("opt-reject_once")
+
+
+def test_cli_1529_explicit_meta_blocks_cli_fallback():
+    deny = selected("opt-reject_once")
+    # Explicit-but-unverified _meta fails closed even when the name mimics a declared bridge shape.
+    req = lazy_request()
+    req["toolCall"]["_meta"] = {"is_mcp_tool_call": False}
+    assert gate().decide(req) == deny
+    req = lazy_request()
+    req["toolCall"]["_meta"] = {"is_mcp_tool_call": True, "mcp": {"server": "hermes-00000000", "tool": "terminal"}}
+    assert gate().decide(req) == deny  # foreign-server meta → no fallback
+    req = eager_request()
+    req["toolCall"]["_meta"] = {"junk": 1}
+    assert gate().decide(req) == deny
+    # Boundary: an empty dict _meta still counts as absent → CLI shapes remain allowed.
+    req = eager_request()
+    req["toolCall"]["_meta"] = {}
+    assert gate().decide(req) == selected("opt-allow_once")
+
+
+def test_cli_1529_asymmetric_split_brain_rejected():
+    deny = selected("opt-reject_once")
+    # lazy: mirrored keys disagree on kind (one dict, one non-dict) → manipulation.
+    req = lazy_request(arguments={"text": "x"})
+    req["toolCall"]["args"] = "mirror"
+    assert gate().decide(req) == deny
+    req = lazy_request(arguments={"text": "x"})
+    req["toolCall"]["rawInput"] = ["list"]
+    assert gate().decide(req) == deny
+    # eager: same asymmetry.
+    req = eager_request(tool="terminal", arguments={"q": 1})
+    req["toolCall"]["args"] = "mirror"
+    assert gate().decide(req) == deny
+    req = eager_request(tool="terminal", arguments={"q": 1})
+    req["toolCall"]["rawInput"] = [1, 2]
+    assert gate().decide(req) == deny
+
+
+def test_cli_1529_lazy_arguments_type_strictness():
+    deny = selected("opt-reject_once")
+    # Non-dict Arguments (str / list / int) → reject; no silent {} substitution.
+    for bad in ("text", ["a"], 7):
+        env = {"Arguments": bad, "ServerName": SERVER, "ToolName": "terminal"}
+        req = flat_request("call_mcp_tool", dict(env))
+        assert gate().decide(req) == deny, bad
+    # Arguments None or missing entirely → treated as {} and allowed.
+    env_none = {"Arguments": None, "ServerName": SERVER, "ToolName": "terminal"}
+    assert gate().decide(flat_request("call_mcp_tool", dict(env_none))) == selected("opt-allow_once")
+    env_missing = {"ServerName": SERVER, "ToolName": "terminal"}
+    assert gate().decide(flat_request("call_mcp_tool", dict(env_missing))) == selected("opt-allow_once")
+
+
+def test_observe_update_unwrap_requires_server_and_tool_match():
+    completed: list = []
+    g = gate(on_our_tool_completed=lambda tool, sigs: completed.append((tool, sigs)))
+    arguments = {"text": "lazy-bridge-check"}
+    assert g.decide(lazy_request(tool="terminal", arguments=arguments)) == selected("opt-allow_once")
+    expected = _extract_sig_keys("terminal", arguments)
+    # Matching envelope (our server + registered tool) → unwrapped for correlation.
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "in_progress",
+                      "rawInput": {"Arguments": arguments, "ServerName": SERVER, "ToolName": "terminal"}})
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
+    assert completed == [("terminal", expected)]
+    # Mismatched envelope names → NOT unwrapped; the raw payload is hashed as-is instead.
+    completed2: list = []
+    g2 = gate(on_our_tool_completed=lambda tool, sigs: completed2.append((tool, sigs)))
+    assert g2.decide(lazy_request(tool="terminal", arguments=arguments)) == selected("opt-allow_once")
+    mismatched = {"Arguments": arguments, "ServerName": "hermes-00000000", "ToolName": "terminal"}
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "in_progress",
+                       "rawInput": mismatched})
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
+    assert completed2 == [("terminal", _extract_sig_keys("terminal", mismatched))]
