@@ -4,6 +4,11 @@ import platform
 from dataclasses import dataclass
 
 VERSION = "1.5.2"
+# Opt-in unified-CLI runtime (issue #204): the same first-party feed channel
+# that advertises this standalone version also serves the newer ``antigravity``
+# CLI distribution. The default install/runtime stays on the standalone table
+# below; nothing selects the CLI table unless an operator opts in explicitly.
+CLI_VERSION = "1.5.29"
 
 # The SHA-256 digests below are the publisher digests published by Google's
 # first-party Antigravity ACP update feed channel that advertises this
@@ -78,19 +83,87 @@ _DISTRIBUTIONS: dict[tuple[str, str], Distribution] = {
 
 
 def resolve_distribution(system: str | None = None, machine: str | None = None) -> Distribution:
-    system = (system or platform.system()).strip().lower()
-    machine = (machine or platform.machine()).strip().lower()
+    return _resolve(_DISTRIBUTIONS, system, machine)
+
+
+# Opt-in unified-CLI runtime table (issue #204). Same provenance rules as the
+# standalone digests above: these are the publisher digests from Google's
+# first-party ACP update feed channel that advertises this CLI version —
+#   https://dl.google.com/agy-extensions/releases/acp/feed/v1/next/1.5.2/acp_next.json
+# (fetched on 2026-12-12 and cross-checked digest-for-digest against the
+# upstream ACP registry entry for antigravity-acp 1.5.29,
+# agentclientprotocol/registry@3947e4d039bd5bcd1f250516161bdf7d98dff1a2). The
+# feed's darwin-x86_64 target is intentionally not adopted here — this
+# project's supported platform set stays at five targets, exactly as for the
+# standalone table. Linux/macOS distribute ``.tar.gz`` archives holding a
+# single ``antigravity`` binary (no companion harness file); Windows
+# distributes raw ``.exe`` binaries. Every distribution carries the ACP
+# launch args from the feed's own command contract. This table is selected
+# ONLY by an explicit opt-in (installer ``--runtime cli``, login driver
+# ``--runtime cli``, mux ``ACP_MUX_RUNTIME=cli``); the default runtime never
+# reads it.
+_CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592"
+_CLI_ARGS = ("acp", "--process-per-session")
+
+_CLI_DISTRIBUTIONS: dict[tuple[str, str], Distribution] = {
+    ("linux", "x86_64"): Distribution(
+        url=f"{_CLI_BASE_URL}/linux-x64/cli_linux_x64.tar.gz",
+        executable="antigravity",
+        sha256=("617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555"),
+        args=_CLI_ARGS,
+    ),
+    ("linux", "aarch64"): Distribution(
+        url=f"{_CLI_BASE_URL}/linux-arm/cli_linux_arm64.tar.gz",
+        executable="antigravity",
+        sha256=("b9669b72775e0fe604ae71389b2b4fd34bf4a0dc8ed4edae7806349a677a6a20"),
+        args=_CLI_ARGS,
+    ),
+    ("darwin", "arm64"): Distribution(
+        url=f"{_CLI_BASE_URL}/darwin-arm/cli_mac_arm64.tar.gz",
+        executable="antigravity",
+        sha256=("66fd36a9d337ab7328d1c5fc617724c2bc1e4cd42918c4cb59dcaa8e4c26e664"),
+        args=_CLI_ARGS,
+    ),
+    ("windows", "amd64"): Distribution(
+        url=f"{_CLI_BASE_URL}/windows-x64/cli_windows_x64.exe",
+        executable="cli_windows_x64.exe",
+        sha256=("1e6bc614f11310a6c6e9c6d643d3309f071d7d9f099e7e24c9007f0fea59e88c"),
+        args=_CLI_ARGS,
+    ),
+    ("windows", "arm64"): Distribution(
+        url=f"{_CLI_BASE_URL}/windows-arm/cli_windows_arm64.exe",
+        executable="cli_windows_arm64.exe",
+        sha256=("be5ea15ffb58c82f7f59ee028b0d59bde28e9ef18287671c6325810d4573fb59"),
+        args=_CLI_ARGS,
+    ),
+}
+
+
+def resolve_cli_distribution(system: str | None = None, machine: str | None = None) -> Distribution:
+    """The opt-in unified-CLI distribution for this platform (issue #204)."""
+    return _resolve(_CLI_DISTRIBUTIONS, system, machine)
+
+
+def _canonical_platform(system: str | None, machine: str | None) -> tuple[str, str]:
+    sys_name = (system or platform.system()).strip().lower()
+    mach_name = (machine or platform.machine()).strip().lower()
     aliases = {
-        "x86-64": "amd64" if system == "windows" else "x86_64",
-        "x64": "amd64" if system == "windows" else "x86_64",
-        "x86_64": "amd64" if system == "windows" else "x86_64",
-        "amd64": "amd64" if system == "windows" else "x86_64",
-        "aarch64": "arm64" if system in {"darwin", "windows"} else "aarch64",
-        "arm64": "arm64" if system in {"darwin", "windows"} else "aarch64",
+        "x86-64": "amd64" if sys_name == "windows" else "x86_64",
+        "x64": "amd64" if sys_name == "windows" else "x86_64",
+        "x86_64": "amd64" if sys_name == "windows" else "x86_64",
+        "amd64": "amd64" if sys_name == "windows" else "x86_64",
+        "aarch64": "arm64" if sys_name in {"darwin", "windows"} else "aarch64",
+        "arm64": "arm64" if sys_name in {"darwin", "windows"} else "aarch64",
     }
-    machine = aliases.get(machine, machine)
+    return sys_name, aliases.get(mach_name, mach_name)
+
+
+def _resolve(
+    table: dict[tuple[str, str], Distribution], system: str | None, machine: str | None
+) -> Distribution:
+    sys_name, mach_name = _canonical_platform(system, machine)
     try:
-        return _DISTRIBUTIONS[(system, machine)]
+        return table[(sys_name, mach_name)]
     except KeyError as exc:
-        supported = ", ".join(f"{s}/{m}" for s, m in sorted(_DISTRIBUTIONS))
-        raise RuntimeError(f"Unsupported platform {system}/{machine}. Supported: {supported}") from exc
+        supported = ", ".join(f"{s}/{m}" for s, m in sorted(table))
+        raise RuntimeError(f"Unsupported platform {sys_name}/{mach_name}. Supported: {supported}") from exc

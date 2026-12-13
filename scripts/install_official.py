@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
@@ -17,11 +18,111 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from antigravity_acp.registry import VERSION, resolve_distribution
+from antigravity_acp.registry import (
+    CLI_VERSION,
+    VERSION,
+    Distribution,
+    resolve_cli_distribution,
+    resolve_distribution,
+)
+
+# Opt-in runtimes (issue #204). ``standalone`` is the unchanged default: the
+# pinned 1.5.2 standalone server archive and the ``antigravity-acp-official``
+# launcher. ``cli`` selects the registry's unified-CLI table (1.5.29) and a
+# separate ``antigravity-acp-cli`` launcher under its own version directory,
+# so an opt-in install never overwrites the default runtime and rolling back
+# is deleting only the CLI artifacts.
+_RUNTIME_STANDALONE = "standalone"
+_RUNTIME_CLI = "cli"
+_RUNTIMES = (_RUNTIME_STANDALONE, _RUNTIME_CLI)
 
 
-def _launcher_name() -> str:
-    return "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
+def _installer_command(runtime: str) -> str:
+    """The user-facing re-run command for this runtime's lifecycle guidance.
+
+    The standalone rendering is the historical literal byte-for-byte (the
+    hosted clean-room chain pins its fail-closed messages via stderr
+    contracts); the opt-in CLI adds its explicit selection flag so guidance
+    never points at the wrong runtime's install path.
+    """
+    base = "python3 scripts/install_official.py"
+    return base if runtime == _RUNTIME_STANDALONE else f"{base} --runtime {_RUNTIME_CLI}"
+
+
+def _launcher_name(runtime: str = _RUNTIME_STANDALONE) -> str:
+    stem = "antigravity-acp-official" if runtime == _RUNTIME_STANDALONE else "antigravity-acp-cli"
+    return stem + ".cmd" if os.name == "nt" else stem
+
+
+def _runtime_selection(runtime: str) -> tuple[str, Distribution]:
+    """The version directory name and distribution for the selected runtime."""
+    if runtime == _RUNTIME_CLI:
+        return CLI_VERSION, resolve_cli_distribution()
+    if runtime != _RUNTIME_STANDALONE:
+        raise ValueError(
+            f"Unknown official ACP runtime {runtime!r}; expected one of {_RUNTIMES}"
+        )
+    return VERSION, resolve_distribution()
+
+
+def _archive_kind(url: str) -> str:
+    """``zip``, ``targz`` (compressed tar), or ``raw`` (a bare executable)."""
+    name = Path(urllib.parse.urlsplit(url).path).name.lower()
+    if name.endswith(".zip"):
+        return "zip"
+    if name.endswith(".tar.gz") or name.endswith(".tgz"):
+        return "targz"
+    if name.endswith(".exe"):
+        return "raw"
+    raise RuntimeError(
+        "Unsupported official ACP archive format: expected .zip, .tar.gz, or a "
+        f"bare .exe distribution URL (got {name!r})"
+    )
+
+
+def _retained_archive_name(dist: Distribution) -> str:
+    """The verified artifact name kept inside the version directory.
+
+    Zip keeps the historical rule (publisher basename when it ends in .zip,
+    else ``official.zip``). Tarballs and raw executables keep their real
+    publisher basename; for a raw distribution that name IS the executable,
+    so the placed binary doubles as the retained verified artifact.
+    """
+    name = Path(urllib.parse.urlsplit(dist.url).path).name or "official.zip"
+    if _archive_kind(dist.url) == "zip" and not name.endswith(".zip"):
+        return "official.zip"
+    return name
+
+
+def _extract_tar_gz(archive: Path, stage: Path) -> None:
+    """Safely extract a verified ``.tar.gz`` distribution into the staging dir.
+
+    Fail-closed member validation before extraction: only regular files and
+    directories are accepted (links, devices, and FIFOs are refused), every
+    name must be relative with no ``..`` component, and every resolved
+    destination must stay inside the staging root. The stdlib ``data`` filter
+    is applied as a second, independent containment layer.
+    """
+    root = stage.resolve()
+    with tarfile.open(archive, "r:gz") as archive_file:
+        members = archive_file.getmembers()
+        for member in members:
+            name = member.name.replace("\\", "/")
+            if not name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                raise RuntimeError("Official ACP archive contains an unsafe path")
+            if ".." in Path(name).parts:
+                raise RuntimeError("Official ACP archive contains an unsafe path")
+            destination = (stage / name).resolve()
+            if not destination.is_relative_to(root):
+                raise RuntimeError("Official ACP archive contains an unsafe path")
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError(
+                    "Official ACP archive contains a non-regular member; refused"
+                )
+        try:
+            archive_file.extractall(stage, filter="data")
+        except tarfile.TarError as exc:
+            raise RuntimeError("Official ACP archive extraction failed safety checks") from exc
 
 
 def _validate_archive_pin(expected_sha256: str) -> str:
@@ -32,7 +133,9 @@ def _validate_archive_pin(expected_sha256: str) -> str:
     return normalized
 
 
-def _verify_archive_digest(archive: Path, expected_sha256: str) -> None:
+def _verify_archive_digest(
+    archive: Path, expected_sha256: str, *, runtime: str = _RUNTIME_STANDALONE
+) -> None:
     """Compare the downloaded archive against the publisher pin before use."""
     expected = _validate_archive_pin(expected_sha256)
     digest = hashlib.sha256()
@@ -47,7 +150,7 @@ def _verify_archive_digest(archive: Path, expected_sha256: str) -> None:
             f"(expected {expected[:12]}..., got {actual[:12]}...). This is a "
             "tampered or corrupted download; the archive was rejected before "
             "extraction and no existing server or launcher was changed. Re-run "
-            "'python3 scripts/install_official.py'; if the mismatch persists, "
+            f"'{_installer_command(runtime)}'; if the mismatch persists, "
             "do NOT install these bytes — re-verify the pin against Google's "
             "first-party update feed documented in antigravity_acp/registry.py"
         )
@@ -175,6 +278,8 @@ def install(
     prefix: Path | None = None,
     bin_dir: Path | None = None,
     runtime_prefix: Path | None = None,
+    *,
+    runtime: str = _RUNTIME_STANDALONE,
 ) -> dict[str, Path]:
     """Install the pinned server version without touching unrelated user state.
 
@@ -182,17 +287,24 @@ def install(
     publisher pin before the archive is opened, staged, extracted, or
     renamed into place; any mismatch, interruption, or missing pin fails
     closed and leaves an existing installation and launcher untouched.
+
+    ``runtime`` selects between the unchanged default standalone server and
+    the opt-in unified CLI runtime (issue #204). The CLI runtime installs
+    under its own version directory with its own managed launcher name, so
+    it never replaces the default installation; both can coexist and either
+    can be removed alone.
     """
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
-    dist = resolve_distribution()
-    version_dir = prefix / VERSION
-    launcher = bin_dir / _launcher_name()
+    version_str, dist = _runtime_selection(runtime)
+    kind = _archive_kind(dist.url)
+    version_dir = prefix / version_str
+    launcher = bin_dir / _launcher_name(runtime)
 
     def launch_target(executable: Path) -> Path:
         if runtime_prefix is None:
             return executable
-        return runtime_prefix.expanduser() / VERSION / executable.relative_to(version_dir)
+        return runtime_prefix.expanduser() / version_str / executable.relative_to(version_dir)
 
     if version_dir.is_symlink():
         raise RuntimeError("Refusing an unsafe pinned official ACP installation path")
@@ -200,17 +312,17 @@ def install(
         if not version_dir.is_dir():
             raise RuntimeError("Refusing an unsafe pinned official ACP installation path")
         executable = _find_executable(version_dir, dist.executable)
-        archive_name = Path(urllib.parse.urlsplit(dist.url).path).name or "official.zip"
+        archive_name = _retained_archive_name(dist)
         retained = version_dir / archive_name
         if retained.is_symlink():
             raise RuntimeError("Refusing a symlinked official ACP archive")
         if retained.exists():
-            _verify_archive_digest(retained, dist.sha256)
+            _verify_archive_digest(retained, dist.sha256, runtime=runtime)
         else:
             with tempfile.TemporaryDirectory(prefix=".antigravity-acp-archive-", dir=version_dir.parent) as tmp:
-                archive = Path(tmp) / "official.zip"
+                archive = Path(tmp) / "official.archive"
                 urllib.request.urlretrieve(dist.url, archive)
-                _verify_archive_digest(archive, dist.sha256)
+                _verify_archive_digest(archive, dist.sha256, runtime=runtime)
                 # Do not replace an existing file if another writer raced us.
                 os.link(archive, retained)
     else:
@@ -219,7 +331,7 @@ def install(
             prefix=".antigravity-acp-install-", dir=version_dir.parent
         ) as temporary_dir:
             temporary = Path(temporary_dir)
-            archive = temporary / "official.zip"
+            archive = temporary / "official.archive"
             expected_sha256 = _validate_archive_pin(dist.sha256)
             try:
                 urllib.request.urlretrieve(dist.url, archive)
@@ -235,25 +347,33 @@ def install(
                     "archive was discarded; no server or launcher was "
                     "installed or changed, and any previously installed "
                     f"version under {prefix} is untouched. Check network "
-                    "access to dl.google.com and re-run 'python3 "
-                    "scripts/install_official.py' (the action is idempotent)"
+                    "access to the publisher archive URL documented in "
+                    f"antigravity_acp/registry.py and re-run '{_installer_command(runtime)}' "
+                    "(the action is idempotent)"
                 ) from exc
-            _verify_archive_digest(archive, expected_sha256)
+            _verify_archive_digest(archive, expected_sha256, runtime=runtime)
             stage = temporary / "stage"
             stage.mkdir()
-            with zipfile.ZipFile(archive) as archive_file:
-                root = stage.resolve()
-                for member in archive_file.infolist():
-                    destination = (stage / member.filename).resolve()
-                    if not destination.is_relative_to(root):
-                        raise RuntimeError("Official ACP archive contains an unsafe path")
-                archive_file.extractall(stage)
+            if kind == "zip":
+                with zipfile.ZipFile(archive) as archive_file:
+                    root = stage.resolve()
+                    for member in archive_file.infolist():
+                        destination = (stage / member.filename).resolve()
+                        if not destination.is_relative_to(root):
+                            raise RuntimeError("Official ACP archive contains an unsafe path")
+                    archive_file.extractall(stage)
+            elif kind == "targz":
+                _extract_tar_gz(archive, stage)
+            else:
+                # Raw distribution (Windows bare .exe): the digest-verified
+                # artifact IS the executable; place it directly.
+                shutil.copy2(archive, stage / dist.executable)
             staged_executable = _find_executable(stage, dist.executable)
             _ensure_runtime_executables(stage, staged_executable)
-            archive_name = Path(urllib.parse.urlsplit(dist.url).path).name or "official.zip"
-            if not archive_name.endswith(".zip"):
-                archive_name = "official.zip"
-            shutil.copy2(archive, stage / archive_name)
+            if kind != "raw":
+                # Retain the verified artifact beside the extracted server so
+                # a later install can re-verify without a network download.
+                shutil.copy2(archive, stage / _retained_archive_name(dist))
             stage.rename(version_dir)
         executable = _find_executable(version_dir, dist.executable)
 
@@ -275,12 +395,14 @@ def install(
 def status(
     prefix: Path | None = None,
     bin_dir: Path | None = None,
+    *,
+    runtime: str = _RUNTIME_STANDALONE,
 ) -> dict[str, bool]:
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
-    dist = resolve_distribution()
-    version_dir = prefix / VERSION
-    launcher = bin_dir / _launcher_name()
+    version_str, dist = _runtime_selection(runtime)
+    version_dir = prefix / version_str
+    launcher = bin_dir / _launcher_name(runtime)
     if version_dir.is_symlink() or not version_dir.is_dir():
         server_installed = False
     else:
@@ -301,16 +423,18 @@ def verify(
     prefix: Path | None = None,
     bin_dir: Path | None = None,
     runtime_prefix: Path | None = None,
+    *,
+    runtime: str = _RUNTIME_STANDALONE,
 ) -> dict[str, Path]:
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
-    dist = resolve_distribution()
-    version_dir = prefix / VERSION
-    launcher = bin_dir / _launcher_name()
+    version_str, dist = _runtime_selection(runtime)
+    version_dir = prefix / version_str
+    launcher = bin_dir / _launcher_name(runtime)
     if version_dir.is_symlink():
         raise RuntimeError(
             f"Official ACP installation path {version_dir} is unsafe (symlinked); "
-            "remove it manually and re-run 'python3 scripts/install_official.py'"
+            f"remove it manually and re-run '{_installer_command(runtime)}'"
         )
     if not version_dir.is_dir():
         other_versions = (
@@ -324,21 +448,25 @@ def verify(
         )
         if other_versions:
             raise RuntimeError(
-                f"Official ACP server version mismatch: pinned {VERSION} is not installed "
+                f"Official ACP server version mismatch: pinned {version_str} is not installed "
                 f"under {prefix} (installed: {', '.join(other_versions)}). Run "
-                "'python3 scripts/install_acp.py update' (or scripts/install_official.py) "
-                "to install the pinned version; never point Hermes at another version's launcher"
+                + (
+                    "'python3 scripts/install_acp.py update' (or scripts/install_official.py) "
+                    if runtime == _RUNTIME_STANDALONE
+                    else f"'{_installer_command(runtime)}' "
+                )
+                + "to install the pinned version; never point Hermes at another version's launcher"
             )
         raise RuntimeError(
-            f"Official ACP server binary is missing: pinned {VERSION} is not installed "
-            f"under {prefix}. Install it first with 'python3 scripts/install_official.py' "
+            f"Official ACP server binary is missing: pinned {version_str} is not installed "
+            f"under {prefix}. Install it first with '{_installer_command(runtime)}' "
             "(server-only path; the server is never downloaded while Hermes loads plugin.yaml)"
         )
     executable = _find_executable(version_dir, dist.executable)
     if launcher.is_symlink():
         raise RuntimeError(
             f"Official ACP launcher {launcher} is unsafe (symlinked); remove it manually "
-            "and re-run 'python3 scripts/install_official.py'"
+            f"and re-run '{_installer_command(runtime)}'"
         )
     if not launcher.is_file():
         raise RuntimeError(
@@ -346,31 +474,31 @@ def verify(
             f"{launcher} (failure class: PATH misconfiguration — the server "
             "binary may be installed but its launcher directory is not how "
             "Hermes resolves the provider). Re-run "
-            "'python3 scripts/install_official.py' and ensure its directory is on the "
+            f"'{_installer_command(runtime)}' and ensure its directory is on the "
             "Hermes process PATH (or set HERMES_ANTIGRAVITY_ACP_COMMAND to the launcher)"
         )
     if os.name != "nt" and not os.access(launcher, os.X_OK):
         raise RuntimeError(
             f"Official ACP launcher {launcher} is not executable; re-run "
-            "'python3 scripts/install_official.py' or restore the executable bit "
+            f"'{_installer_command(runtime)}' or restore the executable bit "
             f"with 'chmod +x {launcher}', and ensure its directory is on the "
             "Hermes process PATH (or set HERMES_ANTIGRAVITY_ACP_COMMAND to the launcher)"
         )
     launcher_text = launcher.read_text(encoding="utf-8")
     expected_target = str(
-        runtime_prefix.expanduser() / VERSION / executable.relative_to(version_dir)
+        runtime_prefix.expanduser() / version_str / executable.relative_to(version_dir)
         if runtime_prefix is not None else executable
     )
     if expected_target not in launcher_text:
         raise RuntimeError(
             "Official ACP launcher does not target the installed executable "
             f"(expected it to reference {expected_target}); re-run "
-            "'python3 scripts/install_official.py install' to rewrite the managed launcher"
+            f"'{_installer_command(runtime)} install' to rewrite the managed launcher"
         )
     if os.name != "nt" and not os.access(executable, os.X_OK):
         raise RuntimeError(
             f"Official ACP executable {executable} is not executable; re-run "
-            "'python3 scripts/install_official.py install' to restore runtime "
+            f"'{_installer_command(runtime)} install' to restore runtime "
             "executable bits (no user-owned file is modified)"
         )
     return {"version_dir": version_dir, "executable": executable, "launcher": launcher}
@@ -380,20 +508,23 @@ def uninstall(
     prefix: Path | None = None,
     bin_dir: Path | None = None,
     runtime_prefix: Path | None = None,
+    *,
+    runtime: str = _RUNTIME_STANDALONE,
 ) -> list[Path]:
     """Delete only the pinned version directory and the managed launcher.
 
     Ownership checks run before anything is deleted: unsafe paths and launcher
     files this installer did not write abort the call untouched. Other versions
-    kept under the prefix (previous pins) are deliberately left for the user to
-    review, and no Hermes/profile state is touched here. Catalog plugin files
-    are outside this function's entire scope.
+    kept under the prefix (previous pins, or the other runtime's installation)
+    are deliberately left for the user to review, and no Hermes/profile state
+    is touched here. Catalog plugin files are outside this function's entire
+    scope.
     """
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
-    dist = resolve_distribution()
-    version_dir = prefix / VERSION
-    launcher = bin_dir / _launcher_name()
+    version_str, dist = _runtime_selection(runtime)
+    version_dir = prefix / version_str
+    launcher = bin_dir / _launcher_name(runtime)
     if version_dir.is_symlink():
         raise RuntimeError("Refusing an unsafe pinned official ACP installation path")
     if version_dir.exists() and not version_dir.is_dir():
@@ -407,7 +538,7 @@ def uninstall(
             launch_target = _find_executable(version_dir, dist.executable)
             if runtime_prefix is not None:
                 launch_target = (
-                    runtime_prefix.expanduser() / VERSION
+                    runtime_prefix.expanduser() / version_str
                     / launch_target.relative_to(version_dir)
                 )
         else:
@@ -439,6 +570,16 @@ def main() -> int:
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local" / "opt" / "antigravity-acp")
     parser.add_argument("--bin-dir", type=Path, default=Path.home() / ".local" / "bin")
     parser.add_argument("--runtime-prefix", type=Path, default=None)
+    parser.add_argument(
+        "--runtime",
+        choices=_RUNTIMES,
+        default=_RUNTIME_STANDALONE,
+        help="Official ACP runtime to install (issue #204). 'standalone' (default) "
+             "is the unchanged pinned standalone server and launcher; 'cli' opts "
+             "into the unified antigravity CLI distribution under its own version "
+             "directory and separate 'antigravity-acp-cli' launcher, leaving the "
+             "default installation untouched.",
+    )
     parser.add_argument("--status", action="store_true", help="Report installation presence without changing files")
     parser.add_argument("--verify", action="store_true", help="Verify installation without authenticating")
     parser.add_argument(
@@ -450,26 +591,26 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.status:
-            result = status(args.prefix, args.bin_dir)
+            result = status(args.prefix, args.bin_dir, runtime=args.runtime)
             print("official_server=" + ("installed" if result["server_installed"] else "missing"))
             print("launcher=" + ("available" if result["launcher_available"] else "missing"))
             return 0 if all(result.values()) else 1
         if args.verify:
-            verify(args.prefix, args.bin_dir, args.runtime_prefix)
+            verify(args.prefix, args.bin_dir, args.runtime_prefix, runtime=args.runtime)
             print("official ACP install verified; no authentication was attempted")
             return 0
         if args.uninstall:
-            removed = uninstall(args.prefix, args.bin_dir, args.runtime_prefix)
+            removed = uninstall(args.prefix, args.bin_dir, args.runtime_prefix, runtime=args.runtime)
             for path in removed:
                 print("removed: " + str(path))
             if not removed:
                 print("nothing installed to remove")
             print("other profile/catalog state was not touched")
             return 0
-        install(args.prefix, args.bin_dir, args.runtime_prefix)
+        install(args.prefix, args.bin_dir, args.runtime_prefix, runtime=args.runtime)
         print("official ACP server installed; no authentication was attempted")
         return 0
-    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
         print(f"official ACP lifecycle action failed: {exc}", file=sys.stderr)
         return 2
 
