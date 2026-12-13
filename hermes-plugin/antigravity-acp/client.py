@@ -975,6 +975,7 @@ class AntigravityACPClient:
         args: list[str] | None = None,
         rate_limit_retries: int | None = None,
         postprocessing_policy: str = POSTPROCESSING_POLICY_AGENT,
+        launch_env: Mapping[str, str] | None = None,
         **_: Any,
     ) -> None:
         self.api_key = api_key or "antigravity-acp"
@@ -983,6 +984,9 @@ class AntigravityACPClient:
         self._acp_command = acp_command or command or "antigravity-acp-official"
         selected_args = acp_args if acp_args is not None else args
         self._acp_args = list(selected_args) if selected_args is not None else []
+        # Declared launch-config mux env (issue #212): static runtime-selection
+        # values for mux spawns; dynamic per-request keys win at spawn time.
+        self._launch_env = dict(launch_env or {})
         self._acp_cwd = _resolve_acp_working_directory(acp_cwd)
         if rate_limit_retries is None:
             resolved_retries = _plugin_config.resolve_int(
@@ -1721,6 +1725,7 @@ class AntigravityACPClient:
             pin_affinity=pin_affinity,
             session_id=session_id,
             model=model,
+            launch_env=self._launch_env,
         )
 
     @contextlib.contextmanager

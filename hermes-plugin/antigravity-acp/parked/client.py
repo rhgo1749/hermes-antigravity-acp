@@ -117,6 +117,24 @@ def _mux_model_env_value(model: str | None) -> str:
     return value
 
 
+def _declared_mux_env(
+    command: str, args: Sequence[str], launch_env: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Declared launch-config mux env for one spawn target (issue #212).
+
+    Fails closed when an install pinned declared ``env`` against a non-mux
+    launch target instead of silently ignoring the contradiction.  The caller
+    layers dynamic per-request keys on top of the returned copy, so those keep
+    winning over the declared values.
+    """
+    declared = dict(launch_env or {})
+    if declared and not _acp_launch_is_mux(command, args):
+        raise RuntimeError(
+            "Antigravity launch configuration declares mux env without a mux launch target"
+        )
+    return declared
+
+
 def _spawn_factory(
     command: str,
     args: list[str],
@@ -125,10 +143,12 @@ def _spawn_factory(
     env_lock: threading.Lock | None = None,
     base_env: Mapping[str, str] | None = None,
     source_env: Mapping[str, str] | None = None,
+    launch_env: Mapping[str, str] | None = None,
 ):
     state = env_state if env_state is not None else {
         "base_env": dict(base_env) if base_env is not None else None,
         "source_env": dict(source_env) if source_env is not None else None,
+        "launch_env": dict(launch_env) if launch_env is not None else None,
     }
     lock = env_lock or threading.Lock()
 
@@ -136,7 +156,11 @@ def _spawn_factory(
         with lock:
             cur_base = dict(state["base_env"]) if state.get("base_env") is not None else None
             cur_source = dict(state["source_env"]) if state.get("source_env") is not None else None
-        mux_env: dict[str, str] = {}
+            pinned_launch_env = state.get("launch_env")
+            declared_launch_env = dict(pinned_launch_env) if pinned_launch_env is not None else {}
+        # Declared launch-config env first; the dynamic per-request keys below are
+        # written afterwards and therefore always win over it (issue #212).
+        mux_env: dict[str, str] = _declared_mux_env(command, args, declared_launch_env)
         if key:
             mux_env["ACP_MUX_AFFINITY"] = key
         norm_model = _mux_model_env_value(model)
@@ -177,6 +201,7 @@ def _registry(
     isolated_home: str | None = None,
     base_env: Mapping[str, str] | None = None,
     source_env: Mapping[str, str] | None = None,
+    launch_env: Mapping[str, str] | None = None,
 ) -> Registry:
     resolved_owner = (
         owner_home
@@ -204,6 +229,7 @@ def _registry(
             env_state: dict[str, dict[str, str] | None] = {
                 "base_env": dict(base_env) if base_env is not None else None,
                 "source_env": dict(source_env) if source_env is not None else None,
+                "launch_env": dict(launch_env) if launch_env is not None else None,
             }
             env_lock = threading.Lock()
             _registry_env_states[key] = (env_state, env_lock)
@@ -222,6 +248,8 @@ def _registry(
                         env_state["base_env"] = dict(base_env)
                     if source_env is not None:
                         env_state["source_env"] = dict(source_env)
+                    if launch_env is not None:
+                        env_state["launch_env"] = dict(launch_env)
             if source_env is not None:
                 with reg._lock:
                     reg._env_source = dict(source_env)
@@ -268,13 +296,17 @@ class AntigravityAcpMcpClient:
 
     def __init__(self, *, api_key: str | None = None, base_url: str | None = None,
                  command: str | None = None, args: list[str] | None = None,
-                 acp_command: str | None = None, acp_args: list[str] | None = None, **_: Any) -> None:
+                 acp_command: str | None = None, acp_args: list[str] | None = None,
+                 launch_env: Mapping[str, str] | None = None, **_: Any) -> None:
         self.api_key = api_key or "antigravity-acp-mcp"
         self.base_url = base_url or ACP_MARKER_BASE_URL
         default_cmd, default_args = _default_command()
         self._command = acp_command or command or default_cmd
         selected = acp_args if acp_args is not None else args
         self._args = list(selected) if selected else default_args
+        # Declared launch-config mux env (issue #212): static runtime-selection
+        # values for mux spawns; dynamic per-request keys still win at spawn time.
+        self._launch_env = dict(launch_env or {})
         self._inflight: tuple[Conversation, threading.Event] | None = None
         self._inflight_lock = threading.Lock()
         self.is_closed = False
@@ -296,6 +328,7 @@ class AntigravityAcpMcpClient:
             isolated_home=isolated_home,
             base_env=child_env,
             source_env=raw_env,
+            launch_env=self._launch_env,
         )
         key = _conversation_affinity(messages, os.getcwd())
         conv = registry.get(key)

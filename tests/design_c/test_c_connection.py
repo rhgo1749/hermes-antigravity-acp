@@ -64,7 +64,15 @@ def test_child_env_has_no_secrets_but_gets_explicit_mux_vars(connect, planted_se
 
 def test_unlisted_mux_variable_is_refused(tmp_path):
     with pytest.raises(ValueError):
-        AcpConnection("x", [], str(tmp_path), mux_env={"ACP_MUX_PAR": "/evil"})
+        AcpConnection("x", [], str(tmp_path), mux_env={"ACP_MUX_TOKEN": "planted"})
+
+
+def test_declared_launch_config_mux_keys_pass_the_gate(tmp_path):
+    # Issue #212: the static runtime-selection keys pass this gate when they
+    # arrive as declared launch-config env; their values are validated at
+    # config load time, and inherited parent copies never reach mux_env.
+    for key in ("ACP_MUX_RUNTIME", "ACP_MUX_PAR", "ACP_MUX_ACCOUNTS"):
+        AcpConnection("x", [], str(tmp_path), mux_env={key: "value"})
 
 
 def test_initialize_is_honest_and_unknown_agent_requests_get_32601(connect):

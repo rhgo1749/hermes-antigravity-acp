@@ -2063,10 +2063,19 @@ def spawn_acp_process(
     pin_affinity: bool = False,
     session_id: str = "",
     model: str | None = None,
+    launch_env: Mapping[str, str] | None = None,
 ) -> subprocess.Popen[str]:
     """Spawn an ACP subprocess with filtered environment and cgroup/session-group containment."""
     launch_is_mux = _acp_launch_is_mux(acp_command, acp_args)
     child_env = build_subprocess_env_fn(launch_is_mux=launch_is_mux)
+    declared_env = dict(launch_env or {})
+    if declared_env and not launch_is_mux:
+        raise RuntimeError(
+            "Antigravity launch configuration declares mux env without a mux launch target"
+        )
+    # Declared launch-config env (issue #212) merges after narrowing; every key
+    # written below is dynamic or engine-owned and therefore wins over it.
+    child_env.update(declared_env)
     child_env.pop("ACP_MUX_SESSION_ID", None)
     if affinity_key:
         child_env["ACP_MUX_AFFINITY"] = affinity_key
