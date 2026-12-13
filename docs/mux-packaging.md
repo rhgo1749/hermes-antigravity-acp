@@ -55,15 +55,17 @@ merge them into the mux child environment after narrowing:
 
 ```json
 {
-  "process_command": "$HOME/.local/bin/antigravity-acp-mux",
+  "process_command": "/home/user/.local/bin/antigravity-acp-mux",
   "env": {
     "ACP_MUX_RUNTIME": "cli",
-    "ACP_MUX_PAR": "$HOME/.local/opt/antigravity-acp/1.5.29/antigravity",
-    "ACP_MUX_ACCOUNTS": "$HOME/.config/hermes-antigravity-acp/accounts.json"
+    "ACP_MUX_PAR": "/home/user/.local/opt/antigravity-acp/1.5.29/antigravity",
+    "ACP_MUX_ACCOUNTS": "/home/user/.config/hermes-antigravity-acp/accounts.json"
   }
 }
 ```
 
+- Paths are literal absolute paths — neither `$HOME` nor `~` is expanded in this
+  file; write the resolved path (e.g. `/home/user/...`).
 - Values fail closed at load time: unknown keys, non-string or empty values,
   control characters (`\0`, `\r`, `\n`), an `ACP_MUX_RUNTIME` outside
   `{standalone, cli}`, and relative `ACP_MUX_PAR`/`ACP_MUX_ACCOUNTS` paths all

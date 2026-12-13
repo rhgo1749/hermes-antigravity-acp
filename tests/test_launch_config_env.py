@@ -190,6 +190,16 @@ def test_replay_spawn_declared_env_without_mux_target_fails_closed(engines, monk
         transport.spawn_acp_process(**kwargs)
 
 
+def test_replay_spawn_rejects_unlisted_declared_key(engines, monkeypatch, tmp_path):
+    # Defense in depth on the direct-call path: the same allowlist contract the
+    # load-time schema and the Parked-MCP MUX_ENV_KEYS gate enforce.
+    _, transport = engines
+    _, kwargs = _capture_replay_spawn(engines, monkeypatch, tmp_path)
+    kwargs["launch_env"] = {"ACP_MUX_TOKEN": "planted"}
+    with pytest.raises(ValueError, match="not a permitted mux control variable"):
+        transport.spawn_acp_process(**kwargs)
+
+
 def test_replay_spawn_without_declaration_is_unchanged(engines, monkeypatch, tmp_path):
     _, transport = engines
     captured, kwargs = _capture_replay_spawn(engines, monkeypatch, tmp_path)
