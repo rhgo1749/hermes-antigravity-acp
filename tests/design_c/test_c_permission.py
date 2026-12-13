@@ -400,3 +400,226 @@ def test_sec_m3c_5_sig_keys_lifecycle_precedence_tool_change_and_cap():
     g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "pend-0", "status": "completed"})
     assert completed[-1] == ("terminal", ())
     assert foreign == []
+
+
+# --- unified CLI 1.5.29 meta-less permission frames (live-measured shapes) ---
+#
+# The opt-in unified CLI runtime sends session/request_permission toolCalls with no _meta at
+# all. Frames below mirror the exact captured canary shapes (args mirrored in rawInput):
+# lazy call_mcp_tool envelope and eager mcp_<server>_<tool> synthetic names.
+
+
+def lazy_request(server=SERVER, tool="terminal", arguments=None, call_id="t-cli",
+                 kinds=("allow_once", "reject_once"), name="call_mcp_tool"):
+    envelope = {"Arguments": {} if arguments is None else arguments,
+                "ServerName": server, "ToolName": tool}
+    return {
+        "toolCall": {
+            "sessionUpdate": "tool_call", "toolCallId": call_id, "name": name,
+            "args": dict(envelope), "status": "pending", "kind": "execute",
+            "title": f"MCP Tool {tool}", "rawInput": dict(envelope),
+        },
+        "options": [{"optionId": f"opt-{k}", "name": k, "kind": k} for k in kinds],
+    }
+
+
+def flat_request(name, arguments=None, call_id="t-cli", kind="other",
+                 kinds=("allow_once", "reject_once")):
+    args = {} if arguments is None else arguments
+    return {
+        "toolCall": {
+            "sessionUpdate": "tool_call", "toolCallId": call_id, "name": name,
+            "args": dict(args), "status": "pending", "kind": kind,
+            "title": f"Run {name}", "rawInput": dict(args),
+        },
+        "options": [{"optionId": f"opt-{k}", "name": k, "kind": k} for k in kinds],
+    }
+
+
+def eager_request(tool="terminal", arguments=None, call_id="t-cli", server=SERVER,
+                  kinds=("allow_once", "reject_once")):
+    return flat_request(f"mcp_{server}_{tool}", arguments, call_id=call_id, kinds=kinds)
+
+
+def test_cli_1529_lazy_envelope_allows_declared_pair():
+    assert gate().decide(lazy_request()) == selected("opt-allow_once")
+    assert gate().decide(lazy_request(tool="read_file", arguments={"path": "a.py"})) == selected("opt-allow_once")
+
+
+def test_cli_1529_lazy_foreign_server_and_undeclared_tool_rejected():
+    deny = selected("opt-reject_once")
+    assert gate().decide(lazy_request(server="hermes-00000000")) == deny
+    assert gate().decide(lazy_request(tool="run_command")) == deny
+    assert gate().decide(lazy_request(tool="write_file")) == deny
+
+
+def test_cli_1529_lazy_malformed_envelope_rejected():
+    deny = selected("opt-reject_once")
+    # missing envelope keys
+    assert gate().decide(flat_request("call_mcp_tool", {"ServerName": SERVER, "Arguments": {}})) == deny
+    assert gate().decide(flat_request("call_mcp_tool", {"ToolName": "terminal", "Arguments": {}})) == deny
+    # wrong types and empty strings
+    assert gate().decide(lazy_request(server=123)) == deny
+    assert gate().decide(lazy_request(tool="")) == deny
+    assert gate().decide(flat_request("call_mcp_tool", {"ServerName": 5, "ToolName": "terminal"})) == deny
+    assert gate().decide(flat_request("call_mcp_tool",
+                                      {"ServerName": SERVER, "ToolName": "", "Arguments": {}})) == deny
+    # no dict envelope at all
+    base = lazy_request()
+    base["toolCall"]["rawInput"] = "envelope"
+    base["toolCall"]["args"] = None
+    assert gate().decide(base) == deny
+
+
+def test_cli_1529_lazy_split_brain_envelope_rejected():
+    # rawInput and args disagreeing is treated as manipulation (live frames carry identical copies).
+    deny = selected("opt-reject_once")
+    base = lazy_request(arguments={"text": "x"})
+    base["toolCall"]["args"] = {"Arguments": {"text": "y"}, "ServerName": SERVER, "ToolName": "terminal"}
+    assert gate().decide(base) == deny
+
+
+def test_cli_1529_eager_synthetic_name_allows_declared_pair():
+    assert gate().decide(eager_request(tool="terminal", arguments={"q": 1})) == selected("opt-allow_once")
+    assert gate().decide(eager_request(tool="read_file")) == selected("opt-allow_once")
+
+
+def test_cli_1529_eager_unknown_names_rejected():
+    deny = selected("opt-reject_once")
+    assert gate().decide(eager_request(server="hermes-00000000")) == deny       # foreign server prefix
+    assert gate().decide(eager_request(tool="run_command")) == deny             # undeclared suffix
+    assert gate().decide(flat_request("mcp_hermes-deadbeef_")) == deny          # empty suffix
+    assert gate().decide(flat_request("mcp_hermes-deadbee_f_terminal")) == deny  # truncated near-miss server
+    assert gate().decide(flat_request("hermes-deadbeef_terminal")) == deny      # prefix stripped entirely
+    assert gate().decide(flat_request("terminal")) == deny                      # bare declared name, no shape
+
+
+def test_cli_1529_native_tools_never_allowed_even_with_declared_suffix():
+    # #81 zero-escape invariant: native file/shell tools keep failing closed regardless of names.
+    deny = selected("opt-reject_once")
+    for name in ("write_file", "read_file", "run_command", "edit", "execute", "view_file"):
+        assert gate().decide(flat_request(name, {"path": "/tmp/x"}, kind="edit")) == deny
+
+
+def test_cli_1529_lazy_sig_identity_matches_parked_http_call():
+    # decide() registers the underlying identity (ToolName + Arguments) so that completion
+    # correlation matches the tools/call signature the vendor later delivers to the bridge.
+    completed = []
+    g = gate(on_our_tool_completed=lambda tool, sigs: completed.append((tool, sigs)))
+    arguments = {"text": "lazy-bridge-check"}
+    assert g.decide(lazy_request(tool="terminal", arguments=arguments)) == selected("opt-allow_once")
+    expected_sigs = _extract_sig_keys("terminal", arguments)
+    # meta-less tool_call update for the registered call: envelope rawInput is unwrapped.
+    g.observe_update({"sessionUpdate": "tool_call", "toolCallId": "t-cli", "status": "in_progress",
+                      "rawInput": {"Arguments": arguments, "ServerName": SERVER, "ToolName": "terminal"}})
+    assert completed == []
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
+    assert completed == [("terminal", expected_sigs)]
+    # End-to-end: the extracted signature matches what the bridge parks for the same call — a
+    # completed entry seeded under that identity is evicted by mark_completed (Layer 1).
+    from antigravity_acp_mcp.parked_mcp import _CompletedCall
+    server = ParkedMcpServer([{"name": "terminal"}], lambda _c: None)
+    sig = expected_sigs[0] if expected_sigs else signature_key("terminal", arguments)
+    assert sig is not None
+    server._completed[sig] = _CompletedCall(
+        name="terminal", text="ok", is_error=False, images=[], seq=1, size_bytes=2, delivery_ok=True
+    )
+    server._completed_bytes = 2
+    assert server.mark_completed("terminal", expected_sigs) is True
+    assert sig not in server._completed
+
+
+def test_cli_1529_eager_sig_identity_and_meta_path_untouched():
+    completed = []
+    g = gate(on_our_tool_completed=lambda tool, sigs: completed.append((tool, sigs)))
+    arguments = {"q": 1}
+    assert g.decide(eager_request(tool="terminal", arguments=arguments)) == selected("opt-allow_once")
+    expected_sigs = _extract_sig_keys("terminal", arguments)
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
+    assert completed == [("terminal", expected_sigs)]
+    # The 1.5.2 meta path keeps its wrapper-shape dual candidates (regression guard).
+    g2 = gate(on_our_tool_completed=lambda tool, sigs: completed.append((tool, sigs)))
+    wrapped = {"arguments": {"k": "v"}, "k": "v"}
+    assert g2.decide(request(meta(tool="terminal"), call_id="w1", raw_input=wrapped)) == selected("opt-allow_once")
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "w1", "status": "completed"})
+    assert completed[-1] == ("terminal", _extract_sig_keys("terminal", wrapped))
+
+
+def test_cli_1529_never_picks_allow_always_or_hangs():
+    # allow_always-only options still fall through to cancelled (unchanged policy).
+    assert gate().decide(lazy_request(kinds=("allow_always",))) == CANCELLED
+    assert gate().decide(eager_request(kinds=("allow_always",))) == CANCELLED
+    # reject_once remains selectable for allowed shapes when allow_once is absent.
+    assert gate().decide(lazy_request(kinds=("allow_always", "reject_once"))) == selected("opt-reject_once")
+
+
+def test_cli_1529_explicit_meta_blocks_cli_fallback():
+    deny = selected("opt-reject_once")
+    # Explicit-but-unverified _meta fails closed even when the name mimics a declared bridge shape.
+    req = lazy_request()
+    req["toolCall"]["_meta"] = {"is_mcp_tool_call": False}
+    assert gate().decide(req) == deny
+    req = lazy_request()
+    req["toolCall"]["_meta"] = {"is_mcp_tool_call": True, "mcp": {"server": "hermes-00000000", "tool": "terminal"}}
+    assert gate().decide(req) == deny  # foreign-server meta → no fallback
+    req = eager_request()
+    req["toolCall"]["_meta"] = {"junk": 1}
+    assert gate().decide(req) == deny
+    # Boundary: an empty dict _meta still counts as absent → CLI shapes remain allowed.
+    req = eager_request()
+    req["toolCall"]["_meta"] = {}
+    assert gate().decide(req) == selected("opt-allow_once")
+
+
+def test_cli_1529_asymmetric_split_brain_rejected():
+    deny = selected("opt-reject_once")
+    # lazy: mirrored keys disagree on kind (one dict, one non-dict) → manipulation.
+    req = lazy_request(arguments={"text": "x"})
+    req["toolCall"]["args"] = "mirror"
+    assert gate().decide(req) == deny
+    req = lazy_request(arguments={"text": "x"})
+    req["toolCall"]["rawInput"] = ["list"]
+    assert gate().decide(req) == deny
+    # eager: same asymmetry.
+    req = eager_request(tool="terminal", arguments={"q": 1})
+    req["toolCall"]["args"] = "mirror"
+    assert gate().decide(req) == deny
+    req = eager_request(tool="terminal", arguments={"q": 1})
+    req["toolCall"]["rawInput"] = [1, 2]
+    assert gate().decide(req) == deny
+
+
+def test_cli_1529_lazy_arguments_type_strictness():
+    deny = selected("opt-reject_once")
+    # Non-dict Arguments (str / list / int) → reject; no silent {} substitution.
+    for bad in ("text", ["a"], 7):
+        env = {"Arguments": bad, "ServerName": SERVER, "ToolName": "terminal"}
+        req = flat_request("call_mcp_tool", dict(env))
+        assert gate().decide(req) == deny, bad
+    # Arguments None or missing entirely → treated as {} and allowed.
+    env_none = {"Arguments": None, "ServerName": SERVER, "ToolName": "terminal"}
+    assert gate().decide(flat_request("call_mcp_tool", dict(env_none))) == selected("opt-allow_once")
+    env_missing = {"ServerName": SERVER, "ToolName": "terminal"}
+    assert gate().decide(flat_request("call_mcp_tool", dict(env_missing))) == selected("opt-allow_once")
+
+
+def test_observe_update_unwrap_requires_server_and_tool_match():
+    completed: list = []
+    g = gate(on_our_tool_completed=lambda tool, sigs: completed.append((tool, sigs)))
+    arguments = {"text": "lazy-bridge-check"}
+    assert g.decide(lazy_request(tool="terminal", arguments=arguments)) == selected("opt-allow_once")
+    expected = _extract_sig_keys("terminal", arguments)
+    # Matching envelope (our server + registered tool) → unwrapped for correlation.
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "in_progress",
+                      "rawInput": {"Arguments": arguments, "ServerName": SERVER, "ToolName": "terminal"}})
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
+    assert completed == [("terminal", expected)]
+    # Mismatched envelope names → NOT unwrapped; the raw payload is hashed as-is instead.
+    completed2: list = []
+    g2 = gate(on_our_tool_completed=lambda tool, sigs: completed2.append((tool, sigs)))
+    assert g2.decide(lazy_request(tool="terminal", arguments=arguments)) == selected("opt-allow_once")
+    mismatched = {"Arguments": arguments, "ServerName": "hermes-00000000", "ToolName": "terminal"}
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "in_progress",
+                       "rawInput": mismatched})
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
+    assert completed2 == [("terminal", _extract_sig_keys("terminal", mismatched))]

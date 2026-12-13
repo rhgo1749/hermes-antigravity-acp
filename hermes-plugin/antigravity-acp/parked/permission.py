@@ -130,6 +130,105 @@ def _extract_sig_keys(tool_name: str, raw_input: Any) -> tuple[bytes, ...]:
         return ()
 
 
+_CLI_LAZY_TOOL_NAME = "call_mcp_tool"
+_EAGER_TOOL_PREFIX = "mcp_"
+
+
+def _bridge_envelope(tool_call: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``rawInput``/``args`` envelope when both are dicts and agree (or only one is present).
+
+    Live-measured unified-CLI 1.5.29 frames carry identical content in ``rawInput`` and
+    ``args``; a disagreement between them — including one side replaced by a non-dict while the
+    other is still present — is treated as manipulation and rejected.
+    """
+    raw_input = tool_call.get("rawInput")
+    args = tool_call.get("args")
+    if isinstance(raw_input, dict) and isinstance(args, dict):
+        return raw_input if _bounded_equal(raw_input, args) else None
+    if raw_input is not None and args is not None and (isinstance(raw_input, dict)) != (isinstance(args, dict)):
+        return None  # asymmetric split-brain: mirrored keys disagree on kind → manipulation
+    if isinstance(raw_input, dict):
+        return raw_input
+    if isinstance(args, dict):
+        return args
+    return None
+
+
+def _unwrap_bridge_arguments(raw_input: Any, *, server_name: str, tool_name: str) -> Any:
+    """A lazy ``call_mcp_tool`` envelope carries the real MCP arguments under ``Arguments``.
+
+    Signature correlation must use the underlying identity (tool name + arguments) that the
+    vendor later delivers to ``tools/call``, not the wrapper frame shape. Unwraps only when the
+    envelope names THIS session's bridge server and the tool registered for the call, so an
+    unrelated payload that happens to carry the same key names is never unwrapped.
+    """
+    if (
+        isinstance(raw_input, dict)
+        and raw_input.get("ServerName") == server_name
+        and raw_input.get("ToolName") == tool_name
+    ):
+        inner = raw_input.get("Arguments")
+        if isinstance(inner, dict):
+            return inner
+    return raw_input
+
+
+def _cli_1529_match(
+    tool_call: dict[str, Any], server_name: str, tool_names: Collection[str]
+) -> tuple[str, dict[str, Any]] | None:
+    """Strict allowlist match for meta-less unified-CLI 1.5.29 bridge-call frames.
+
+    Returns ``(underlying_tool_name, arguments_for_signature_purposes)`` or ``None``. Only the
+    two live-measured shapes are recognized:
+
+    * lazy (the >=1.5.26 default): a native ``call_mcp_tool`` wrapper whose envelope carries
+      ``ServerName``/``ToolName`` exactly matching this session's declared bridge server and tool;
+    * eager: the vendor-flattened synthetic name ``mcp_<server>_<tool>`` for a declared pair.
+
+    Foreign servers, undeclared tools, wrong types, empty strings, crafted near-miss names, and
+    native file/shell tools all fail closed to ``None`` (#81 zero-escape invariant).
+    """
+    name = tool_call.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    if name == _CLI_LAZY_TOOL_NAME:
+        envelope = _bridge_envelope(tool_call)
+        if envelope is None:
+            return None
+        server = envelope.get("ServerName")
+        tool = envelope.get("ToolName")
+        arguments = envelope.get("Arguments")
+        if (
+            not isinstance(server, str)
+            or server != server_name
+            or not isinstance(tool, str)
+            or not tool
+            or tool not in tool_names
+        ):
+            return None
+        if arguments is None:
+            arguments = {}
+        elif not isinstance(arguments, dict):
+            return None  # malformed Arguments type → fail closed (no silent {} substitution)
+        return tool, arguments
+    if name.startswith(_EAGER_TOOL_PREFIX):
+        prefix = _EAGER_TOOL_PREFIX + server_name + "_"
+        if not name.startswith(prefix):
+            return None
+        tool = name[len(prefix):]
+        if not tool or tool not in tool_names:
+            return None
+        raw_input = tool_call.get("rawInput")
+        args = tool_call.get("args")
+        if isinstance(raw_input, dict) and isinstance(args, dict) and not _bounded_equal(raw_input, args):
+            return None
+        if raw_input is not None and args is not None and (isinstance(raw_input, dict)) != (isinstance(args, dict)):
+            return None  # asymmetric split-brain on the mirrored keys → manipulation
+        arguments = raw_input if isinstance(raw_input, dict) else (args if isinstance(args, dict) else {})
+        return tool, arguments
+    return None
+
+
 class PermissionGate:
     def __init__(
         self,
@@ -160,15 +259,28 @@ class PermissionGate:
         """Response result for a ``session/request_permission`` request."""
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         options = [o for o in params.get("options") or [] if isinstance(o, dict)]
-        allowed = _our_meta(tool_call.get("_meta"), self.server_name, self.tool_names)
+        raw_meta = tool_call.get("_meta")
+        meta_allowed = _our_meta(raw_meta, self.server_name, self.tool_names)
+        # The CLI-1.5.29 fallback applies only when the frame carries no _meta at all; an
+        # explicit-but-unverified _meta is a manipulation signal → fail closed even when the tool
+        # name mimics a declared bridge shape.
+        meta_absent = raw_meta is None or raw_meta == {}
+        cli_match = (
+            _cli_1529_match(tool_call, self.server_name, self.tool_names) if meta_absent else None
+        )
+        allowed = meta_allowed or cli_match is not None
         for kind in ("allow_once", "reject_once") if allowed else ("reject_once",):
             for option in options:
                 if option.get("kind") == kind and option.get("optionId"):
                     if kind == "allow_once":
                         call_id = str(tool_call.get("toolCallId") or "")
                         if call_id:
-                            tool_name = str(tool_call["_meta"]["mcp"]["tool"])
-                            raw_input = tool_call.get("rawInput")
+                            if cli_match is not None:
+                                # Signature identity = the underlying MCP call the vendor will deliver.
+                                tool_name, raw_input = cli_match
+                            else:
+                                tool_name = str(tool_call["_meta"]["mcp"]["tool"])
+                                raw_input = tool_call.get("rawInput")
                             with self._lock:
                                 already_completed = call_id in self._completed_ours
                             extracted_sigs = (
@@ -228,7 +340,11 @@ class PermissionGate:
                         ):
                             hash_tool = known_tool
 
-        extracted_sigs = _extract_sig_keys(hash_tool, raw_input) if hash_tool else ()
+        sig_source = (
+            raw_input if is_ours_meta
+            else _unwrap_bridge_arguments(raw_input, server_name=self.server_name, tool_name=hash_tool)
+        )
+        extracted_sigs = _extract_sig_keys(hash_tool, sig_source) if hash_tool else ()
 
         completed_tool: str | None = None
         completed_sigs: tuple[bytes, ...] = ()
