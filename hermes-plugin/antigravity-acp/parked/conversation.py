@@ -1937,6 +1937,7 @@ class Conversation:
                 server.tool_names,
                 on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
                 on_our_tool_completed=server.mark_completed,
+                schema_read_root_provider=lambda: getattr(conn, "child_home", None),
             )
             try:
                 session = resume_session(
@@ -2200,7 +2201,8 @@ class Conversation:
                                      on_deadline=lambda call: self._on_deadline(gen, call)).start()
             gate = PermissionGate(server.server_name, server.tool_names,
                                   on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
-                                  on_our_tool_completed=server.mark_completed)
+                                  on_our_tool_completed=server.mark_completed,
+                                  schema_read_root_provider=lambda: getattr(conn, "child_home", None))
             try:
                 session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
                                       thinking=thinking)

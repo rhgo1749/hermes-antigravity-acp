@@ -623,3 +623,151 @@ def test_observe_update_unwrap_requires_server_and_tool_match():
                        "rawInput": mismatched})
     g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "t-cli", "status": "completed"})
     assert completed2 == [("terminal", _extract_sig_keys("terminal", mismatched))]
+
+
+# --- issue #207: CLI 1.5.29 tripwire ordering tolerance + lazy schema-read exemption ---
+
+
+def bridge_lifecycle_update(name, payload, cid, status, session_update="tool_call"):
+    """A meta-less tool_call/tool_call_update frame in the live-measured 1.5.29 shape."""
+    return {"sessionUpdate": session_update, "toolCallId": cid, "name": name, "status": status,
+            "rawInput": dict(payload), "args": dict(payload)}
+
+
+def schema_read_update(root, server=SERVER, tool="terminal", cid="s1", status="in_progress",
+                       path=None, tool_name="read_file", kind_field="read"):
+    p = path if path is not None else f"{root}/.gemini/antigravity-cli/mcp/{server}/{tool}.json"
+    return {"sessionUpdate": "tool_call", "toolCallId": cid, "name": tool_name, "status": status,
+            "kind": kind_field, "rawInput": {"Path": p}, "args": {"Path": p}, "locations": [{"path": p}]}
+
+
+def gate_with_root(root, **kw):
+    return PermissionGate(SERVER, {"terminal", "read_file"}, schema_read_root_provider=lambda: root, **kw)
+
+
+def test_cli_1529_leading_in_progress_ordering_tolerance():
+    # Live-measured sequence: the vendor emits tool_call(in_progress) BEFORE the permission request.
+    foreign, completed = [], []
+    g = gate(on_foreign_tool_call=foreign.append,
+             on_our_tool_completed=lambda t, s: completed.append((t, len(s))))
+    envelope = {"Arguments": {"text": "x"}, "ServerName": SERVER, "ToolName": "terminal"}
+    g.observe_update(bridge_lifecycle_update("call_mcp_tool", envelope, "cid-l", "in_progress"))
+    assert foreign == []  # proven declared bridge shape → grace
+    assert g.decide(lazy_request(tool="terminal", arguments={"text": "x"}, call_id="cid-l")) == selected("opt-allow_once")
+    g.observe_update(bridge_lifecycle_update("call_mcp_tool", envelope, "cid-l", "in_progress", "tool_call_update"))
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "cid-l", "status": "completed"})
+    assert foreign == [] and completed == [("terminal", 1)]
+
+    # eager synthetic names behave identically.
+    completed2 = []
+    g2 = gate(on_foreign_tool_call=foreign.append, on_our_tool_completed=lambda t, s: completed2.append((t, len(s))))
+    args = {"q": 1}
+    g2.observe_update(bridge_lifecycle_update(f"mcp_{SERVER}_terminal", args, "cid-e", "in_progress"))
+    assert foreign == []
+    assert g2.decide(eager_request(tool="terminal", arguments=args, call_id="cid-e")) == selected("opt-allow_once")
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "cid-e", "status": "completed"})
+    assert foreign == [] and completed2 == [("terminal", 1)]
+
+
+def test_cli_1529_unapproved_bridge_shapes_fire_without_decide():
+    foreign = []
+    g = gate(on_foreign_tool_call=foreign.append)
+    envelope = {"Arguments": {}, "ServerName": SERVER, "ToolName": "terminal"}
+    # leading in_progress is graced (proven shape), but an unapproved completion fires.
+    g.observe_update(bridge_lifecycle_update("call_mcp_tool", envelope, "cid-f", "in_progress"))
+    assert foreign == []
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "cid-f", "status": "completed"})
+    assert len(foreign) == 1
+    # bare completed with no leading frame at all also fires immediately.
+    g2 = gate(on_foreign_tool_call=foreign.append)
+    g2.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "cid-g", "status": "completed",
+                       "name": f"mcp_{SERVER}_terminal", "rawInput": {"q": 1}, "args": {"q": 1}})
+    assert len(foreign) == 2
+
+
+def test_cli_1529_native_in_progress_still_fires():
+    foreign = []
+    root = "/tmp/canary-child-home"
+    g = gate_with_root(root, on_foreign_tool_call=foreign.append)
+    for name in ("write_file", "run_command"):
+        g.observe_update(bridge_lifecycle_update(name, {"path": "/x"}, f"n-{name}", "in_progress"))
+    # workspace read_file (right structure family, wrong directory) fires too.
+    g.observe_update(schema_read_update(root, path=f"{root}/workspace/notes.txt", cid="s-ws"))
+    assert len(foreign) == 3
+    # bridge-shaped frame naming a foreign server gets no ordering grace either.
+    g.observe_update(bridge_lifecycle_update(
+        "call_mcp_tool", {"Arguments": {}, "ServerName": "hermes-00000000", "ToolName": "terminal"}, "n-fs", "in_progress"))
+    assert len(foreign) == 4
+
+
+def test_bridge_schema_read_exemption_matrix():
+    root = "/tmp/canary-child-home"
+    foreign, completed = [], []
+    g = gate_with_root(root, on_foreign_tool_call=foreign.append,
+                       on_our_tool_completed=lambda t, s: completed.append((t, len(s))))
+    # exact structure passes at both lifecycle statuses.
+    for status in ("in_progress", "completed"):
+        g.observe_update(schema_read_update(root, tool="terminal", cid=f"s-{status}", status=status))
+    assert foreign == [] and completed == []
+
+    fires = [
+        # '..' escape attempts (embedded segments)
+        schema_read_update(root, path=f"{root}/.gemini/antigravity-cli/mcp/{SERVER}/../../secrets.json", cid="e1"),
+        schema_read_update(root, path=f"{root}/.gemini/antigravity-cli/mcp/../{SERVER}/terminal.json", cid="e2"),
+        # other servers' schemas / undeclared tool names
+        schema_read_update(root, server="hermes-00000000", cid="e3"),
+        schema_read_update(root, tool="run_command", cid="e4"),
+        # token & settings files under the state dir (wrong structure)
+        schema_read_update(root, path=f"{root}/.gemini/antigravity-cli/antigravity-oauth-token", cid="e5"),
+        schema_read_update(root, path=f"{root}/.gemini/settings.json", cid="e6"),
+        # write tool aimed at the exact schema path
+        bridge_lifecycle_update("write_file", {"Path": f"{root}/.gemini/antigravity-cli/mcp/{SERVER}/terminal.json"}, "e7", "in_progress"),
+    ]
+    # split-brain carriers: rawInput and locations disagree → no exemption.
+    p_ok = f"{root}/.gemini/antigravity-cli/mcp/{SERVER}/terminal.json"
+    fires.append({"sessionUpdate": "tool_call", "toolCallId": "e8", "name": "read_file", "status": "in_progress",
+                  "kind": "read", "rawInput": {"Path": p_ok}, "args": {"Path": p_ok},
+                  "locations": [{"path": f"{root}/.gemini/antigravity-cli/mcp/{SERVER}/other.json"}]})
+    for upd in fires:
+        g.observe_update(upd)
+    assert len(foreign) == len(fires) and completed == []
+
+
+def test_schema_read_exemption_requires_provider_and_exact_root():
+    foreign = []
+    root = "/tmp/canary-child-home"
+    frame = schema_read_update(root, cid="s-np")
+    # default gate (no provider — the 1.5.2 standing behavior): exemption disabled, fires.
+    g = gate(on_foreign_tool_call=foreign.append)
+    g.observe_update(frame)
+    assert len(foreign) == 1
+    # exact root only: one segment shorter/longer does not match; wrong-kind frames do not match.
+    g2 = gate_with_root(root, on_foreign_tool_call=foreign.append)
+    g2.observe_update(schema_read_update(root + "x", cid="s-root-miss"))   # path under a different root string
+    g2.observe_update(schema_read_update(root, kind_field="edit", cid="s-kind"))
+    assert len(foreign) == 3
+
+
+def test_suppression_requires_meta_absence():
+    # Explicit-but-unverified _meta blocks BOTH grace shapes — same contract as decide() (#206).
+    foreign = []
+    root = "/tmp/canary-child-home"
+    g = gate_with_root(root, on_foreign_tool_call=foreign.append)
+    envelope = {"Arguments": {}, "ServerName": SERVER, "ToolName": "terminal"}
+    leading = bridge_lifecycle_update("call_mcp_tool", envelope, "cid-m1", "in_progress")
+    leading["_meta"] = {"is_mcp_tool_call": False}
+    g.observe_update(leading)
+    assert len(foreign) == 1
+    foreign2 = []
+    g2 = gate_with_root(root, on_foreign_tool_call=foreign2.append)
+    leading_eager = bridge_lifecycle_update(f"mcp_{SERVER}_terminal", {"q": 1}, "cid-m2", "in_progress")
+    leading_eager["_meta"] = {"is_mcp_tool_call": True, "mcp": {"server": "hermes-00000000", "tool": "terminal"}}
+    g2.observe_update(leading_eager)
+    assert len(foreign2) == 1
+    # schema-read frames carrying explicit junk meta get no exemption either.
+    foreign3 = []
+    g3 = gate_with_root(root, on_foreign_tool_call=foreign3.append)
+    schema = schema_read_update(root, cid="cid-m3")
+    schema["_meta"] = {"junk": 1}
+    g3.observe_update(schema)
+    assert len(foreign3) == 1

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Collection
+from pathlib import PurePosixPath
 from typing import Any
 
 from .acp_connection import CANCELLED_OUTCOME
@@ -229,6 +230,57 @@ def _cli_1529_match(
     return None
 
 
+def _bridge_schema_read(update: dict[str, Any], root: str, server_name: str, tool_names: Collection[str]) -> bool:
+    """Vendor lazy-load schema read exemption — exact structure only (issue #207 cause B).
+
+    True only for a read-only ``read_file`` frame whose every path carrier agrees and resolves
+    exactly to ``<root>/.gemini/antigravity-cli/mcp/<server_name>/<declared-tool>.json``:
+    absolute, no ``..`` segments, declared tool name. Anything else — workspace files, token or
+    settings files, other servers' schemas, undeclared tools, write/shell tools — is not exempt.
+    """
+    if not isinstance(root, str) or not root.strip():
+        return False
+    root_path = PurePosixPath(root)
+    if not root_path.is_absolute():
+        return False
+    name = update.get("name")
+    if not isinstance(name, str) or name != "read_file":
+        return False  # read-only tool only
+    if str(update.get("kind") or "") != "read":
+        return False  # live-measured schema-read frames carry kind="read"
+    carriers: list[str] = []
+    for src in (update.get("rawInput"), update.get("args")):
+        if isinstance(src, dict):
+            candidate = src.get("Path")
+            if isinstance(candidate, str) and candidate:
+                carriers.append(candidate)
+    locations = update.get("locations")
+    if isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict):
+                candidate = loc.get("path")
+                if isinstance(candidate, str) and candidate:
+                    carriers.append(candidate)
+    if not carriers or len(set(carriers)) != 1:
+        return False  # split-brain path carriers → no exemption
+    path = carriers[0]
+    if not path.startswith("/"):
+        return False  # absolute only (live-measured shape)
+    parts = PurePosixPath(path).parts
+    root_parts = root_path.parts
+    if ".." in parts or len(parts) != len(root_parts) + 5:
+        return False  # escape segment, or structure length mismatch
+    if parts[:len(root_parts)] != root_parts:
+        return False  # not under this session's child home
+    if parts[len(root_parts):len(root_parts) + 3] != (".gemini", "antigravity-cli", "mcp"):
+        return False
+    if parts[len(root_parts) + 3] != server_name:
+        return False  # exactly this session's bridge server directory
+    filename = parts[-1]
+    tool = filename[:-5] if filename.endswith(".json") else ""
+    return bool(tool) and tool in set(tool_names)
+
+
 class PermissionGate:
     def __init__(
         self,
@@ -236,11 +288,15 @@ class PermissionGate:
         tool_names: Collection[str],
         on_foreign_tool_call: Callable[[dict[str, Any]], None] | None = None,
         on_our_tool_completed: Callable[[str, tuple[bytes, ...]], None] | None = None,
+        schema_read_root_provider: Callable[[], str | None] | None = None,
     ) -> None:
         self.server_name = server_name
         self.tool_names = frozenset(tool_names)
         self._on_foreign = on_foreign_tool_call
         self._on_our_completed = on_our_tool_completed
+        # Optional live provider of the ACP child home (issue #207): enables the lazy schema-read
+        # exemption only while the child env is known; unavailable → exemption stays off.
+        self._schema_read_root_provider = schema_read_root_provider
         self._lock = threading.Lock()
         self._ours: set[str] = set()  # toolCallIds first seen carrying our _meta
         self._our_tools: dict[str, str] = {}  # toolCallId -> our tool name
@@ -390,4 +446,35 @@ class PermissionGate:
         if foreign:
             log.warning("acp-mcp: native tool_call %s status=%s title=%s", kind, status or "-", log_title)
             if status in ("in_progress", "completed") and self._on_foreign:
-                self._on_foreign(update)
+                if not self._suppresses_tripwire(update):
+                    self._on_foreign(update)
+
+    def _suppresses_tripwire(self, update: dict[str, Any]) -> bool:
+        """Vendor lifecycle mechanics for declared bridge calls — log-only grace (issue #207).
+
+        Two strictly proven shapes are exempt from the foreign fire while they merely run:
+
+        * a meta-less ``in_progress`` frame that :func:`_cli_1529_match` proves is this session's
+          declared loopback bridge call (the vendor emits it before the permission request);
+        * the lazy schema ``read_file`` of exactly ``<child home>/.gemini/antigravity-cli/mcp/
+          <server>/<declared-tool>.json`` (see :func:`_bridge_schema_read`), at any status.
+
+        Everything else keeps firing immediately: unapproved ``completed`` frames, native tools,
+        foreign servers/tools, explicit-but-unverified ``_meta``, escape paths (#81 invariant).
+        """
+        raw_meta = update.get("_meta")
+        if raw_meta is not None and raw_meta != {}:
+            return False  # explicit-but-unverified _meta → same fail-closed contract as decide() (#206)
+        if str(update.get("status") or "") == "in_progress":
+            call_id = str(update.get("toolCallId") or "")
+            if call_id and _cli_1529_match(update, self.server_name, self.tool_names) is not None:
+                return True  # leading lifecycle frame of a declared bridge call — gated by decide()
+        provider = self._schema_read_root_provider
+        if provider is not None:
+            try:
+                root = provider()
+            except Exception:  # noqa: BLE001 - defensive: provider failure must never suppress detection
+                root = None
+            if isinstance(root, str) and root and _bridge_schema_read(update, root, self.server_name, self.tool_names):
+                return True
+        return False

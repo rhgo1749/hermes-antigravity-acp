@@ -194,6 +194,7 @@ class AcpConnection:
         self._spawned_session_leader = False
         self.agent_info: dict[str, Any] = {}
         self.agent_capabilities: dict[str, Any] = {}
+        self.child_home: str | None = None  # resolved child HOME captured at start() (issue #207)
         self.supports_images = False
         self.supports_load_session = False
         self.supports_session_close = False
@@ -210,6 +211,8 @@ class AcpConnection:
                 launch_is_mux=_acp_launch_is_mux(self._argv[0], self._argv[1:])
             )
         env.update(self._mux_env)
+        # Capture the exact child HOME after finalization (issue #207): schema-read exemption roots.
+        self.child_home = str(env["HOME"]) if env.get("HOME") else None
         popen_kwargs: dict[str, Any] = {
             "cwd": self._cwd,
             "env": env,
