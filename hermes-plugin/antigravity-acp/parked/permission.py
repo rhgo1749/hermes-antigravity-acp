@@ -462,6 +462,9 @@ class PermissionGate:
         Everything else keeps firing immediately: unapproved ``completed`` frames, native tools,
         foreign servers/tools, explicit-but-unverified ``_meta``, escape paths (#81 invariant).
         """
+        raw_meta = update.get("_meta")
+        if raw_meta is not None and raw_meta != {}:
+            return False  # explicit-but-unverified _meta → same fail-closed contract as decide() (#206)
         if str(update.get("status") or "") == "in_progress":
             call_id = str(update.get("toolCallId") or "")
             if call_id and _cli_1529_match(update, self.server_name, self.tool_names) is not None:

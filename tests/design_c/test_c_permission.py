@@ -746,3 +746,28 @@ def test_schema_read_exemption_requires_provider_and_exact_root():
     g2.observe_update(schema_read_update(root + "x", cid="s-root-miss"))   # path under a different root string
     g2.observe_update(schema_read_update(root, kind_field="edit", cid="s-kind"))
     assert len(foreign) == 3
+
+
+def test_suppression_requires_meta_absence():
+    # Explicit-but-unverified _meta blocks BOTH grace shapes — same contract as decide() (#206).
+    foreign = []
+    root = "/tmp/canary-child-home"
+    g = gate_with_root(root, on_foreign_tool_call=foreign.append)
+    envelope = {"Arguments": {}, "ServerName": SERVER, "ToolName": "terminal"}
+    leading = bridge_lifecycle_update("call_mcp_tool", envelope, "cid-m1", "in_progress")
+    leading["_meta"] = {"is_mcp_tool_call": False}
+    g.observe_update(leading)
+    assert len(foreign) == 1
+    foreign2 = []
+    g2 = gate_with_root(root, on_foreign_tool_call=foreign2.append)
+    leading_eager = bridge_lifecycle_update(f"mcp_{SERVER}_terminal", {"q": 1}, "cid-m2", "in_progress")
+    leading_eager["_meta"] = {"is_mcp_tool_call": True, "mcp": {"server": "hermes-00000000", "tool": "terminal"}}
+    g2.observe_update(leading_eager)
+    assert len(foreign2) == 1
+    # schema-read frames carrying explicit junk meta get no exemption either.
+    foreign3 = []
+    g3 = gate_with_root(root, on_foreign_tool_call=foreign3.append)
+    schema = schema_read_update(root, cid="cid-m3")
+    schema["_meta"] = {"junk": 1}
+    g3.observe_update(schema)
+    assert len(foreign3) == 1
