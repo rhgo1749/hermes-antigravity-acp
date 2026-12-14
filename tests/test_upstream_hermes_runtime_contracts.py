@@ -1375,9 +1375,9 @@ def test_account_usage_seam_multi_group_labels_distinct(monkeypatch, tmp_path):
         "status": "SUCCESS", "conversation_id": "", "response": "legacy\trow\n",
         "usage": {"input_tokens": 0}, "duration_seconds": 0, "num_turns": 0,
         "command": {"name": "usage", "data": {
-            "description": "synthetic multi-group payload",
-            "groups": [{"name": "Group A", "buckets": _buckets()},
-                       {"name": "Group B", "buckets": _buckets()}]}}})
+            "description": "group semantics",
+            "groups": [{"name": "Group A Models", "buckets": _buckets()},
+                       {"name": "Claude and GPT", "buckets": _buckets()}]}}})
 
     monkeypatch.setattr(mod, "_spawn_usage",
                         lambda cli_arg, env, cwd, timeout: _NS(returncode=0, stdout=envelope, stderr=""))
@@ -1386,8 +1386,8 @@ def test_account_usage_seam_multi_group_labels_distinct(monkeypatch, tmp_path):
     prepared = mod.prepare_usage_payload(declared)
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
-    assert labels == ["lane-a · Group A · Weekly Limit Remaining",
-                      "lane-a · Group A · Five Hour Limit Remaining",
-                      "lane-a · Group B · Weekly Limit Remaining",
-                      "lane-a · Group B · Five Hour Limit Remaining"]
+    # window tokens first; trailing " Models" trimmed from the group segment only
+    assert labels == ["lane-a · Group A · weekly", "lane-a · Group A · 5h",
+                      "lane-a · Claude and GPT · weekly", "lane-a · Claude and GPT · 5h"]
     assert len(set(labels)) == 4
+    assert prepared["details"] == ()                # boilerplate description never rides along
