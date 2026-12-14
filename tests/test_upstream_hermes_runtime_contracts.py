@@ -685,16 +685,20 @@ def test_public_session_context_persists_model_deltas_and_rejects_bad_frames(
             clear_session_vars(tokens)
 
         telemetry = response.antigravity_usage_telemetry
-        # Issue #102: SERVER-REPORTED readings never seed completion.usage;
-        # the channel carries only the adapter-local estimate of the text it
-        # sent and received.  Observed consumption lives only in scoped
-        # turn_consumption telemetry with the honest unverified scope.
+        # Issue #102 cutoff survives issue #219: the session/prompt result
+        # breakdown never seeds completion.usage.  The gated occupancy anchor
+        # DOES: one valid frame (used) followed by five invalid ones — last
+        # gated frame wins, invalid frames leave it untouched, and the
+        # provenance marker distinguishes it from a local estimate.  Observed
+        # consumption lives only in scoped turn_consumption telemetry with the
+        # honest unverified scope.
         assert response.usage is not None
         # the fake server's reply text is f"reply-{used}"; only that estimate
         # may appear as completion_tokens — never the frame reading itself
         assert response.usage.completion_tokens == client_module.estimate_tokens(f"reply-{used}")
         assert response.usage.completion_tokens != used
-        assert response.usage.prompt_tokens not in {100, 200, 50, 77}
+        assert response.usage.prompt_tokens == used  # gated anchor (#219)
+        assert response.usage.prompt_tokens_source == client_module.PROMPT_SOURCE_USAGE_UPDATE
         assert "server_consumption_semantics" not in telemetry
         assert telemetry["turn_consumption"] == {
             "source": "acp.session/update:usage_update",
@@ -743,11 +747,13 @@ def test_public_session_context_persists_model_deltas_and_rejects_bad_frames(
         clear_session_vars(tokens)
 
     # Issue #6 AC4-1: even with no Hermes session id (no usage-store row),
-    # the turn's observed consumption stays visible as scoped telemetry — and
-    # the usage channel carries only the adapter's own estimate, never the
-    # server's split.
+    # the turn's observed consumption stays visible as scoped telemetry.  The
+    # usage channel carries the gated occupancy anchor (#219, provenance
+    # marked) — the server's consumption split still never enters it.
     assert response.usage is not None
     assert response.usage.completion_tokens == client_module.estimate_tokens("reply-77")
+    assert response.usage.prompt_tokens == 77
+    assert response.usage.prompt_tokens_source == client_module.PROMPT_SOURCE_USAGE_UPDATE
     assert response.antigravity_usage_telemetry["turn_consumption"]["total_tokens"] == 77
     assert response.antigravity_usage_telemetry["context_occupancy"]["used"] == 77
     updated = json.loads(state_path.read_text(encoding="utf-8"))
