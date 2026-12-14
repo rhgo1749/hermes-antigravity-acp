@@ -56,13 +56,17 @@ from ._hermes_seam import (
 from ._upstream import _AUTH_RE, _RATE_LIMIT_RE, get_hermes_home
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
+    CACHE_SOURCE_HOP_DELTA_PROJECTION,
+    CACHE_SOURCE_RATIO_PROJECTION,
     PROMPT_SOURCE_LOCAL_ESTIMATE,
     PROMPT_SOURCE_USAGE_UPDATE,
     cache_ratio_tokens,
     estimate_tokens,
     estimated_completion_usage,
+    hop_delta_ratio_tokens,
     image_estimate_tokens,
     occupancy_anchor_tokens,
+    parse_turn_usage_snapshot,
     usage_update_valid,
 )
 from .usage_store import (
@@ -1489,6 +1493,18 @@ class Conversation:
         # (adapter-local telemetry scope). Only its BOUNDED RATIO may reach completion.usage,
         # through the single-owner gate in parked/usage_contract.py — never the raw sums.
         self._turn_prompt_usage: dict[str, Any] | None = None
+        # Issue #225: measured per-hop cache-projection chain. ``_hop_wm`` is the last valid
+        # cumulative turnUsage snapshot consumed in this native session series; ``_hop_seg_base``
+        # is the baseline of the segment being collected (None reads as a zero baseline — the
+        # first measured hop). Both advance under self.lock at frame consumption and at each
+        # fold, so one snapshot pair never projects twice. A non-monotonic observation rebases
+        # the chain and marks ``_hop_dirty`` (that segment's bucket stays absent). The chain is
+        # reset with the session identity in _retire ONLY: a tool-handoff resume (resume_held)
+        # and a mid-session prompt continuation keep the same cumulative series, so resetting
+        # there would re-baseline every hop to zero and reintroduce the dilution.
+        self._hop_wm: dict[str, int] | None = None
+        self._hop_seg_base: dict[str, int] | None = None
+        self._hop_dirty = False
         self.images = _Images()  # image numbering of the current ACP session
         self._seen_sys_msgs: set[str] = set()  # sha256 of large <system-message> blocks already sent in this session
         self.fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)  # unguessable to tool output, stable across replays
@@ -2339,6 +2355,10 @@ class Conversation:
         self.session, self.server, self.prompt_thread = None, None, None
         self.gen += 1
         self._sent_est = self._gen_output_est = 0  # a fresh native session starts with empty server context
+        # Issue #225: a fresh native session starts a fresh cumulative turnUsage series.
+        self._hop_wm = None
+        self._hop_seg_base = None
+        self._hop_dirty = False
         self.retire_reason = reason
         self.handed = []
         self._pending_prompts = []
@@ -2431,6 +2451,24 @@ class Conversation:
     # ---- waiting ---------------------------------------------------------------------------------------------
 
     def _observe_usage_frame(self, u: dict[str, Any]) -> None:
+        # Issue #225: the vendor-namespaced cumulative per-model-call readings ride the same
+        # frame's ``_meta``; feed them through the single-owner parse gate into the measured
+        # hop-delta chain. Bare frames and every invalid shape leave the chain untouched.
+        snap = parse_turn_usage_snapshot(u)
+        if snap is not None:
+            with self.lock:
+                wm = self._hop_wm
+                if wm is None:
+                    self._hop_wm = dict(snap)
+                elif (snap["inputTokens"] >= wm["inputTokens"]
+                        and snap["cachedReadTokens"] >= wm["cachedReadTokens"]):
+                    self._hop_wm = dict(snap)
+                else:
+                    # Non-monotonic series: fail closed for this segment (no hop projection)
+                    # and rebase the chain forward from the offending observation.
+                    self._hop_dirty = True
+                    self._hop_wm = dict(snap)
+                    self._hop_seg_base = dict(snap)
         # Frames feed the OCCUPANCY and telemetry channels only; server-reported
         # readings never feed ``completion.usage`` (usage_contract rule 1 — that
         # channel carries only this adapter's own text estimate).
@@ -2570,7 +2608,9 @@ class Conversation:
         calls.  The ``session/prompt`` result breakdown itself is never consulted
         here (#102 cutoff stays); its bounded cache-hit ratio may fill the
         cache-bucket channel through :func:`cache_ratio_tokens` when a gated
-        anchor exists (#222).  Without a valid anchor the prompt side falls back
+        anchor exists (#222), behind the measured per-hop delta chain of #225 —
+        each fold prefers its own consumed deltas and falls back to the terminal
+        ratio on any gate miss.  Without a valid anchor the prompt side falls back
         to the adapter-local estimate exactly as before #219.
         """
         reasoning_est = estimate_tokens("".join(self.reasoning))
@@ -2584,18 +2624,30 @@ class Conversation:
         else:
             prompt_est = self._sent_est + self._gen_output_est
             prompt_source = PROMPT_SOURCE_LOCAL_ESTIMATE
-        # Issue #222: the bounded cache-hit ratio projection rides beside the gated
-        # anchor — it requires a valid anchor (the local-estimate fallback never projects)
-        # and every gate miss leaves the cache bucket absent, exactly as before.
+        # Issue #225 first: when the measured hop-delta chain is clean, THIS segment's own
+        # consumed deltas project its bucket (the multi-hop dilution fix). Every gate miss —
+        # dirty chain, absent snapshots, cold zero-read hop — falls through to the bounded
+        # #222 terminal ratio, and both require a valid anchor (the local-estimate fallback
+        # never projects); a miss leaves the cache bucket absent, exactly as before. The
+        # segment baseline advances at every fold so one snapshot pair never projects twice.
         cache_projection = None
-        if anchor is not None and isinstance(self._turn_prompt_usage, dict):
+        cache_source = CACHE_SOURCE_RATIO_PROJECTION
+        hop_proj: int | None = None
+        if anchor is not None and not self._hop_dirty:
+            hop_proj = hop_delta_ratio_tokens(anchor, self._hop_seg_base, self._hop_wm)
+        if hop_proj is not None and hop_proj > 0:
+            cache_projection, cache_source = hop_proj, CACHE_SOURCE_HOP_DELTA_PROJECTION
+        elif anchor is not None and isinstance(self._turn_prompt_usage, dict):
             pru = self._turn_prompt_usage
             cache_projection = cache_ratio_tokens(
                 anchor, pru.get("inputTokens"), pru.get("cachedReadTokens")
             )
+        if self._hop_wm is not None:
+            self._hop_seg_base = dict(self._hop_wm)
+        self._hop_dirty = False
         usage = estimated_completion_usage(
             prompt_est, output_est, reasoning_est, prompt_source=prompt_source,
-            cache_read_projection=cache_projection,
+            cache_read_projection=cache_projection, cache_source=cache_source,
         )
         self._gen_output_est += output_est  # the server keeps this output in context for later turns
         return usage
