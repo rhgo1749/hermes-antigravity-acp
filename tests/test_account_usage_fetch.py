@@ -120,8 +120,10 @@ def test_multi_lane_windows_tags_and_raw_shape(tmp_path, monkeypatch):
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
-    assert labels == ["lane-a · Weekly Limit Remaining", "lane-a · Five Hour Limit Remaining",
-                      "lane-b · Weekly Limit Remaining", "lane-b · Five Hour Limit Remaining"]
+    assert labels == ["lane-a · Gemini Models · Weekly Limit Remaining",
+                      "lane-a · Gemini Models · Five Hour Limit Remaining",
+                      "lane-b · Gemini Models · Weekly Limit Remaining",
+                      "lane-b · Gemini Models · Five Hour Limit Remaining"]
     weekly = prepared["windows"][0]
     assert weekly["used_percent"] == 20.0          # (1 - 0.8) * 100
     assert weekly["reset_at"] is not None and weekly["reset_at"].tzinfo is timezone.utc
@@ -132,6 +134,60 @@ def test_multi_lane_windows_tags_and_raw_shape(tmp_path, monkeypatch):
     blob = json.dumps(prepared["raw"], default=str)
     assert "conversation_id" not in blob and "response" not in blob
     assert len(rec.calls) == 2                     # parallel lanes, one spawn each
+
+
+def _fake_envelope_two_groups() -> str:
+    """One lane serving TWO synthetic groups with two buckets each — the duplicate-label shape."""
+
+    def _buckets():
+        return [
+            {"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.8, "reset_time": "2026-12-20T02:12:56Z",
+             "description": "synthetic"},
+            {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.9, "reset_time": "not-a-timestamp",
+             "description": "synthetic"},
+        ]
+
+    return json.dumps({
+        "status": "SUCCESS",
+        "conversation_id": "",
+        "response": "x\ty\t20%\n",
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "duration_seconds": 0,
+        "num_turns": 0,
+        "command": {"name": "usage", "data": {
+            "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+            "groups": [
+                {"name": "Group A", "description": "synthetic group a", "buckets": _buckets()},
+                {"name": "Group B", "description": "synthetic group b", "buckets": _buckets()},
+            ]}}})
+
+
+def test_multi_group_same_lane_labels_stay_distinct(tmp_path, monkeypatch):
+    """A tagged lane whose payload carries several groups keeps every window label distinct:
+    the tag alone used to swallow the group name and duplicate sibling labels."""
+    declared, _homes, _cli = _fixture(tmp_path, lanes=(("lane-a",),))
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(0, _fake_envelope_two_groups()))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    prepared = AAF.prepare_usage_payload(declared)
+    assert prepared is not None
+    labels = [w["label"] for w in prepared["windows"]]
+    assert labels == ["lane-a · Group A · Weekly Limit Remaining",
+                      "lane-a · Group A · Five Hour Limit Remaining",
+                      "lane-a · Group B · Weekly Limit Remaining",
+                      "lane-a · Group B · Five Hour Limit Remaining"]
+    assert len(set(labels)) == 4                     # the reported duplicate-label bug, pinned
+    assert len(rec.calls) == 1                       # one lane query, both groups ride along
+
+
+def test_lane_window_label_combination_matrix():
+    b = {"name": "N", "remaining_fraction": 0.5}
+    assert AAF._lane_windows("lane-a", "Group A", b)["label"] == "lane-a · Group A · N"   # combined
+    assert AAF._lane_windows("lane-a", "", b)["label"] == "lane-a · N"                     # group absent
+    assert AAF._lane_windows(None, "Group B", b)["label"] == "Group B · N"                 # single lane
+    assert AAF._lane_windows(None, "", b)["label"] == "N"                                  # bare name
 
 
 def test_partial_failure_renders_successful_lanes_only(tmp_path, monkeypatch):

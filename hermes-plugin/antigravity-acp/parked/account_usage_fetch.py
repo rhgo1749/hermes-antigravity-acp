@@ -201,7 +201,9 @@ def _lane_windows(tag: str | None, group_name: str, bucket: Mapping[str, Any]) -
         return None
     used_percent = max(0.0, min(100.0, (1.0 - float(fraction)) * 100.0))
     name = str(bucket.get("name") or "").strip() or str(bucket.get("id") or "limit")
-    if tag:
+    if tag and group_name:
+        label = f"{tag} · {group_name} · {name}"
+    elif tag:
         label = f"{tag} · {name}"
     elif group_name:
         label = f"{group_name} · {name}"
