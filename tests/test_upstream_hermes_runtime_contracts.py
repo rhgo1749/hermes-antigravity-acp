@@ -1304,17 +1304,30 @@ def test_account_usage_hook_assembles_core_types_and_policy(monkeypatch, tmp_pat
     mod.clear_usage_cache()
     declared = {"ACP_MUX_RUNTIME": "cli", "ACP_MUX_PAR": str(par), "ACP_MUX_ACCOUNTS": str(reg)}
     snap = mod.plugin_usage_snapshot(declared)
+
+    # Era branch: the upstream-compat lanes run against cores older than the installed one.
+    # The v0.21.6 floor and the stable baseline both carry AccountUsageWindow/Snapshot and
+    # render_account_usage_lines but NOT normalize_account_usage_policy; a core without the
+    # account-usage module at all must exercise the guarded ImportError contract instead.
+    try:
+        import agent.account_usage as au
+    except ImportError:
+        au = None
+    if au is None or not (hasattr(au, "AccountUsageWindow") and hasattr(au, "AccountUsageSnapshot")):
+        assert snap is None  # below the module: the hook fails open, the plugin loads unchanged
+        return
+
     assert snap is not None
     assert snap.available is True
-    from agent.account_usage import AccountUsageWindow, normalize_account_usage_policy, render_account_usage_lines
-
-    assert all(isinstance(w, AccountUsageWindow) for w in snap.windows)
+    assert all(isinstance(w, au.AccountUsageWindow) for w in snap.windows)
     assert len(snap.windows) == 2
     assert snap.identity is None
     assert snap.provider and snap.source
     raw = snap.raw or {}
     assert set(raw.get("lanes", {})) == {"seam-lane"}
-    lines = render_account_usage_lines(snap, markdown=True)
-    assert isinstance(lines, list)  # renders without raising; row selection follows the declared policy
-    policy = normalize_account_usage_policy({"fetch_mode": "on_demand", "display_mode": "low_only"})
-    assert policy["fetch_mode"] == "on_demand" and policy["display_mode"] == "low_only"
+    if hasattr(au, "render_account_usage_lines"):
+        lines = au.render_account_usage_lines(snap, markdown=True)
+        assert isinstance(lines, list)  # renders without raising; row selection follows the declared policy
+    if hasattr(au, "normalize_account_usage_policy"):
+        policy = au.normalize_account_usage_policy({"fetch_mode": "on_demand", "display_mode": "low_only"})
+        assert policy["fetch_mode"] == "on_demand" and policy["display_mode"] == "low_only"

@@ -283,3 +283,66 @@ def test_profile_wiring_slugs_and_policy():
         assert "def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None)" in text
         assert "plugin_usage_snapshot(" in text
         assert '{"fetch_mode": "on_demand", "display_mode": "low_only"}' in text
+
+
+def test_unset_runtime_defaults_to_noop(tmp_path, monkeypatch):
+    """Positive gate: mux reads empty ACP_MUX_RUNTIME as unset (= standalone default);
+    the default 1.5.2 lane must spawn nothing and return None immediately."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    for key in ("ACP_MUX_RUNTIME", "ACP_MUX_PAR", "ACP_MUX_ACCOUNTS"):
+        monkeypatch.delenv(key, raising=False)   # isolate from ambient pins too
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    unset = {k: v for k, v in declared.items() if k != "ACP_MUX_RUNTIME"}
+    assert AAF.prepare_usage_payload(unset) is None                             # key absent → merged sees ""
+    assert AAF.prepare_usage_payload({**declared, "ACP_MUX_RUNTIME": ""}) is None  # explicit empty
+    assert AAF.prepare_usage_payload({**declared, "ACP_MUX_RUNTIME": "unified"}) is None  # unknown fails closed
+    assert rec.calls == []                                                      # zero subprocesses in every variant
+
+
+def test_version_sibling_semver_tuple_order(tmp_path):
+    """Three-segment version dirs resolve as siblings and compare as (major, minor, patch)
+    tuples: 1.5.29 beats 1.5.9 numerically; two-segment dirs keep participating."""
+    root = tmp_path / "install"
+    anchor = root / "anchor"
+    anchor.mkdir(parents=True)
+    par = anchor / "launcher.par"   # no executable beside the PAR → sibling scan decides
+    par.write_text("x")
+
+    def _mk(version: str):
+        d = root / version
+        d.mkdir()
+        exe = d / "antigravity"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+
+    _mk("1.5.9")
+    _mk("1.5.29")
+    chosen = AAF.resolve_usage_cli({"ACP_MUX_PAR": str(par)})
+    assert chosen is not None and chosen.endswith(f"1.5.29{os.sep}antigravity")  # tuple order, never lexicographic
+
+    _mk("1.6")
+    chosen = AAF.resolve_usage_cli({"ACP_MUX_PAR": str(par)})
+    assert chosen is not None and chosen.endswith(f"1.6{os.sep}antigravity")     # (1,6,0) > (1,5,29)
+
+
+def test_fetch_lane_child_env_receives_merged_base(tmp_path, monkeypatch):
+    """The lane child env derives from the merged declared-pin environment, not raw ambient."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    real_child_env = AAF._child_env
+    seen_bases: list[dict] = []
+
+    def spy(home, base=None):
+        seen_bases.append(dict(base or {}))
+        return real_child_env(home, base=base)
+
+    monkeypatch.setattr(AAF, "_child_env", spy)
+    AAF.clear_usage_cache()
+    prepared = AAF.prepare_usage_payload(declared)
+    assert prepared is not None and len(seen_bases) == 2
+    for base in seen_bases:
+        assert base.get("ACP_MUX_PAR") == declared["ACP_MUX_PAR"]   # declared pins ride the base…
+        assert base.get("ACP_MUX_RUNTIME") == "cli"                 # …child env itself strips them (pinned above)

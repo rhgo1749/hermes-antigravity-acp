@@ -11,11 +11,13 @@ loads unchanged.
 
 Contract summary (issue #220, measured on unified CLI 1.5.29):
 
-* **Active-backend gate** — the hook runs only in unified-CLI mode: the declared/ambient
-  runtime must not be ``standalone``, and the bundled ``antigravity`` executable must
-  resolve from the versioned install directory beside the pinned PAR (or its own
-  parent).  The standalone 1.5.2 runtime has no such sibling, so it returns ``None``
-  with ZERO subprocesses — byte-for-byte today's behaviour on that lane type.
+* **Active-backend gate** — positive gate on the declared runtime: only an explicit
+  ``ACP_MUX_RUNTIME=cli`` passes, mirroring the mux spawn contract (empty means unset →
+  standalone; unknown values fail closed there too).  The bundled ``antigravity``
+  executable must additionally resolve from a versioned install sibling directory of the
+  pinned PAR (three-segment semver included, compared as ``(major, minor, patch)`` tuples).
+  Default 1.5.2 lanes therefore return ``None`` with ZERO subprocesses — byte-for-byte
+  today's behaviour on that lane type.
 * **Env replica** — per lane: parent environment minus every ``ACP_MUX_*`` key plus
   ``HOME=<lane home>`` and ``GEMINI_HOME=<lane home>/.gemini``, exactly the mux worker
   spawn contract (the two pins are what make the quota query authenticated; nothing is
@@ -68,7 +70,7 @@ _CACHE_CAP = 32
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
 _TOKENISH_RE = re.compile("[A-Za-z0-9_-]{" + str(_LANE_TAG_MAX) + ",}")
-_VERSION_DIR_RE = re.compile(r"^(\d+)\.(\d+)$")
+_VERSION_DIR_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
 
 # key -> (monotonic expiry, prepared payload dict).  Keys are internal digests of the
 # resolved lane set; never rendered or logged.
@@ -105,10 +107,10 @@ def resolve_usage_cli(merged: Mapping[str, str]) -> str | None:
             m = _VERSION_DIR_RE.match(sibling.name)
             if m and (sibling / "antigravity").is_file():
                 candidates.append(sibling / "antigravity")
-    best: tuple[tuple[int, int], Path] | None = None
+    best: tuple[tuple[int, int, int], Path] | None = None
     for cand in candidates:
         m = _VERSION_DIR_RE.match(cand.parent.name)
-        key = (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+        key = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (-1, -1, -1)
         if best is None or key > best[0]:
             best = (key, cand)
     if best is None:
@@ -232,6 +234,7 @@ def _parse_reset(value: Any):
 
 def _fetch_lane(
     cli: str, lane: dict[str, Any] | None, tag: str | None, deadline: float,
+    merged: Mapping[str, str],
 ) -> dict[str, Any]:
     """One lane query inside the shared budget → {tag, cause|None, windows, data}.
 
@@ -245,7 +248,7 @@ def _fetch_lane(
         return outcome
     cwd = tempfile.mkdtemp(prefix="acp-usage-220-")
     try:
-        proc = _spawn_usage(cli, _child_env(str(lane["home"]) if lane else None), cwd, remaining)
+        proc = _spawn_usage(cli, _child_env(str(lane["home"]) if lane else None, base=merged), cwd, remaining)
     except subprocess.TimeoutExpired:
         outcome["cause"] = "timeout"
         return outcome
@@ -286,8 +289,11 @@ def prepare_usage_payload(
     """
     merged = _merged_env(declared_launch_env)
     runtime = str(merged.get("ACP_MUX_RUNTIME") or "").strip().lower()
-    if runtime == "standalone":
-        return None  # 1.5.2-style lane: zero subprocesses, immediate no-op
+    if runtime != "cli":
+        # Positive gate, same rule the mux spawn contract applies: only an explicitly
+        # declared ``cli`` runtime queries; empty means unset (standalone) and unknown
+        # values fail closed there too.  Default 1.5.2 lanes: zero subprocesses.
+        return None
     cli = resolve_usage_cli(merged)
     if cli is None:
         return None
@@ -310,7 +316,7 @@ def prepare_usage_payload(
             if multi else [None])
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(rows_inputs)))) as pool:
-        futures = [pool.submit(_fetch_lane, cli, row_input, tag, deadline)
+        futures = [pool.submit(_fetch_lane, cli, row_input, tag, deadline, merged)
                    for row_input, tag in zip(rows_inputs, tags)]
         for future in futures:
             try:
