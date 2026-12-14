@@ -88,6 +88,7 @@ def run_prompt(rid, sid, text, steps, token):
     server = state["sessions"][sid]
     last = ""
     pending_result_usage = [None]
+    pending_stop_reason = ["end_turn"]
     for step in steps:
         if token["cancelled"]:
             return
@@ -136,6 +137,10 @@ def run_prompt(rid, sid, text, steps, token):
             update(sid, {"sessionUpdate": "usage_update", **step["usage"]})
         elif "result_usage" in step:
             pending_result_usage[0] = step["result_usage"]  # goes into the session/prompt RESULT, not a frame
+        elif "stop_reason" in step:
+            # Issue #201 shape: the prompt RESULT carries a non-end_turn stop reason
+            # (e.g. the vendor quota wall's "refusal") while the turn text still streams.
+            pending_stop_reason[0] = str(step["stop_reason"])
         elif "client_req" in step:
             cr = step["client_req"]
             _call_client(cr["method"], cr.get("params") or {}, cancel_after=cr.get("cancel_after"))
@@ -144,7 +149,7 @@ def run_prompt(rid, sid, text, steps, token):
             return
         token["done"] = True
     post_usage = [s["post_prompt_usage"] for s in steps if "post_prompt_usage" in s]
-    result: dict = {"stopReason": "end_turn"}
+    result: dict = {"stopReason": pending_stop_reason[0]}
     if pending_result_usage[0] is not None:
         result["usage"] = pending_result_usage[0]
     emit({"jsonrpc": "2.0", "id": rid, "result": result})

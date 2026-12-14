@@ -93,6 +93,7 @@ from .matcher import (
 from .parked_mcp import DEFAULT_DEADLINE_SECONDS, ParkedCall, ParkedMcpServer
 from .permission import PermissionGate
 from .session import AcpSession, new_session, resume_session, switch_model
+from .vendor_digest import vendor_turn_digest
 
 logger = logging.getLogger(__name__)
 
@@ -1477,6 +1478,13 @@ class Conversation:
         self.handed: list[ParkedCall] = []
         self.guard: set[tuple[str, str]] = set()
         self.guard_refusals = 0
+        # Issue #201: tool activity handed off during the CURRENT user turn. A vendor
+        # quota-exhaustion refusal arriving after tools executed keeps the existing
+        # content_filter shape instead of triggering automatic in-turn failover (the
+        # replay-suppression invariant class): silently re-running a turn whose side
+        # effects already happened is never safe. Reset at each new-request
+        # classification branch in begin(); it survives handoff resumes within a turn.
+        self._turn_tool_activity = False
         self.owner_token: threading.Event | None = None
         self.text: list[str] = []
         self.reasoning: list[str] = []
@@ -1742,6 +1750,7 @@ class Conversation:
                     )
                 self.nudged = False
                 self.guard, self.guard_refusals = set(), 0
+                self._turn_tool_activity = False  # issue #201: a new user turn measures tool activity from scratch
                 self.view = _inflight_view(messages)
                 self._start_prompt(gen, render_delta(decision.delta, self.images, self._seen_sys_msgs))
             elif decision.kind == "switch":
@@ -1753,6 +1762,7 @@ class Conversation:
                 self._turn_model = req_model
                 self.nudged = False
                 self.guard, self.guard_refusals = set(), 0
+                self._turn_tool_activity = False  # issue #201: switch derives from a new user delta
                 self.view = _inflight_view(messages)  # busy semantics match the continue branch
                 need_switch = True
                 switch_delta = decision.delta
@@ -1762,6 +1772,7 @@ class Conversation:
                 self._turn_model = req_model
                 self.nudged = False
                 self.guard, self.guard_refusals = set(), 0
+                self._turn_tool_activity = False  # issue #201: resumed messages start a fresh turn measure
                 self.view = _inflight_view(messages)  # live while resuming: concurrent /btw is a guest
                 need_resume = True
             else:  # supersede / replay
@@ -1770,6 +1781,7 @@ class Conversation:
                 self._turn_session_id = req_session_id
                 self._turn_model = req_model
                 self.nudged = False
+                self._turn_tool_activity = False  # issue #201: a supersede/replay is a new turn measure
                 self.view = _inflight_view(messages)  # live while opening: a concurrent /btw is a guest (F2)
                 need_open = True
         # Durable usage/checkpoint writes run OUTSIDE self.lock (never file I/O under the
@@ -2711,6 +2723,9 @@ class Conversation:
                     if self.gen != gen or token.is_set():
                         continue  # retired/cancelled meanwhile: the loop top raises
                     self.handed = calls
+                    # Issue #201: tool activity handed off this turn suppresses automatic
+                    # in-turn failover for a later vendor-quota refusal (#81-class invariant).
+                    self._turn_tool_activity = True
                     self.view = view_after(messages, handed_out=tuple(c.id for c in calls), live=True)
                     turn_usage = self._turn_usage(calls)
                     if self.stateless:
@@ -2725,6 +2740,19 @@ class Conversation:
                 self._drain_updates(gen)
                 if payload.stop_reason == "cancelled":
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
+                # Issue #201: the vendor's quota-exhaustion wall arrives as stop reason
+                # ``refusal`` whose whole text is the quota digest. Classify it BEFORE the
+                # finish-reason mapping so max_failovers / mux lane failover engage on
+                # RateLimited instead of a content-policy refusal (#201 impact 2). Tools
+                # already handed off this turn keep the existing content_filter shape — no
+                # automatic in-turn replay after tool execution — and every other refusal
+                # maps to content_filter unchanged.
+                if (payload.stop_reason == "refusal" and not self._turn_tool_activity
+                        and vendor_turn_digest("".join(self.text)) == "quota"):
+                    raise self._fail(
+                        gen, "rate-limit",
+                        RateLimited("Antigravity provider quota exhaustion reported as a refusal stop reason"),
+                        drop_conn=True)
                 raw_result_usage = (
                     payload.result.get("usage") if isinstance(getattr(payload, "result", None), dict) else None
                 )
