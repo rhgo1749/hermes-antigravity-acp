@@ -2676,13 +2676,14 @@ class Conversation:
                 raw_result_usage = (
                     payload.result.get("usage") if isinstance(getattr(payload, "result", None), dict) else None
                 )
-                if isinstance(raw_result_usage, dict):
-                    # Issue #222: keep the raw consumption dict adapter-local (telemetry scope);
-                    # only its bounded ratio may reach completion.usage, through the single-owner gate.
-                    self._turn_prompt_usage = raw_result_usage
                 with self.lock:
                     if self.gen != gen:
                         continue
+                    # Issue #222: keep the raw consumption dict adapter-local (telemetry scope);
+                    # only its bounded ratio may reach completion.usage, through the single-owner gate.
+                    # Assigned under the lock after the generation check so a retired prompt part can
+                    # never overwrite the live segment's inputs; non-dict payloads normalize to None.
+                    self._turn_prompt_usage = raw_result_usage if isinstance(raw_result_usage, dict) else None
                     if self._pending_prompts:
                         # The part's reply AND its reasoning stay in the server
                         # context: charge both before the next part's
