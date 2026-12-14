@@ -1,6 +1,6 @@
 # Truthful ACP usage telemetry contract
 
-## The contract (issue #102, revised by the estimated-usage channel, revised again for the gated occupancy anchor)
+## The contract (issue #102, revised by the estimated-usage channel, revised again for the gated occupancy anchor, and once more for the bounded cache-hit ratio projection)
 
 `completion.usage` carries the adapter-local token estimate in both engines
 (Replay and Parked-MCP): a CJK-aware count of the text this adapter itself
@@ -29,9 +29,21 @@ the server's internal model calls — `cachedReadTokens` accumulates each hop's
 cached prefix — and is never a verified single-request occupancy reading. No
 field on the current ACP surface is one, so none may seed the channel.
 
+Issue #222 adds the single bounded exception, on the CACHE-BUCKET channel only: when a
+gated anchor exists and the turn's result usage carries `inputTokens >= 0` with
+`cachedReadTokens > 0`, the projection `r = cached / (input + cached)` in (0,1] stamps
+`prompt_tokens_details.cached_tokens = min(anchor, round(r * anchor))` beside the
+anchor, provenance-marked `cache_tokens_source`. The raw consumption sums still never
+enter; the prompt side is untouched (#102 invariant survives); occupancy and compaction
+see no change. Any gate miss — including runtimes whose result usage lacks these fields
+(the 1.5.2 standalone) — leaves the bucket ABSENT, and every Core cache surface hides an
+absent segment rather than printing a misleading zero. Because r ≤ 1 the projection can
+never exceed the anchor, so a >100% hit rate is impossible before consumer-side clamps.
+
 The estimate is honest about what it is: an adapter-observed lower bound at
-transcript scale, deliberately missing the cache buckets (absence is honest; a
-zero would be a claim). Because the adapter pushes the priced transcript
+transcript scale, deliberately missing the cache buckets by default (absence is honest;
+a zero would be a claim), with only the #222 bounded ratio projection able to fill them
+beside a gated anchor. Because the adapter pushes the priced transcript
 itself, its estimate anchors Core at the scale of the text actually sent —
 never at the server's inflated hop-sum. The same reading flows through Core's
 sanctioned accounting path (`record_response_usage` → session usage rows), so
@@ -102,6 +114,14 @@ different verified occupancy source is likewise a design change to
   absent/invalid frames fall back to the local estimate exactly as before.
   The #102 cutoff is untouched: the `session/prompt` result breakdown (per-turn
   consumption sum) still never enters the channel in any form.
+- **issue #222 (bounded cache-hit ratio projection):** Core's three cache surfaces all
+  read normalized buckets and hide absent ones; the measured multi-hop split (occupancy
+  anchor ≈11k vs hop-sum consumption inputTokens ≈21.5k + cachedReadTokens ≈44.5k)
+  motivated exactly one gated derived quantity: r = cached/(input+cached) projected onto
+  the anchor, capped at it, stamped on the cache-bucket channel with a provenance marker.
+  A read-only seam probe against installed Core normalization confirmed inclusive
+  handling without double-count (the canonical prompt property stays exactly at the
+  anchor; buckets sum back to it). Every gate miss keeps today's absent-bucket behaviour.
 
 ### Why: the 2026-11-26 production samples (anonymized S1–S4)
 
@@ -291,7 +311,10 @@ their honest limits are recorded here so nobody re-conflates them.
   survives with the honest scope, and no gate state exists (`RETIRED_NAMES`
   removal pin in `tests/test_usage_contract_single_owner.py`). The #219 gate
   matrix and fallback shapes live in `tests/test_usage_occupancy_anchor.py`
-  (contract unit) and `tests/design_c/test_c_usage_occupancy.py` (engine).
+  (contract unit) and `tests/design_c/test_c_usage_occupancy.py` (engine). The #222
+  projection gate matrix lives in `tests/test_cache_ratio_projection.py` (contract
+  unit) and `tests/design_c/test_cache_ratio_parity.py` (engine); the inclusive-
+  normalization seam pin rides `tests/test_upstream_hermes_runtime_contracts.py`.
 - Core boundary (upstream-compatibility job, unmodified Hermes):
   `tests/test_upstream_hermes_runtime_contracts.py` — FULL-PATH regressions
   on the measured S1–S4 incident reports plus C1/C2 controls. RED feeds the
@@ -375,7 +398,8 @@ python -m pytest -q \
   tests/test_121_client_stabilization.py \
   tests/test_usage_telemetry_contract.py \
   tests/test_usage_contract_single_owner.py \
-  tests/test_usage_occupancy_anchor.py
+  tests/test_usage_occupancy_anchor.py \
+  tests/test_cache_ratio_projection.py
 ```
 
 The upstream-boundary file runs only in the upstream-compatibility job

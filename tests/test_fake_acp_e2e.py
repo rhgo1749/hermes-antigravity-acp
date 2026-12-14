@@ -2241,6 +2241,11 @@ for line in sys.stdin:
     assert reply.usage.prompt_tokens == 45_000
     assert reply.usage.total_tokens == reply.usage.prompt_tokens + reply.usage.completion_tokens
     assert reply.usage.prompt_tokens not in {1_048_576, 900_000, 878_835, 861_529, 17_000}
+    # Issue #222 bounded projection on the Replay lane: inputTokens=0 with a huge
+    # cachedRead gives r == 1.0, so the cache bucket caps AT the anchor — raw hop-sum
+    # values stay out of completion.usage and of every telemetry bucket.
+    assert reply.usage.prompt_tokens_details.cached_tokens == 45_000
+    assert reply.usage.cache_tokens_source == "session_prompt_ratio_projection"
     telemetry = reply.antigravity_usage_telemetry
     assert all(value is None for value in telemetry["request_usage"].values())
     occupancy = telemetry["context_occupancy"]

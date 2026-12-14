@@ -3050,6 +3050,11 @@ def run_prompt_once(
                     },
                     permission_denied=bool(activity_stats.get("permission_denied")),
                 )
+        if session_result is not None:
+            # Issue #222: pass the raw prompt-result usage dict through for the single-owner
+            # bounded cache-hit ratio projection; every gate lives in parked/usage_contract.py.
+            _pru = (prompt_result or {}).get("usage") if isinstance(prompt_result, dict) else None
+            session_result["prompt_result_usage"] = dict(_pru) if isinstance(_pru, dict) else None
         if activity_stats.get("session_updates"):
             logger.info(
                 "Antigravity ACP native activity: updates=%s step_updates=%s kinds=%s",

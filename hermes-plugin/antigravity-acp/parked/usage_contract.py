@@ -28,7 +28,13 @@ rules.  The contract is:
    an order of magnitude (2026-11-26 samples: 861,529 cache-read against a
    ~57K transcript; 6.03M against ~140K) — and NO server-reported reading may
    ever appear in ``completion.usage``.  Only values derived from text this
-   adapter itself observed are eligible.
+   adapter itself observed are eligible.  The single bounded exception is the
+   issue #222 cache-hit ratio projection: exactly one DERIVED quantity — the
+   turn-level ratio capped at the anchor, stamped on the cache-bucket channel
+   only — may ride alongside, gated by :func:`cache_ratio_tokens` with a
+   ``cache_tokens_source`` provenance marker; every gate miss leaves the bucket
+   ABSENT (Core hides absent segments rather than printing misleading zeros),
+   and runtimes without result usage keep today's behaviour byte-for-byte.
 2. ``usage_update`` frames are protocol-validated here (whole-frame validity)
    and captured ONLY as explicitly-scoped, ``is_billing_usage: False``
    provider telemetry (observations, turn sums, durable deltas) — plus the one
@@ -92,6 +98,12 @@ def usage_update_valid(update: Any) -> bool:
 PROMPT_SOURCE_USAGE_UPDATE = "usage_update_occupancy"
 PROMPT_SOURCE_LOCAL_ESTIMATE = "local_estimate"
 
+# Issue #222: provenance marker stamped when the bounded cache-hit ratio
+# projection fills the cache-bucket channel (additive ``cache_tokens_source``
+# field beside ``prompt_tokens_details.cached_tokens``; ``estimated=True`` and
+# the prompt-side anchor semantics are unchanged).
+CACHE_SOURCE_RATIO_PROJECTION = "session_prompt_ratio_projection"
+
 
 def occupancy_anchor_tokens(used: Any, size: Any) -> int | None:
     """Validate one usage_update reading as a context-occupancy anchor (#219).
@@ -129,6 +141,48 @@ def last_valid_occupancy(frames: Any) -> int | None:
         if a is not None:
             anchor = a
     return anchor
+
+
+def cache_ratio_tokens(prompt_anchor: Any, input_tokens: Any, cached_read: Any) -> int | None:
+    """Gated bounded cache-hit ratio projection onto the occupancy anchor (#222).
+
+    The ``session/prompt`` result usage is a per-turn CONSUMPTION sum over the
+    server's internal hops (#102): its raw readings never enter
+    ``completion.usage``.  Exactly one DERIVED quantity is admitted, on the
+    cache-bucket channel only:
+
+        r = cached / (input + cached)          in (0, 1]
+        projected = min(anchor, round(r * anchor))
+
+    Every gate fails closed to ``None`` — the cache bucket stays ABSENT and
+    every Core surface hides an absent segment rather than printing a
+    misleading zero:
+
+    - ``prompt_anchor`` must be a positive numeric reading (the gated occupancy
+      anchor of rule 1; engines refuse the projection when no anchor exists,
+      so the local-estimate fallback path never projects);
+    - both consumption inputs must pass :func:`nonnegative_usage_number`
+      (rejects bool/negative/NaN/non-finite and anything non-numeric);
+    - ``cached_read`` must be strictly positive (a zero-read turn has no hit
+      claim to make).
+
+    Because ``r <= 1``, the projection can never exceed the anchor, so a >100%
+    hit rate is impossible even before consumer-side clamps; the trailing
+    ``min()`` caps rounding drift.  The projected value rides beside — never
+    inside — the prompt-side anchor: occupancy and compaction see no change.
+    """
+    if (not nonnegative_usage_number(prompt_anchor)
+            or not nonnegative_usage_number(input_tokens)
+            or not nonnegative_usage_number(cached_read)):
+        return None
+    anchor = float(prompt_anchor)
+    inp = float(input_tokens)
+    cached_f = float(cached_read)
+    if anchor <= 0.0 or cached_f <= 0.0:
+        return None
+    ratio = cached_f / (inp + cached_f)
+    projected = min(int(anchor), int(round(ratio * int(anchor))))
+    return max(0, projected)
 
 
 def estimate_tokens(text: str) -> int:
@@ -181,7 +235,8 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
 
 def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
                                reasoning_tokens: int = 0, *,
-                               prompt_source: str = PROMPT_SOURCE_LOCAL_ESTIMATE) -> SimpleNamespace:
+                               prompt_source: str = PROMPT_SOURCE_LOCAL_ESTIMATE,
+                               cache_read_projection: int | None = None) -> SimpleNamespace:
     """Build the one ``completion.usage`` object shape both engines may return.
 
     Every field is an adapter-local :func:`estimate_tokens` reading over text
@@ -190,8 +245,14 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
     the full context the native session holds for this request;
     ``completion_tokens`` is this turn's generated output (its
     ``reasoning_tokens`` subset reported separately, OpenAI shape).  Cache
-    buckets stay absent: the adapter observes no cache accounting, and an
-    absent bucket is honest where a zero would be a claim.  ``estimated=True``
+    buckets stay absent by default: the adapter observes no cache accounting
+    of its own, and an absent bucket is honest where a zero would be a claim.
+    The single exception is the issue #222 bounded projection — when
+    ``cache_read_projection`` (already gated by :func:`cache_ratio_tokens`
+    beside the anchor) is positive, it stamps
+    ``prompt_tokens_details.cached_tokens`` plus a ``cache_tokens_source``
+    provenance marker on the cache-bucket channel ONLY; the prompt side and
+    every occupancy/compaction reading are untouched.  ``estimated=True``
     marks the provenance for any consumer that can check it; consumers that
     cannot must treat these rows as estimates, not billing (docs).
 
@@ -216,6 +277,10 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
     usage.prompt_tokens_source = str(prompt_source or PROMPT_SOURCE_LOCAL_ESTIMATE)
     if reasoning:
         usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
+    if cache_read_projection is not None and int(cache_read_projection) > 0:
+        # Issue #222: the bounded ratio projection rides the cache-bucket channel only.
+        usage.prompt_tokens_details = SimpleNamespace(cached_tokens=int(cache_read_projection))
+        usage.cache_tokens_source = CACHE_SOURCE_RATIO_PROJECTION
     return usage
 
 

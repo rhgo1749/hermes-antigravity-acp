@@ -1222,3 +1222,29 @@ def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
     finally:
         plugin_config.reset_cache()
         reset_hermes_home_override(token)
+
+
+def test_cache_ratio_projection_normalizes_inclusively_without_double_count():
+    """Issue #222 seam pin against Core normalization (read-only shape check, no spawn):
+    the projected cache bucket rides INCLUSIVE of the anchor prompt side — the canonical
+    prompt property stays exactly at the anchor (no double-count), buckets sum back to
+    it, and the gate-absent variant keeps buckets zero (today's behaviour byte-for-byte)."""
+    from types import SimpleNamespace
+
+    from agent.usage_pricing import normalize_usage
+
+    shaped = SimpleNamespace(
+        prompt_tokens=11_000, completion_tokens=800, total_tokens=11_800,
+        estimated=True, prompt_tokens_source="usage_update_occupancy",
+        prompt_tokens_details=SimpleNamespace(cached_tokens=7_417),
+    )
+    cu = normalize_usage(shaped, provider="antigravity-acp", api_mode=None)
+    assert cu.cache_read_tokens == 7_417
+    assert cu.prompt_tokens == 11_000  # inclusive property stays at the anchor
+    assert cu.input_tokens + cu.cache_read_tokens + cu.cache_write_tokens == 11_000
+
+    absent = SimpleNamespace(
+        prompt_tokens=11_000, completion_tokens=800, total_tokens=11_800, estimated=True)
+    cu2 = normalize_usage(absent, provider="antigravity-acp", api_mode=None)
+    assert cu2.cache_read_tokens == 0
+    assert cu2.prompt_tokens == 11_000

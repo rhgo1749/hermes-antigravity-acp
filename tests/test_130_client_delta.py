@@ -395,6 +395,16 @@ def test_prompt_result_usage_is_never_exposed(monkeypatch, tmp_path, stream, mod
     # Estimate scale only: the prompt-result breakdown (any shape) never
     # seeds the occupancy anchor channel.
     assert usage.total_tokens < 10_000
+    if mode == "prompt-result-usage":
+        # Issue #222 bounded projection beside the anchored frame (used=800):
+        # r = 30/(100+30) -> projected = round(800 * 30 / 130) = 185, capped at
+        # the anchor; cache-bucket channel only, prompt side untouched.
+        assert usage.prompt_tokens_details.cached_tokens == 185
+        assert usage.cache_tokens_source == "session_prompt_ratio_projection"
+    else:
+        # No occupancy frame in this mode: the projection requires a gated
+        # anchor and stays absent (today's shape).
+        assert not hasattr(usage, "prompt_tokens_details")
     telemetry = reply.antigravity_usage_telemetry
     assert all(value is None for value in telemetry["request_usage"].values())
     # Removal pin (issue #102): the breakdown parser that used to map these
