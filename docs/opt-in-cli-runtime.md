@@ -183,6 +183,15 @@ an isolated probe measured 3/3 turns completing through the bridge with zero nat
 fail-closed gate (`PermissionGate` foreign tripwire → retiring session) deliberately stays as the backstop:
 the guidance lowers occurrence, it does not absorb frames or relax any invariant.
 
+An exhausted account quota arrives as stop reason ``refusal`` whose whole text is the vendor digest
+("Usage Limit Reached…"). Issue #201: both engines now consult ONE strict-anchor classifier
+(``parked/vendor_digest.py`` — whitespace-normalized prefix match; a mid-text mention never classifies) before
+the finish-reason mapping. The Parked-MCP engine raises the quota wall as ``RateLimited`` through the existing
+failure path, so bounded ``max_failovers`` and mux lane failover engage instead of reporting a content-policy
+``content_filter``; a refusal arriving after tool handoffs in the same turn keeps the old shape (no automatic
+in-turn replay — #81-class invariant), and every other refusal maps unchanged. The Replay engine's classification
+is untouched — it shares the same signature module through its historical seam names.
+
 ## Canary gates before any default-pin decision (all NOT RUN)
 
 These require an authenticated session and human browser logins; they are the

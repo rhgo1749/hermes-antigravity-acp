@@ -149,6 +149,8 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/usage_contract.py",
         # Durable per-session usage writer shared by BOTH engines (issue #124).
         "parked/usage_store.py",
+        # Vendor failure-digest classifier shared by BOTH engines (issue #201).
+        "parked/vendor_digest.py",
         # Replay-engine submodules (issue #164).
         "replay/__init__.py",
         "replay/acp_transport.py",

@@ -48,6 +48,11 @@ from ..hermes_compat import (
 )
 from ..native_limit_state import native_limit_registry
 from ..parked.usage_contract import nonnegative_usage_number, usage_update_valid
+from ..parked.vendor_digest import (
+    VENDOR_CONNECTION_PREFIX as _VENDOR_CONNECTION_PREFIX,  # noqa: F401 — re-exported by the root client seam (:132)
+    VENDOR_QUOTA_SIGNATURE as _VENDOR_QUOTA_SIGNATURE,      # noqa: F401 — re-exported by the root client seam (:134); issue #201 one source of truth
+    vendor_turn_digest as _vendor_turn_digest,              # historical seam name kept for the same re-exports
+)
 from ..process_teardown import (
     proc_dead_unreaped,
     proc_exit_status_unreaped,
@@ -154,25 +159,10 @@ def _is_inband_digest_error(exc: BaseException) -> bool:
     return bool(_INBAND_DIGEST_RE.search(str(exc)))
 
 
-# 1.2.1 renders some provider failures as an assistant-message digest followed
-# by a successful prompt response (contract doc D3).  Anchored at the very
-# start of the turn text, these signatures are vendor digests, not answers.
-_VENDOR_QUOTA_SIGNATURE = (
-    "Usage Limit Reached\n\n"
-    "You have reached your current quota for this period."
-)
-_VENDOR_CONNECTION_PREFIX = (
-    "Agent connection was lost and could not be re-established:"
-)
-
-
-def _vendor_turn_digest(answer: str) -> str | None:
-    """Classify a turn whose entire text is a vendor failure digest."""
-    if answer.startswith(_VENDOR_QUOTA_SIGNATURE):
-        return "quota"
-    if answer.startswith(_VENDOR_CONNECTION_PREFIX):
-        return "connection-lost"
-    return None
+# Issue #201: the vendor quota/connection signatures and their strict-anchor digest
+# classifier now live in parked/vendor_digest.py — ONE source of truth shared by both
+# engines (imported above under these historical private names; the root client
+# re-exports them for monkeypatch seams).  The replay call site below is unchanged.
 
 
 def _resolve_home_dir() -> str:

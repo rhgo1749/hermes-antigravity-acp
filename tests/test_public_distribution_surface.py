@@ -67,6 +67,8 @@ CANONICAL_PROVIDER_FILES = {
     "parked/usage_contract.py",
     # Durable per-session usage writer shared by BOTH engines (issue #124).
     "parked/usage_store.py",
+    # Vendor failure-digest classifier shared by BOTH engines (issue #201).
+    "parked/vendor_digest.py",
     # Replay-engine submodules (issue #164).
     "replay/__init__.py",
     "replay/acp_transport.py",
@@ -120,7 +122,7 @@ def _personal_ops_tokens():
 def test_canonical_fileset_witness_matches_deployer_contract() -> None:
     deploy = _deploy()
     assert set(deploy.REQUIRED) == CANONICAL_PROVIDER_FILES
-    assert len(deploy.REQUIRED) == 32  # + account-quota hook owner shared by both profiles (#220)
+    assert len(deploy.REQUIRED) == 33  # + account-quota hook owner shared by both profiles (#220) + vendor quota digest owner (#201)
 
 
 _PROVIDER_PREFIX = "hermes-plugin/antigravity-acp/"

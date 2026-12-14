@@ -103,6 +103,8 @@ REQUIRED = (
     # Durable per-session usage totals + drop counters shared by BOTH engines
     # (issue #124: the parked engine had no durable usage writer).
     "parked/usage_store.py",
+    # Vendor failure-digest classifier shared by BOTH engines (issue #201).
+    "parked/vendor_digest.py",
     # Replay-engine submodules (issue #164).
     "replay/__init__.py",
     "replay/acp_transport.py",
