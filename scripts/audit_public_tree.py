@@ -143,6 +143,8 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/permission.py",
         "parked/plugin_config.py",
         "parked/session.py",
+        # Account-quota hook owner shared by BOTH engine profiles (issue #220).
+        "parked/account_usage_fetch.py",
         # Turn-usage validity contract shared by BOTH engines (issue #87 drift).
         "parked/usage_contract.py",
         # Durable per-session usage writer shared by BOTH engines (issue #124).

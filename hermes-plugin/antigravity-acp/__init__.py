@@ -198,6 +198,17 @@ class AntigravityACPProfile(ProviderProfile):
                 True,
             )
 
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None) -> Any:
+        """Issue #220 quota hook — same owner module as the Parked profile (single gate)."""
+        from .parked.account_usage_fetch import plugin_usage_snapshot
+
+        return plugin_usage_snapshot(
+            getattr(self, "_declared_launch_env", None) or _STORED_LAUNCH_ENV, provider_slug=self.name)
+
+    def account_usage_policy(self) -> dict[str, str] | None:
+        """On-demand reads only — never background polling that spawns the vendor CLI."""
+        return {"fetch_mode": "on_demand", "display_mode": "low_only"}
+
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityACPClient
         from .parked._plugin_entry import (

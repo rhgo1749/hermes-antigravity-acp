@@ -53,6 +53,8 @@ CANONICAL_PROVIDER_FILES = {
     "parked/_hermes_seam.py",
     "parked/_plugin_entry.py",
     "parked/_upstream.py",
+    # Account-quota hook owner shared by BOTH engine profiles (issue #220).
+    "parked/account_usage_fetch.py",
     "parked/acp_connection.py",
     "parked/client.py",
     "parked/conversation.py",
@@ -118,7 +120,7 @@ def _personal_ops_tokens():
 def test_canonical_fileset_witness_matches_deployer_contract() -> None:
     deploy = _deploy()
     assert set(deploy.REQUIRED) == CANONICAL_PROVIDER_FILES
-    assert len(deploy.REQUIRED) == 31
+    assert len(deploy.REQUIRED) == 32  # + account-quota hook owner shared by both profiles (#220)
 
 
 _PROVIDER_PREFIX = "hermes-plugin/antigravity-acp/"

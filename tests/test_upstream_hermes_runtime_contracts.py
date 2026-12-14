@@ -1248,3 +1248,86 @@ def test_cache_ratio_projection_normalizes_inclusively_without_double_count():
     cu2 = normalize_usage(absent, provider="antigravity-acp", api_mode=None)
     assert cu2.cache_read_tokens == 0
     assert cu2.prompt_tokens == 11_000
+
+
+def test_account_usage_hook_assembles_core_types_and_policy(monkeypatch, tmp_path):
+    """Issue #220 seam pin against installed Core: the prepared lane payload assembles into
+    typed snapshots through the real account-usage types (available property, window scope),
+    renders without raising on the shared line renderer, and the declared policy normalizes
+    to on-demand reads. Synthetic fixture only — no vendor CLI, no credentials."""
+    import importlib.util as _ilu
+    import json as _json
+    import sys as _sys
+    from pathlib import Path as _Path
+    from types import SimpleNamespace as _NS
+
+    module_path = (_Path(__file__).resolve().parents[1] / "hermes-plugin" / "antigravity-acp"
+                   / "parked" / "account_usage_fetch.py")
+    spec = _ilu.spec_from_file_location("_aaf220_seam", module_path)
+    assert spec and spec.loader
+    mod = _ilu.module_from_spec(spec)
+    _sys.modules["_aaf220_seam"] = mod
+    spec.loader.exec_module(mod)
+
+    root = tmp_path / "install"
+    ver = root / "1.5.29"
+    ver.mkdir(parents=True)
+    cli = ver / "antigravity"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o755)
+    par = ver / "pinned-launcher"
+    par.write_text("x")
+    home = tmp_path / "lane-home"
+    home.mkdir()
+    reg = tmp_path / "acp-accounts.json"
+    reg.write_text(_json.dumps({"strategy": "lru", "accounts": [
+        {"home": str(home), "label": "seam-lane", "priority": 0}]}))
+
+    envelope = _json.dumps({
+        "status": "SUCCESS", "conversation_id": "", "response": "legacy\trow\n",
+        "usage": {"input_tokens": 0}, "duration_seconds": 0, "num_turns": 0,
+        "command": {"name": "usage", "data": {
+            "description": "group semantics",
+            "groups": [{"name": "Gemini Models", "description": "Models within this group: X",
+                        # Fixture hygiene: synthetic window ids here; the measured 1.5.29 payload
+                        # used quota window ids gemini-weekly / gemini-5h (windows, not catalog models).
+                        "buckets": [
+                            {"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
+                             "remaining_fraction": 0.5, "reset_time": "2026-12-20T02:12:56Z",
+                             "description": "refresh phrase"},
+                            {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
+                             "remaining_fraction": 0.75, "reset_time": "2026-12-14T14:09:59Z",
+                             "description": "refresh phrase"}]}]}}})
+
+    monkeypatch.setattr(mod, "_spawn_usage",
+                        lambda cli_arg, env, cwd, timeout: _NS(returncode=0, stdout=envelope, stderr=""))
+    mod.clear_usage_cache()
+    declared = {"ACP_MUX_RUNTIME": "cli", "ACP_MUX_PAR": str(par), "ACP_MUX_ACCOUNTS": str(reg)}
+    snap = mod.plugin_usage_snapshot(declared)
+
+    # Era branch: the upstream-compat lanes run against cores older than the installed one.
+    # The v0.21.6 floor and the stable baseline both carry AccountUsageWindow/Snapshot and
+    # render_account_usage_lines but NOT normalize_account_usage_policy; a core without the
+    # account-usage module at all must exercise the guarded ImportError contract instead.
+    try:
+        import agent.account_usage as au
+    except ImportError:
+        au = None
+    if au is None or not (hasattr(au, "AccountUsageWindow") and hasattr(au, "AccountUsageSnapshot")):
+        assert snap is None  # below the module: the hook fails open, the plugin loads unchanged
+        return
+
+    assert snap is not None
+    assert snap.available is True
+    assert all(isinstance(w, au.AccountUsageWindow) for w in snap.windows)
+    assert len(snap.windows) == 2
+    assert snap.identity is None
+    assert snap.provider and snap.source
+    raw = snap.raw or {}
+    assert set(raw.get("lanes", {})) == {"seam-lane"}
+    if hasattr(au, "render_account_usage_lines"):
+        lines = au.render_account_usage_lines(snap, markdown=True)
+        assert isinstance(lines, list)  # renders without raising; row selection follows the declared policy
+    if hasattr(au, "normalize_account_usage_policy"):
+        policy = au.normalize_account_usage_policy({"fetch_mode": "on_demand", "display_mode": "low_only"})
+        assert policy["fetch_mode"] == "on_demand" and policy["display_mode"] == "low_only"

@@ -146,6 +146,20 @@ class AntigravityAcpMcpProfile(ProviderProfile):
     # register_parked_profiles, empty for directly constructed profiles.
     _declared_launch_env: Mapping[str, str] = {}
 
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None) -> Any:
+        """Issue #220 quota hook: the bundled unified CLI lane queries behind the declared pins.
+
+        Active-backend gate lives in the owner module (standalone runtime → None with zero
+        subprocesses); dispatch runs under Core's shared plugin deadline and fails open there.
+        """
+        from .account_usage_fetch import plugin_usage_snapshot
+
+        return plugin_usage_snapshot(self._declared_launch_env, provider_slug=self.name)
+
+    def account_usage_policy(self) -> dict[str, str] | None:
+        """On-demand reads only — never background polling that spawns the vendor CLI."""
+        return {"fetch_mode": "on_demand", "display_mode": "low_only"}
+
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityAcpMcpClient
 
