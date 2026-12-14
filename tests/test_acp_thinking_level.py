@@ -55,7 +55,14 @@ def _client_module():
     return sys.modules["antigravity_acp_thinking_e2e.client"]
 
 
-def _write_fake_server(tmp_path: Path, *, thinking_options: list[str] | None) -> tuple[Path, Path]:
+def _write_fake_server(
+    tmp_path: Path,
+    *,
+    thinking_options: list[str] | None,
+    model_values: tuple[str, ...] = ("fake-model-b",),
+    set_response_config_options: list[dict] | None = None,
+    reject_set_values: list[str] | None = None,
+) -> tuple[Path, Path]:
     script = tmp_path / "fake_acp_server.py"
     log_path = tmp_path / "fake_acp_log.jsonl"
     options = [{"value": value} for value in (thinking_options or [])]
@@ -67,6 +74,9 @@ def _write_fake_server(tmp_path: Path, *, thinking_options: list[str] | None) ->
     } if thinking_options is not None else None
     script.write_text(
         f"THINKING_OPTION = {thinking_option!r}\n"
+        + f"MODEL_VALUES = {tuple(model_values)!r}\n"
+        + f"SET_RESPONSE_OPTIONS = {set_response_config_options!r}\n"
+        + f"REJECT_THOUGHT_VALUES = {[str(v) for v in (reject_set_values or [])]!r}\n"
         + r'''
 import json
 import os
@@ -93,8 +103,8 @@ for line in sys.stdin:
         config_options = [{
             "id": "model",
             "category": "model",
-            "currentValue": "fake-model-b",
-            "options": [{"value": "fake-model-b"}],
+            "currentValue": MODEL_VALUES[0],
+            "options": [{"value": v} for v in MODEL_VALUES],
         }]
         if THINKING_OPTION is not None:
             config_options.append(THINKING_OPTION)
@@ -103,7 +113,21 @@ for line in sys.stdin:
             "configOptions": config_options,
         }})
     elif method in ("session/set_config_option", "session/set_model"):
-        emit({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        # Issue #228 shapes: a value-scoped refusal of the thought level, and refreshed options riding
+        # along in the set response (the live probe showed both on real orchestrator switches).
+        err = None
+        if (REJECT_THOUGHT_VALUES and method == "session/set_config_option"
+                and str(params.get("configId")) == "thinking_level"
+                and str(params.get("value")) in REJECT_THOUGHT_VALUES):
+            err = {"code": -32602,
+                   "message": f'Thinking level "{params.get("value")}" is not offered for model "fake-model-b"'}
+        if err is not None:
+            emit({"jsonrpc": "2.0", "id": msg["id"], "error": err})
+        else:
+            result = {}
+            if SET_RESPONSE_OPTIONS is not None:
+                result["configOptions"] = SET_RESPONSE_OPTIONS
+            emit({"jsonrpc": "2.0", "id": msg["id"], "result": result})
     elif method == "session/prompt":
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "session-1",
@@ -231,3 +255,61 @@ def test_no_signal_sends_nothing(tmp_path, monkeypatch) -> None:
         if r["method"] == "session/set_config_option"
         and r["params"].get("configId") == "thinking_level"
     ]
+
+
+# --- issue #228: switch-surface staleness parity -------------------------------------------
+
+def test_thought_refusal_after_send_keeps_server_default(tmp_path, monkeypatch, caplog) -> None:
+    """A server refusing a thought level its own creation surface listed must not kill the turn —
+    pins the replay engine's existing fail-open on the new clamp source (warning + default)."""
+    script, log_path = _write_fake_server(
+        tmp_path, thinking_options=["low", "medium", "high"], reject_set_values=["medium"]
+    )
+    client = _load_client(
+        monkeypatch, command=sys.executable, args=[str(script), str(log_path)], cwd=str(tmp_path)
+    )
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL", raising=False)
+    with caplog.at_level(logging.WARNING):
+        completion = _complete(client, reasoning_effort="medium")
+    assert completion.choices[0].message.content == "OK"
+    rows = _logged_methods(log_path)
+    sets = [
+        r for r in rows
+        if r["method"] == "session/set_config_option" and r["params"].get("configId") == "thinking_level"
+    ]
+    assert [x["params"]["value"] for x in sets] == ["medium"]   # attempted despite the surface
+    assert "continuing with the session default" in caplog.text
+
+
+def test_refreshed_selection_options_skip_the_stale_thought_send(tmp_path, monkeypatch) -> None:
+    """The accepted model-selection response carries refreshed options WITHOUT thought_level (the live
+    probe shape): the stale creation-time level must never be force-sent for the newly selected model."""
+    refreshed = [{"id": "model", "category": "model", "currentValue": "fake-model-c",
+                  "options": [{"value": "fake-model-b"}, {"value": "fake-model-c"}]}]
+    script, log_path = _write_fake_server(
+        tmp_path, thinking_options=["low", "medium", "high"],
+        model_values=("fake-model-b", "fake-model-c"),
+        set_response_config_options=refreshed,
+    )
+    client = _load_client(
+        monkeypatch, command=sys.executable, args=[str(script), str(log_path)], cwd=str(tmp_path)
+    )
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL", raising=False)
+    completion = client.chat.completions.create(   # model override: _complete pins fake-model-b
+        model="fake-model-c",
+        messages=[{"role": "user", "content": "hi"}],
+        timeout=30,
+        reasoning_effort="medium",
+    )
+    assert completion.choices[0].message.content == "OK"
+    rows = _logged_methods(log_path)
+    thought_sets = [
+        r for r in rows
+        if r["method"] == "session/set_config_option" and r["params"].get("configId") == "thinking_level"
+    ]
+    assert not thought_sets                                     # omitted — never sent stale-medium
+    model_sets = [
+        r for r in rows
+        if r["method"] == "session/set_config_option" and r["params"].get("value") == "fake-model-c"
+    ]
+    assert len(model_sets) == 1                                 # the switch itself happened

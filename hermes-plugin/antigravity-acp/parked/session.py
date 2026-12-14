@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import plugin_config as _plugin_config
-from .acp_connection import AcpConnection, AcpError
+from .acp_connection import AcpConnection, AcpError, AcpRpcError
 from .permission import PermissionGate
 
 logger = logging.getLogger(__name__)
@@ -351,8 +351,9 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
         _set_model(conn, session_id, new_result, model)
         return model
     picked = _composite(model, thinking, legacy, str(models.get("currentModelId") or "")) if model else ""
+    settled: Any = None
     if picked:
-        _set_model(conn, session_id, new_result, picked)
+        settled = _set_model(conn, session_id, new_result, picked)
     if not thinking or picked.rpartition("-")[2] == thinking:
         return picked  # the composite id carries the requested level itself
     # Issue #191: the thought_level options were authored at session/new for the DEFAULT model and go stale
@@ -361,35 +362,57 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
     # that offers high back down to medium). _composite already clamped the picked suffix against the
     # family, so clamp against the family's real offered levels instead of the stale surface; singletons
     # and non-group ids keep the surface-only clamp.
+    # Issue #228: the set response may carry refreshed model-scoped configOptions (probed live: switching
+    # to an orchestrator entry answers with model+mode groups and NO thought_level at all). When present
+    # they are authoritative — a missing thought_level option means the selected model offers no override,
+    # so the clamp OMITS it instead of force-sending the stale creation-time value. The family derivation
+    # above stays the fallback source for servers that refresh nothing.
+    fresh = settled.get("configOptions") if isinstance(settled, dict) else None
+    use_fresh = isinstance(fresh, list) and bool(fresh)
+    options_source = fresh if use_fresh else (new_result.get("configOptions") or [])
     group = effort_groups(legacy).get(picked.rpartition("-")[0])
     family = {i.rpartition("-")[2] for i in group} if group and picked in group else None
-    for option in new_result.get("configOptions") or []:
+    for option in options_source:
         if isinstance(option, dict) and option.get("category") == "thought_level":
             offered = [str(o.get("value")) for o in option.get("options") or [] if isinstance(o, dict)]
-            if family is not None:
+            if family is not None and not use_fresh:
                 offered = [lvl for lvl in THINKING_LEVELS if lvl in family]
             value = _nearest(thinking, offered)
             if value:
-                conn.request("session/set_config_option",
-                             {"sessionId": session_id, "configId": option.get("id") or "thinking_level",
-                              "value": value}, timeout=30.0)
+                try:
+                    conn.request("session/set_config_option",
+                                 {"sessionId": session_id, "configId": option.get("id") or "thinking_level",
+                                  "value": value}, timeout=30.0)
+                except AcpRpcError as exc:
+                    # Issue #228 fail-open: the refusal is scoped to this override — skip it and let the
+                    # model default stand instead of failing the whole turn. Model-selection refusals are
+                    # raised by _set_model above and keep propagating unchanged (#180 degrade contract).
+                    if exc.code == -32602 or str(exc.code) == "-32602":
+                        logger.warning("acp-mcp: thought_level %r refused after model selection (%s); "
+                                       "continuing with the model default", value, str(exc)[:160])
+                    else:
+                        raise
             return picked
     return picked
 
 
-def _set_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any], model: str) -> None:
-    """set_config_option on the ``model`` option when it offers ``model``, else set_model."""
+def _set_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any], model: str) -> Any:
+    """set_config_option on the ``model`` option when it offers ``model``, else set_model.
+
+    Returns whatever the set RPC answered — a refreshed model-scoped ``configOptions`` list may ride
+    along (issue #228); callers use it to re-clamp thought levels against the selected model's surface.
+    RPC errors propagate unchanged.
+    """
     for option in new_result.get("configOptions") or []:
         if not isinstance(option, dict) or "model" not in (option.get("category"), option.get("id")):
             continue
         if model in [o.get("value") for o in option.get("options") or [] if isinstance(o, dict)]:
-            conn.request(
+            return conn.request(
                 "session/set_config_option",
                 {"sessionId": session_id, "configId": option.get("id") or "model", "value": model},
                 timeout=30.0,
             )
-            return
-    conn.request("session/set_model", {"sessionId": session_id, "modelId": model}, timeout=30.0)
+    return conn.request("session/set_model", {"sessionId": session_id, "modelId": model}, timeout=30.0)
 
 
 def switch_model(conn: AcpConnection, session: AcpSession, model: str, thinking: str | None) -> str:

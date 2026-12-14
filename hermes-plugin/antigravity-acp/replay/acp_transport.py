@@ -2868,6 +2868,7 @@ def run_prompt_once(
             if current_model
             else "session_default_unreported"
         )
+        selection_result: Any = None  # issue #228: accepted model-selection response (may carry refreshed options)
         if requested_model and requested_model != "antigravity-acp":
             if resumed:
                 offered_models = _session_model_ids(session)
@@ -2943,7 +2944,7 @@ def run_prompt_once(
                     )
                 else:
                     try:
-                        request(*selection)
+                        selection_result = request(*selection)  # issue #228: refreshed options may ride along
                     except RuntimeError as exc:
                         model_selection_outcome = "selection_failed_session_default"
                         if not current_model:
@@ -2972,9 +2973,16 @@ def run_prompt_once(
             model_selection_outcome,
         )
         if thinking_level and not resumed:
-            thinking_option = _thinking_level_config_option(session)
+            # Issue #228 parity: the accepted model-selection response may carry refreshed model-scoped
+            # configOptions; when present they are authoritative for the thought-level clamp, so a level
+            # the selected model does not offer is never force-sent from the stale creation-time surface.
+            option_view = session
+            _fresh_opts = selection_result.get("configOptions") if isinstance(selection_result, dict) else None
+            if isinstance(_fresh_opts, list) and _fresh_opts:
+                option_view = {**session, "configOptions": _fresh_opts}
+            thinking_option = _thinking_level_config_option(option_view)
             if thinking_option is not None:
-                selection = _thinking_level_selection(session, thinking_level)
+                selection = _thinking_level_selection(option_view, thinking_level)
                 if selection is None:
                     logger.warning(
                         "Antigravity ACP does not offer thinking level %r (source %s); "

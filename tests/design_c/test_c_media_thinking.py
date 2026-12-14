@@ -1,12 +1,13 @@
 """Images (ACP image blocks, MCP image content) and thinking level (reasoning_effort -> agy) end to end."""
 
 import json
+import logging
 import os
 import sys
 
 import pytest
 
-from antigravity_acp_mcp.acp_connection import AcpConnection
+from antigravity_acp_mcp.acp_connection import AcpConnection, AcpRpcError
 from antigravity_acp_mcp.client import thinking_level
 from antigravity_acp_mcp.conversation import MAX_PROMPT_IMAGES, degenerate, render_delta, render_replay
 from antigravity_acp_mcp.matcher import classify, explain_mismatch, view_after
@@ -878,3 +879,73 @@ def test_replay_budget_caps_long_prose_only_when_still_over_budget():
     for u in range(10):
         assert f"LONG-{u:02d}-HEAD" in full_text
         assert f"LONG-{u:02d}-TAIL" in full_text
+
+
+# ------------------------------------------------------ issue #228 switch-surface clamp
+
+MODEL_OPT_Z = {"id": "model", "category": "model", "currentValue": "fake-model-b",
+               "options": [{"value": "fake-model-b"}, {"value": "fake-model-z"}]}
+STALE_THOUGHT = {"id": "thinking_level", "category": "thought_level", "currentValue": "high",
+                 "options": [{"value": v} for v in ("low", "medium", "high", "xhigh")]}
+
+
+def test_refreshed_switch_surface_without_thought_omits_the_override(connect, monkeypatch):
+    # Issue #228 (live probe shape): the model-set response carries refreshed configOptions scoped to
+    # the selected model — model groups and NO thought_level. The clamp must OMIT the override instead
+    # of force-sending the stale creation-time level (-32602 "not offered for model ...").
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    refreshed = [{"id": "model", "category": "model", "currentValue": "fake-model-z",
+                  "options": [{"value": "fake-model-z"}]}]
+    conn = connect({"legacy_models": ["fake-model-z"], "config_options": [MODEL_OPT_Z, STALE_THOUGHT],
+                    "set_response_config_options": refreshed})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                          model="fake-model-z", thinking="medium")
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_config_option", "fake-model-z")]   # no thought send at all
+    assert session.effective_model == "fake-model-z"
+
+
+def test_refreshed_narrow_thought_surface_reclamps(connect, monkeypatch):
+    # Refreshed options WITH a narrow thought_level group are authoritative: the requested level is
+    # re-clamped to the nearest offered value (ties go lower), never passed through from stale.
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    refreshed = [MODEL_OPT_Z, {"id": "thinking_level", "category": "thought_level",
+                               "options": [{"value": "low"}, {"value": "high"}]}]
+    conn = connect({"legacy_models": ["fake-model-z"], "config_options": [MODEL_OPT_Z, STALE_THOUGHT],
+                    "set_response_config_options": refreshed})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                          model="fake-model-z", thinking="medium")
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_config_option", "fake-model-z"),
+                   ("session/set_config_option", "low")]            # re-clamped to offered values
+    assert session.effective_model == "fake-model-z"
+
+
+def test_thought_override_refusal_fails_open(connect, monkeypatch, caplog):
+    # A server that refreshes nothing and then REFUSES the thought-level send (-32602) must not fail
+    # the turn: only that override is skipped (warning logged), the model selection stands.
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    conn = connect({"legacy_models": ["fake-model-z"], "config_options": [MODEL_OPT_Z, STALE_THOUGHT],
+                    "reject_config_values": {"thinking_level": ["medium"]},
+                    "reject_message": 'Thinking level "medium" is not offered for model "Fake Zed"'})
+    with caplog.at_level(logging.WARNING):
+        session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                              model="fake-model-z", thinking="medium")
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_config_option", "fake-model-z"),
+                   ("session/set_config_option", "medium")]         # attempted, refused, skipped
+    assert session.effective_model == "fake-model-z"
+    assert "refused after model selection" in caplog.text
+
+
+def test_model_routing_refusal_still_propagates(connect, monkeypatch):
+    # No-regression pin for the fail-open scope: a -32602 refusal of the MODEL routing itself keeps
+    # propagating unchanged (the caller's degrade-to-replay contract stays authoritative).
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    conn = connect({"legacy_models": ["fake-model-z"], "config_options": [MODEL_OPT_Z, STALE_THOUGHT],
+                    "reject_config_values": {"model": ["fake-model-z"]},
+                    "reject_message": "Unknown model ID: fake-model-z"})
+    with pytest.raises(AcpRpcError) as ei:
+        new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                    model="fake-model-z", thinking="medium")
+    assert "Unknown model ID" in str(ei.value) and ei.value.code == -32602

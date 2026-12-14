@@ -102,9 +102,21 @@ while True:
     elif method == "x/error":
         emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "boom"}})
     elif method in ("session/set_model", "session/set_config_option"):
-        if B.get("switch_rpc_error") is not None:
-            emit({"jsonrpc": "2.0", "id": rid, "error": B["switch_rpc_error"]})
+        # Issue #228 shapes: value-scoped refusals (e.g. a thought level the selected model does not
+        # offer → -32602) and refreshed model-scoped configOptions riding along in the set response.
+        err = B.get("switch_rpc_error")
+        rejects = B.get("reject_config_values") or {}
+        if err is None:
+            cid_key = "model" if method == "session/set_model" else str(params.get("configId") or "")
+            want = str(params.get("modelId") or "" if method == "session/set_model" else params.get("value") or "")
+            if want and cid_key in rejects and want in [str(v) for v in (rejects.get(cid_key) or [])]:
+                err = {"code": -32602, "message": str(B.get("reject_message") or f"{want} is not offered")}
+        if err is not None:
+            emit({"jsonrpc": "2.0", "id": rid, "error": err})
         else:
-            emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+            set_result: dict = {}
+            if B.get("set_response_config_options") is not None:
+                set_result["configOptions"] = B["set_response_config_options"]
+            emit({"jsonrpc": "2.0", "id": rid, "result": set_result})
     elif rid is not None:
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
