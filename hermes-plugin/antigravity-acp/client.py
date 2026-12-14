@@ -64,11 +64,14 @@ from .parked import plugin_config as _plugin_config
 # carries the contract-built object: adapter-local estimate by default, plus
 # the single gated usage_update occupancy anchor of issue #219 (provenance-
 # marked; estimated=True unchanged).  Server-reported session/prompt readings
-# never enter it.  The contract owns frame validity, the local token estimator,
-# the occupancy gates, and the usage builder (docs/acp-usage-telemetry.md).
+# never enter it except the bounded cache-hit ratio projection of issue #222
+# (cache-bucket channel only, same single-owner gates).  The contract owns
+# frame validity, the local token estimator, the occupancy gates, and the
+# usage builder (docs/acp-usage-telemetry.md).
 from .parked.usage_contract import (
     PROMPT_SOURCE_LOCAL_ESTIMATE,
     PROMPT_SOURCE_USAGE_UPDATE,
+    cache_ratio_tokens,
     estimate_tokens,
     estimated_completion_usage,
     image_estimate_tokens,
@@ -1684,6 +1687,13 @@ class AntigravityACPClient:
                 occupancy_anchor_tokens(_occ_capture.get("used"), _occ_capture.get("size"))
                 if isinstance(_occ_capture, dict) else None
             )
+            # Issue #222: the bounded cache-hit ratio projection rides beside the gated anchor —
+            # same single-owner gate as the Parked engine; no anchor means no projection.
+            _pru = session_result.get("prompt_result_usage")
+            cache_projection = (
+                cache_ratio_tokens(occ_anchor, _pru.get("inputTokens"), _pru.get("cachedReadTokens"))
+                if occ_anchor is not None and isinstance(_pru, dict) else None
+            )
             usage_prompt_est = occ_anchor if occ_anchor is not None else occupancy_est
             completion = SimpleNamespace(
                 antigravity_native_activity=native_activity,
@@ -1705,6 +1715,7 @@ class AntigravityACPClient:
                     usage_prompt_est, usage_output_est, usage_reasoning_est,
                     prompt_source=(PROMPT_SOURCE_USAGE_UPDATE if occ_anchor is not None
                                    else PROMPT_SOURCE_LOCAL_ESTIMATE),
+                    cache_read_projection=cache_projection,
                 ),
                 model=session_result.get("effective_model") or model or "antigravity-acp",
             )

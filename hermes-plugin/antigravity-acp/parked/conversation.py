@@ -58,6 +58,7 @@ from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
     PROMPT_SOURCE_LOCAL_ESTIMATE,
     PROMPT_SOURCE_USAGE_UPDATE,
+    cache_ratio_tokens,
     estimate_tokens,
     estimated_completion_usage,
     image_estimate_tokens,
@@ -1484,6 +1485,10 @@ class Conversation:
         self.occupancy: dict[str, int | float] | None = None  # usage_update used/size: occupancy reading, never billing
         self.frame_usage: dict[str, int] | None = None  # usage_update token fields: telemetry only
         self._occupancy_anchor: int | None = None  # issue #219: last gated usage_update anchor for completion.usage
+        # Issue #222: raw session/prompt result usage dict of this segment's last prompt
+        # (adapter-local telemetry scope). Only its BOUNDED RATIO may reach completion.usage,
+        # through the single-owner gate in parked/usage_contract.py — never the raw sums.
+        self._turn_prompt_usage: dict[str, Any] | None = None
         self.images = _Images()  # image numbering of the current ACP session
         self._seen_sys_msgs: set[str] = set()  # sha256 of large <system-message> blocks already sent in this session
         self.fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)  # unguessable to tool output, stable across replays
@@ -1708,6 +1713,7 @@ class Conversation:
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
                 self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
+                self._turn_prompt_usage = None
             elif decision.kind == "continue":
                 gen = self.gen
                 self._turn_session_id = req_session_id
@@ -2315,6 +2321,7 @@ class Conversation:
         )
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
+        self._turn_prompt_usage = None
         self.last_activity = time.monotonic()
 
         def worker() -> None:
@@ -2560,9 +2567,11 @@ class Conversation:
         provenance-marked), else everything this adapter has sent into the current
         native session plus everything the server has generated in it;
         ``completion_tokens`` = this turn's text + reasoning + handed-out tool
-        calls.  The ``session/prompt`` result breakdown is never consulted here
-        (#102 cutoff stays); without a valid anchor the prompt side falls back to
-        the adapter-local estimate exactly as before #219.
+        calls.  The ``session/prompt`` result breakdown itself is never consulted
+        here (#102 cutoff stays); its bounded cache-hit ratio may fill the
+        cache-bucket channel through :func:`cache_ratio_tokens` when a gated
+        anchor exists (#222).  Without a valid anchor the prompt side falls back
+        to the adapter-local estimate exactly as before #219.
         """
         reasoning_est = estimate_tokens("".join(self.reasoning))
         output_est = estimate_tokens("".join(self.text)) + reasoning_est
@@ -2575,8 +2584,18 @@ class Conversation:
         else:
             prompt_est = self._sent_est + self._gen_output_est
             prompt_source = PROMPT_SOURCE_LOCAL_ESTIMATE
+        # Issue #222: the bounded cache-hit ratio projection rides beside the gated
+        # anchor — it requires a valid anchor (the local-estimate fallback never projects)
+        # and every gate miss leaves the cache bucket absent, exactly as before.
+        cache_projection = None
+        if anchor is not None and isinstance(self._turn_prompt_usage, dict):
+            pru = self._turn_prompt_usage
+            cache_projection = cache_ratio_tokens(
+                anchor, pru.get("inputTokens"), pru.get("cachedReadTokens")
+            )
         usage = estimated_completion_usage(
-            prompt_est, output_est, reasoning_est, prompt_source=prompt_source
+            prompt_est, output_est, reasoning_est, prompt_source=prompt_source,
+            cache_read_projection=cache_projection,
         )
         self._gen_output_est += output_est  # the server keeps this output in context for later turns
         return usage
@@ -2654,6 +2673,13 @@ class Conversation:
                 self._drain_updates(gen)
                 if payload.stop_reason == "cancelled":
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
+                raw_result_usage = (
+                    payload.result.get("usage") if isinstance(getattr(payload, "result", None), dict) else None
+                )
+                if isinstance(raw_result_usage, dict):
+                    # Issue #222: keep the raw consumption dict adapter-local (telemetry scope);
+                    # only its bounded ratio may reach completion.usage, through the single-owner gate.
+                    self._turn_prompt_usage = raw_result_usage
                 with self.lock:
                     if self.gen != gen:
                         continue

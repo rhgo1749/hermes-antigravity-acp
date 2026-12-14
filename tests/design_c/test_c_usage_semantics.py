@@ -106,7 +106,9 @@ def test_s4_shaped_breakdown_never_surfaces(tmp_path):
     """2026-11-26 S4 replay: the hop-sum cache-read (861,529) that the #99
     window cap passed verbatim (it only checked inputTokens=0) must not reach
     Core.  Issue #219 revision: the gated usage_update occupancy anchor DOES
-    surface now (provenance-marked); the result breakdown still never does."""
+    surface now (provenance-marked); the result breakdown still never does.
+    Issue #222 revision: its bounded ratio may ride the cache-bucket channel
+    beside the anchor — capped AT it; the hop-sum values themselves stay out."""
     from antigravity_acp_mcp.client import _completion
     from antigravity_acp_mcp.usage_contract import estimate_tokens, PROMPT_SOURCE_USAGE_UPDATE
     conv, _ = make_conv(tmp_path, [[
@@ -127,6 +129,11 @@ def test_s4_shaped_breakdown_never_surfaces(tmp_path):
         assert u.estimated is True
         assert u.total_tokens == u.prompt_tokens + u.completion_tokens
         assert u.prompt_tokens not in {878_835, 861_529, 1_048_576, 17_000, 306}
+        # Issue #222 bounded projection on this exact shape: inputTokens=0 with a huge
+        # cachedRead gives r == 1.0, so the cache bucket caps AT the anchor — hop-sum
+        # and window values stay out of every channel.
+        assert u.prompt_tokens_details.cached_tokens == 45_000
+        assert u.cache_tokens_source == "session_prompt_ratio_projection"
         # The server's own observation survives only as scoped telemetry.
         assert c.antigravity_usage_observations["used"] == 45_000
         assert c.antigravity_usage_observations["is_billing_usage"] is False

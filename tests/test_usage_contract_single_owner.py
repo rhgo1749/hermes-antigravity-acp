@@ -69,6 +69,9 @@ CONTRACT_NAMES = {
     "last_valid_occupancy",
     "PROMPT_SOURCE_USAGE_UPDATE",
     "PROMPT_SOURCE_LOCAL_ESTIMATE",
+    # Issue #222: the bounded cache-hit ratio projection gate and its marker.
+    "cache_ratio_tokens",
+    "CACHE_SOURCE_RATIO_PROJECTION",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 
