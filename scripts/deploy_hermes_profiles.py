@@ -88,6 +88,8 @@ REQUIRED = (
     "parked/_hermes_seam.py",
     "parked/_plugin_entry.py",
     "parked/_upstream.py",
+    # Account-quota hook owner shared by BOTH engine profiles (issue #220).
+    "parked/account_usage_fetch.py",
     "parked/acp_connection.py",
     "parked/client.py",
     "parked/conversation.py",

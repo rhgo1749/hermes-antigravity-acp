@@ -1,0 +1,403 @@
+"""Provider-profile account-usage hook for the bundled unified CLI quota surface (#220).
+
+ONE owner for both engines' profile hooks (Parked-MCP default + Replay): Core's
+``fetch_account_usage(provider, ...)`` dispatches a registered profile's
+``fetch_account_usage(base_url=..., api_key=...)`` override under its shared plugin
+deadline and fails open on anything this module raises or times out on.  This module
+stays import-clean without Hermes Core (the Design C lane bootstraps ``parked/``
+standalone): the snapshot dataclasses are imported lazily behind an ``ImportError``
+guard, so cores below the account-usage module simply get ``None`` and the plugin
+loads unchanged.
+
+Contract summary (issue #220, measured on unified CLI 1.5.29):
+
+* **Active-backend gate** — the hook runs only in unified-CLI mode: the declared/ambient
+  runtime must not be ``standalone``, and the bundled ``antigravity`` executable must
+  resolve from the versioned install directory beside the pinned PAR (or its own
+  parent).  The standalone 1.5.2 runtime has no such sibling, so it returns ``None``
+  with ZERO subprocesses — byte-for-byte today's behaviour on that lane type.
+* **Env replica** — per lane: parent environment minus every ``ACP_MUX_*`` key plus
+  ``HOME=<lane home>`` and ``GEMINI_HOME=<lane home>/.gemini``, exactly the mux worker
+  spawn contract (the two pins are what make the quota query authenticated; nothing is
+  read or copied from credential files).  Non-mux single unified-CLI environments pass
+  the current environment through unchanged for one ambient query.
+* **Multi-lane parity with the Codex/inventory pattern** — registry lanes are queried
+  in parallel inside one shared wall budget; each lane's buckets become tagged
+  ``AccountUsageWindow`` rows.  Lane labels are sanitized: email-pattern labels are
+  excluded, token-shaped strings replaced by positional tags, collisions suffixed.
+  Partial failure renders successful lanes only (fail-open) with one non-secret cause
+  token per failed lane — never vendor stderr text, which is free text a transport can
+  fill with opaque values.
+* **Budget & cache** — subprocess calls share a ~7 s budget inside Core's 10 s hook
+  deadline; a per-lane-set TTL cache (90 s) keeps repeated surface reads from spawning
+  the vendor CLI again (observed quota drift is minutes-scale, so the window is short).
+* **Raw passthrough** — ``raw`` carries only the non-sensitive ``command.data`` subset
+  of the decoded envelope (groups/buckets/descriptions); envelope identifiers and the
+  legacy display string never ride along.
+
+Full independence from ``completion.usage``: this module reads quota state through its
+own subprocess boundary and touches no engine usage channel (#102/#219/#222 invariant).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Mapping
+
+# Shared wall budget for ALL lane queries — comfortably inside Core's plugin hook
+# deadline (agent/account_usage.py PLUGIN_USAGE_HOOK_DEADLINE_S = 10 s); measured
+# single-query latency on an authenticated lane was 2–3.4 s.
+USAGE_BUDGET_S = 7.0
+# Per-lane-set TTL cache window: observed remaining-fraction drift is minutes-scale,
+# so repeated surface reads must not re-spawn the vendor CLI more often than this.
+USAGE_CACHE_TTL_S = 90.0
+
+PROVIDER_SLUG = "antigravity-acp"
+_USAGE_SOURCE = "unified-cli:usage-json"
+_LANE_TAG_MAX = 24
+_CACHE_CAP = 32
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
+_TOKENISH_RE = re.compile("[A-Za-z0-9_-]{" + str(_LANE_TAG_MAX) + ",}")
+_VERSION_DIR_RE = re.compile(r"^(\d+)\.(\d+)$")
+
+# key -> (monotonic expiry, prepared payload dict).  Keys are internal digests of the
+# resolved lane set; never rendered or logged.
+_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _merged_env(declared_launch_env: Mapping[str, str] | None) -> dict[str, str]:
+    """Declared installer-pin env wins over ambient for the allowlisted mux keys."""
+    merged = dict(os.environ)
+    if declared_launch_env:
+        merged.update({k: str(v) for k, v in declared_launch_env.items()})
+    return merged
+
+
+def resolve_usage_cli(merged: Mapping[str, str]) -> str | None:
+    """The bundled unified-CLI executable beside the pinned PAR's version directory.
+
+    The pin's PAR value anchors a versioned install root (``<root>/<ver>/...``); the
+    quota subcommand lives in the highest-version sibling that owns an executable
+    ``antigravity``.  Returns None when nothing resolves — callers fail closed to no
+    query rather than guessing a binary path.
+    """
+    par = str(merged.get("ACP_MUX_PAR") or "").strip()
+    if not par:
+        return None
+    par_path = Path(par)
+    candidates: list[Path] = []
+    own = par_path.parent / "antigravity"
+    if own.is_file():
+        candidates.append(own)
+    versions_root = par_path.parent.parent
+    if versions_root.is_dir():
+        for sibling in versions_root.iterdir():
+            m = _VERSION_DIR_RE.match(sibling.name)
+            if m and (sibling / "antigravity").is_file():
+                candidates.append(sibling / "antigravity")
+    best: tuple[tuple[int, int], Path] | None = None
+    for cand in candidates:
+        m = _VERSION_DIR_RE.match(cand.parent.name)
+        key = (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+        if best is None or key > best[0]:
+            best = (key, cand)
+    if best is None:
+        return None
+    chosen = str(best[1])
+    return chosen if os.access(chosen, os.X_OK) else None
+
+
+def enumerate_lanes(merged: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Registry lanes (read-only JSON parse; homes existence-checked), registry order.
+
+    Empty list = non-mux ambient mode: the caller queries once with the current
+    environment unchanged instead of pinning per-lane HOME/GEMINI_HOME.
+    """
+    accounts_path = str(merged.get("ACP_MUX_ACCOUNTS") or "").strip()
+    if not accounts_path:
+        return []
+    path = Path(accounts_path)
+    if not path.is_file():
+        return []
+    try:
+        reg = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - a malformed registry degrades to ambient mode
+        return []
+    lanes: list[dict[str, Any]] = []
+    for entry in reg.get("accounts") or []:
+        if not isinstance(entry, dict):
+            continue
+        home = str(entry.get("home") or "").strip()
+        if not home or not Path(home).is_dir():
+            continue
+        lanes.append({"home": home, "label": str(entry.get("label") or "")})
+    return lanes
+
+
+def lane_tag(label: str, index: int, seen: set[str]) -> str:
+    """Non-sensitive display tag for one lane: label when safe, positional otherwise."""
+    text = (label or "").strip()
+    if not text or _EMAIL_RE.search(text) or _TOKENISH_RE.search(text):
+        text = f"lane-{index + 1}"
+    tag = text[:_LANE_TAG_MAX].strip() or f"lane-{index + 1}"
+    base = tag
+    suffix = 2
+    while tag in seen:
+        tag = f"{base}-{suffix}"
+        suffix += 1
+    seen.add(tag)
+    return tag
+
+
+def _child_env(home: str | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Mux spawn-env replica: parent env minus ACP_MUX_* plus the two lane pins."""
+    source = os.environ if base is None else base
+    env = {k: v for k, v in source.items() if not k.startswith("ACP_MUX_")}
+    if home:
+        env["HOME"] = home
+        env["GEMINI_HOME"] = os.path.join(home, ".gemini")
+    return env
+
+
+def _spawn_usage(cli: str, env: Mapping[str, str], cwd: str, timeout: float) -> subprocess.CompletedProcess:
+    """The one seam tests replace; production path runs the vendored quota query."""
+    return subprocess.run(  # noqa: S603 - fixed argv from resolved pins, no shell
+        [cli, "usage", "--json"], capture_output=True, text=True, timeout=timeout, env=dict(env), cwd=cwd,
+    )
+
+
+def _parse_envelope(text: str) -> dict[str, Any] | None:
+    """Non-sensitive ``command.data`` subset of a decoded envelope, or None."""
+    try:
+        payload = json.loads(text)
+    except Exception:  # noqa: BLE001 - unparseable vendor stdout is a cause token only
+        return None
+    if not isinstance(payload, dict) or str(payload.get("status") or "") != "SUCCESS":
+        return None
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    if not isinstance(data, dict):
+        return None
+    groups = data.get("groups")
+    return {"description": str(data.get("description") or ""), "groups": groups if isinstance(groups, list) else []}
+
+
+def _lane_windows(tag: str | None, group_name: str, bucket: Mapping[str, Any]) -> dict[str, Any] | None:
+    """One measured bucket → prepared window dict (assembly types stay core-side)."""
+    fraction = bucket.get("remaining_fraction")
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+        return None
+    used_percent = max(0.0, min(100.0, (1.0 - float(fraction)) * 100.0))
+    name = str(bucket.get("name") or "").strip() or str(bucket.get("id") or "limit")
+    if tag:
+        label = f"{tag} · {name}"
+    elif group_name:
+        label = f"{group_name} · {name}"
+    else:
+        label = name
+    return {
+        "label": label,
+        "used_percent": round(used_percent, 4),
+        "reset_at": _parse_reset(bucket.get("reset_time")),
+        "detail": str(bucket.get("description") or ""),
+        "scope": "model",
+    }
+
+
+def _parse_reset(value: Any):
+    """ISO-8601 with trailing Z → aware UTC datetime; anything else → None."""
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _fetch_lane(
+    cli: str, lane: dict[str, Any] | None, tag: str | None, deadline: float,
+) -> dict[str, Any]:
+    """One lane query inside the shared budget → {tag, cause|None, windows, data}.
+
+    ``cause`` is a non-secret token only (timeout / rc=N / parse / exception class
+    name); vendor stderr text never leaves this function.
+    """
+    outcome: dict[str, Any] = {"tag": tag, "cause": None, "windows": [], "data": None}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        outcome["cause"] = "timeout"
+        return outcome
+    cwd = tempfile.mkdtemp(prefix="acp-usage-220-")
+    try:
+        proc = _spawn_usage(cli, _child_env(str(lane["home"]) if lane else None), cwd, remaining)
+    except subprocess.TimeoutExpired:
+        outcome["cause"] = "timeout"
+        return outcome
+    except Exception as exc:  # noqa: BLE001 - class-name-only cause tokens downstream
+        outcome["cause"] = type(exc).__name__
+        return outcome
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
+    rc = int(getattr(proc, "returncode", -1))
+    if rc != 0:
+        outcome["cause"] = f"rc={rc}"
+        return outcome
+    data = _parse_envelope(str(getattr(proc, "stdout", "") or ""))
+    if data is None:
+        outcome["cause"] = "parse"
+        return outcome
+    for group in data.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        group_name = str(group.get("name") or "").strip()
+        for bucket in group.get("buckets") or []:
+            if isinstance(bucket, dict):
+                window = _lane_windows(tag, group_name, bucket)
+                if window is not None:
+                    outcome["windows"].append(window)
+    outcome["data"] = data
+    return outcome
+
+
+def prepare_usage_payload(
+    declared_launch_env: Mapping[str, str] | None = None, *, provider_slug: str = PROVIDER_SLUG,
+) -> dict[str, Any] | None:
+    """Gate → lanes → parallel fetch → prepared plain-dict payload (no Core types).
+
+    Returns None when the active-backend gate closes, nothing resolves, or no lane
+    parses successfully.  Successful partial failures render the successful lanes
+    only, with one non-secret cause row each in ``details``.
+    """
+    merged = _merged_env(declared_launch_env)
+    runtime = str(merged.get("ACP_MUX_RUNTIME") or "").strip().lower()
+    if runtime == "standalone":
+        return None  # 1.5.2-style lane: zero subprocesses, immediate no-op
+    cli = resolve_usage_cli(merged)
+    if cli is None:
+        return None
+    lanes = enumerate_lanes(merged)
+    multi = bool(lanes)
+    cache_key = hashlib.sha256(json.dumps(
+        [cli, sorted(str(lane["home"]) for lane in lanes) or ["ambient"],
+         str(merged.get("ACP_MUX_ACCOUNTS") or "")],
+        sort_keys=True,
+    ).encode("utf-8", "replace")).hexdigest()[:16]
+    now = time.monotonic()
+    cached = _CACHE.get(cache_key)
+    if cached is not None and cached[0] > now:
+        return dict(cached[1])
+
+    deadline = now + USAGE_BUDGET_S
+    seen_tags: set[str] = set()
+    rows_inputs = lanes if multi else [None]
+    tags = ([lane_tag(str(lane.get("label") or ""), i, seen_tags) for i, lane in enumerate(lanes)]
+            if multi else [None])
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(rows_inputs)))) as pool:
+        futures = [pool.submit(_fetch_lane, cli, row_input, tag, deadline)
+                   for row_input, tag in zip(rows_inputs, tags)]
+        for future in futures:
+            try:
+                results.append(future.result(timeout=max(0.05, deadline - time.monotonic())))
+            except Exception as exc:  # noqa: BLE001 - pool-level failure degrades one row only
+                results.append({"tag": None, "cause": type(exc).__name__, "windows": [], "data": None})
+
+    ok = [r for r in results if r["cause"] is None]
+    if not ok:
+        return None  # every lane failed → the built-in boundary's honest silence
+
+    windows_out: list[dict[str, Any]] = []
+    details_out: list[str] = []
+    lanes_raw: dict[str, Any] = {}
+    for row in results:
+        tag = str(row.get("tag") or "default")
+        if row["cause"] is None:
+            windows_out.extend(row["windows"])
+            if row["data"] is not None and multi:
+                lanes_raw[tag] = row["data"]
+        else:
+            details_out.append(f"{tag}: unavailable ({row['cause']})")
+    for row in ok:
+        desc = str((row.get("data") or {}).get("description") or "").strip()
+        if desc and desc not in details_out:
+            details_out.append(desc)
+
+    prepared: dict[str, Any] = {
+        "provider": provider_slug,
+        "source": _USAGE_SOURCE,
+        "windows": windows_out,
+        "details": tuple(dict.fromkeys(details_out)),
+        "raw": ({"lanes": lanes_raw} if multi else next((r["data"] for r in ok if r["data"] is not None), None)),
+    }
+    if len(_CACHE) >= _CACHE_CAP:
+        for stale_key in [k for k, (exp, _p) in _CACHE.items() if exp <= time.monotonic()][:1]:
+            _CACHE.pop(stale_key, None)
+        while len(_CACHE) >= _CACHE_CAP:
+            _CACHE.pop(next(iter(_CACHE)), None)
+    _CACHE[cache_key] = (time.monotonic() + USAGE_CACHE_TTL_S, dict(prepared))
+    return dict(prepared)
+
+
+def plugin_usage_snapshot(
+    declared_launch_env: Mapping[str, str] | None = None, *, provider_slug: str = PROVIDER_SLUG,
+) -> Any:
+    """Profile-hook entry: prepared payload → Core snapshot types behind the ImportError guard.
+
+    Every exception fails open to ``None`` — Core's boundary already treats a raised
+    hook as "show nothing this turn", and direct surface callers get the same honesty.
+    Cores below the account-usage module (v0.21.6 floor) never reach assembly: the
+    guarded import returns None and the plugin loads unchanged.
+    """
+    try:
+        prepared = prepare_usage_payload(declared_launch_env, provider_slug=provider_slug)
+        if not prepared or not prepared["windows"]:
+            return None
+        from datetime import datetime, timezone
+
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+        windows = tuple(
+            AccountUsageWindow(
+                label=str(w["label"]),
+                used_percent=float(w["used_percent"]),
+                reset_at=w["reset_at"],
+                detail=str(w.get("detail") or "") or None,
+                scope=str(w.get("scope") or "model"),
+            )
+            for w in prepared["windows"]
+        )
+        raw = prepared.get("raw")
+        return AccountUsageSnapshot(
+            provider=str(prepared["provider"]),
+            source=str(prepared["source"]),
+            fetched_at=datetime.now(timezone.utc),
+            windows=windows,
+            details=tuple(str(d) for d in prepared.get("details") or ()),
+            identity=None,  # conversation_id is empty on this surface: the fetcher cannot tell accounts apart
+            raw=dict(raw) if isinstance(raw, dict) else None,
+        )
+    except ImportError:
+        return None  # core < v0.21.6: hook stays inert, plugin import unchanged
+    except Exception:  # noqa: BLE001 - fail-open boundary shared with Core's own dispatch
+        return None
+
+
+def clear_usage_cache() -> None:
+    """Test/seam helper: drop the TTL cache without touching any resolved state."""
+    _CACHE.clear()

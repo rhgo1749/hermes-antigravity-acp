@@ -1,0 +1,285 @@
+"""Issue #220 hook units: active-backend gate, schema mapping, multi-lane fail-open,
+TTL cache, lane-tag sanitization and the mux env-replica contract.
+
+Pure owner-module tests loaded straight from ``parked/account_usage_fetch.py`` by path
+— no engine, no wire, no credentials, no vendor CLI (the single spawn seam is replaced
+per test).  The installed-Core assembly/rendering parity rides the upstream-compat job
+file; the profile wiring itself stays covered by the plugin-load seams.
+
+Measured basis: unified CLI 1.5.29 ``usage --json`` envelope on an authenticated lane —
+status/conversation_id/response/turn-accounting envelope plus command.data.groups[].buckets[]
+with remaining_fraction (0–1 float), ISO-Z reset_time and human descriptions; two windows
+per group ('gemini-weekly', 'gemini-5h').
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from datetime import timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = ROOT / "hermes-plugin" / "antigravity-acp" / "parked" / "account_usage_fetch.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("_aaf220_unit", MODULE_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_aaf220_unit"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+AAF = _load()
+
+
+def _fake_envelope(frac_weekly: float = 0.8, frac_5h: float = 0.9, group: str = "Gemini Models") -> str:
+    return json.dumps({
+        "status": "SUCCESS",
+        "conversation_id": "",
+        "response": "x\ty\t20%\t2026-12-20T02:12:56Z\n",
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "duration_seconds": 0,
+        "num_turns": 0,
+        "command": {"name": "usage", "data": {
+            "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+            "groups": [{
+                "name": group,
+                "description": f"Models within this group: {group} family",
+                # Fixture hygiene: synthetic window ids here; the measured 1.5.29 payload used
+                # quota window ids gemini-weekly / gemini-5h (quota windows, not catalog models).
+                "buckets": [
+                    {"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
+                     "remaining_fraction": frac_weekly, "reset_time": "2026-12-20T02:12:56Z",
+                     "description": "fully refresh in 5 days"},
+                    {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
+                     "remaining_fraction": frac_5h, "reset_time": "not-a-timestamp",
+                     "description": "refreshes soon"},
+                ],
+            }],
+        }},
+    })
+
+
+class _FakeProc:
+    def __init__(self, rc: int = 0, stdout: str = "", stderr: str = "") -> None:
+        self.returncode = rc
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _fixture(tmp_path, lanes=(("lane-a",), ("lane-b",)), runtime: str = "cli"):
+    """Versioned install root + PAR anchor + registry homes; returns declared env dict."""
+    root = tmp_path / "install"
+    ver = root / "1.5.29"
+    ver.mkdir(parents=True)
+    cli = ver / "antigravity"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o755)
+    par = ver / "pinned-launcher"  # PAR anchors <root>/<ver> via parent(.ver).parent(<root>)
+    par.write_text("x")
+    homes = []
+    for label, in ((name,) for (name,) in lanes):
+        home = tmp_path / "homes" / label.replace("@", "-at-").replace(".", "-")
+        home.mkdir(parents=True, exist_ok=True)
+        homes.append((home, label))
+    reg = tmp_path / "acp-accounts.json"
+    reg.write_text(json.dumps({"strategy": "lru", "accounts": [
+        {"home": str(h), "label": lbl, "priority": i} for i, (h, lbl) in enumerate(homes)]}))
+    return {
+        "ACP_MUX_RUNTIME": runtime,
+        "ACP_MUX_PAR": str(par),
+        "ACP_MUX_ACCOUNTS": str(reg),
+    }, [h for h, _ in homes], cli
+
+
+class _SpawnRecorder:
+    """Replaces the module's single spawn seam; records env per call and serves canned results."""
+
+    def __init__(self, responder) -> None:
+        self.calls: list[dict] = []
+        self._responder = responder
+
+    def __call__(self, cli, env, cwd, timeout):
+        self.calls.append({"cli": cli, "env": dict(env), "cwd": cwd, "timeout": timeout})
+        return self._responder(len(self.calls), env)
+
+
+def _default_responder(n: int, env):
+    return _FakeProc(0, _fake_envelope())
+
+
+def test_multi_lane_windows_tags_and_raw_shape(tmp_path, monkeypatch):
+    declared, homes, cli = _fixture(tmp_path)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    prepared = AAF.prepare_usage_payload(declared)
+    assert prepared is not None
+    labels = [w["label"] for w in prepared["windows"]]
+    assert labels == ["lane-a · Weekly Limit Remaining", "lane-a · Five Hour Limit Remaining",
+                      "lane-b · Weekly Limit Remaining", "lane-b · Five Hour Limit Remaining"]
+    weekly = prepared["windows"][0]
+    assert weekly["used_percent"] == 20.0          # (1 - 0.8) * 100
+    assert weekly["reset_at"] is not None and weekly["reset_at"].tzinfo is timezone.utc
+    assert prepared["windows"][1]["reset_at"] is None   # malformed timestamp → honest None
+    assert all(w["scope"] == "model" for w in prepared["windows"])
+    assert set(prepared["raw"]["lanes"]) == {"lane-a", "lane-b"}
+    # raw carries ONLY command.data — never envelope identifiers or the legacy display string
+    blob = json.dumps(prepared["raw"], default=str)
+    assert "conversation_id" not in blob and "response" not in blob
+    assert len(rec.calls) == 2                     # parallel lanes, one spawn each
+
+
+def test_partial_failure_renders_successful_lanes_only(tmp_path, monkeypatch):
+    declared, _homes, _cli = _fixture(tmp_path)
+
+    def responder(n, env):
+        if env.get("HOME", "").endswith("lane-b"):
+            return _FakeProc(1, "", "opaque vendor stderr with token=*** values")
+        return _FakeProc(0, _fake_envelope())
+
+    rec = _SpawnRecorder(responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    prepared = AAF.prepare_usage_payload(declared)
+    assert prepared is not None
+    assert all(w["label"].startswith("lane-a") for w in prepared["windows"])
+    details = list(prepared["details"])
+    assert any(d.startswith("lane-b: unavailable (rc=1)") for d in details)
+    blob = json.dumps(prepared, default=str)
+    # cause tokens only — vendor stderr text never rides along anywhere
+    assert "token=***" not in blob and "opaque" not in blob
+
+
+def test_all_lanes_failed_is_silent_none(tmp_path, monkeypatch):
+    declared, _homes, _cli = _fixture(tmp_path)
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(2, "", "boom"))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is None
+
+
+def test_standalone_gate_zero_spawns(tmp_path, monkeypatch):
+    declared, _homes, _cli = _fixture(tmp_path, runtime="standalone")
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is None
+    assert rec.calls == []                          # 1.5.2-style lane: byte-for-byte today
+
+
+def test_unresolved_cli_fails_closed(tmp_path, monkeypatch):
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload({"ACP_MUX_RUNTIME": "cli"}) is None            # no PAR
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    par = empty_root / "1.5.29" / "launcher"
+    par.parent.mkdir(parents=True)
+    par.write_text("x")
+    declared = {"ACP_MUX_RUNTIME": "cli", "ACP_MUX_PAR": str(par)}                   # no exe sibling
+    assert AAF.prepare_usage_payload(declared) is None
+    assert rec.calls == []
+
+
+def test_ambient_single_query_env_passthrough(tmp_path, monkeypatch):
+    declared, _homes, cli = _fixture(tmp_path)
+    del declared["ACP_MUX_ACCOUNTS"]              # non-mux: no registry → ambient single query
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    prepared = AAF.prepare_usage_payload(declared)
+    assert prepared is not None and len(rec.calls) == 1
+    env = rec.calls[0]["env"]
+    assert not any(k.startswith("ACP_MUX_") for k in env)   # replica strips mux keys even ambient
+    assert prepared["raw"]["groups"][0]["name"] == "Gemini Models"  # raw = command.data directly
+    assert prepared["windows"][0]["label"].startswith("Gemini Models · ")
+
+
+def test_lane_env_replica_pins(tmp_path, monkeypatch):
+    declared, homes, _cli = _fixture(tmp_path)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    AAF.prepare_usage_payload(declared)
+    seen_homes = {call["env"].get("HOME") for call in rec.calls}
+    assert seen_homes == {str(h) for h in homes}
+    for call in rec.calls:
+        env = call["env"]
+        assert not any(k.startswith("ACP_MUX_") for k in env)     # declared mux keys stripped
+        assert env.get("GEMINI_HOME") == os.path.join(env["HOME"], ".gemini")
+
+
+def test_ttl_cache_serves_without_respawning(tmp_path, monkeypatch):
+    declared, _homes, _cli = _fixture(tmp_path)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    first = AAF.prepare_usage_payload(declared)
+    second = AAF.prepare_usage_payload(declared)
+    assert len(rec.calls) == 2                      # one spawn per lane on the cold path…
+    third = AAF.prepare_usage_payload(declared)     # …and none while the TTL window holds
+    assert len(rec.calls) == 2
+    assert first is not None and second is not None and third is not None
+    # expiry semantics: the window is fixed at STORE time, so re-window short before respawning
+    monkeypatch.setattr(AAF, "USAGE_CACHE_TTL_S", 0.05)
+    import time as _time
+    AAF.clear_usage_cache()
+    AAF.prepare_usage_payload(declared)
+    assert len(rec.calls) == 4
+    _time.sleep(0.12)                               # short window elapses → next read re-spawns
+    AAF.prepare_usage_payload(declared)
+    assert len(rec.calls) == 6
+
+
+def test_lane_tag_sanitization_and_dedupe():
+    seen: set[str] = set()
+    assert AAF.lane_tag("user@example.com", 0, seen) == "lane-1"        # email excluded
+    assert AAF.lane_tag("a" * 30, 1, seen) == "lane-2"                  # token-shaped excluded
+    assert AAF.lane_tag("designer-lane", 2, seen) == "designer-lane"    # plain label kept
+    assert AAF.lane_tag("designer-lane", 3, seen) == "designer-lane-2"  # collision suffixed
+    assert len(AAF.lane_tag("x" * 40, 4, set())) <= AAF._LANE_TAG_MAX   # truncated
+
+
+def test_used_percent_clamp_and_reset_variants():
+    w = AAF._lane_windows(None, "G", {"name": "N", "remaining_fraction": 0.0})
+    assert w["used_percent"] == 100.0
+    w = AAF._lane_windows(None, "G", {"name": "N", "remaining_fraction": 1.0})
+    assert w["used_percent"] == 0.0
+    w = AAF._lane_windows(None, "G", {"name": "N", "remaining_fraction": -0.5})
+    assert w["used_percent"] == 100.0                                    # clamp both ways
+    w = AAF._lane_windows(None, "G", {"name": "N", "remaining_fraction": True})
+    assert w is None                                                     # bool rejected
+    assert AAF._parse_reset("2026-12-20T02:12:56+00:00").tzinfo is timezone.utc
+    naive = AAF._parse_reset("2026-12-20T02:12:56")
+    assert naive.tzinfo is timezone.utc                                  # naive → UTC aware
+    assert AAF._parse_reset("") is None and AAF._parse_reset(None) is None
+
+
+def test_importerror_guard_returns_none(tmp_path, monkeypatch):
+    """Core below the account-usage floor: assembly stays inert, hook returns None."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    monkeypatch.setitem(sys.modules, "agent.account_usage", None)        # forces ImportError
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is not None               # prepared payload unaffected…
+    assert AAF.plugin_usage_snapshot(declared) is None                   # …assembly fails open
+
+
+def test_profile_wiring_slugs_and_policy():
+    """Both engine profiles expose the hook with matching base signatures and an on-demand policy."""
+    entry_spec = importlib.util.spec_from_file_location(
+        "_aaf220_entry", ROOT / "hermes-plugin" / "antigravity-acp" / "parked" / "_plugin_entry.py")
+    assert entry_spec is not None and entry_spec.loader
+    src = (ROOT / "hermes-plugin" / "antigravity-acp" / "parked" / "_plugin_entry.py").read_text()
+    init_src = (ROOT / "hermes-plugin" / "antigravity-acp" / "__init__.py").read_text()
+    for text in (src, init_src):
+        assert "def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None)" in text
+        assert "plugin_usage_snapshot(" in text
+        assert '{"fetch_mode": "on_demand", "display_mode": "low_only"}' in text

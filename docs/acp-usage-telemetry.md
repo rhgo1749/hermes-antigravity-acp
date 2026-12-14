@@ -293,6 +293,15 @@ performed by this release. This is pinned by
 lane, which drives Core's real `record_response_usage` for both the poisoning
 turn and the later estimated-usage turns.
 
+## Account-quota hook (issue #220) — independent of this channel
+
+The bundled unified CLI quota query rides a separate profile-hook boundary
+(`parked/account_usage_fetch.py`, both engine profiles): lane queries run in
+unified-CLI mode only, behind the declared pins' env replica, and a standalone
+runtime returns `None` with zero subprocesses. It reads and writes nothing on the
+`completion.usage` channel above — the #102/#219/#222 invariants are untouched by
+design, and the two boundaries share no state.
+
 ## Validation strategy: CI vs live canary
 
 CI PASS is not equivalent to "the production outage is solved"; the layers and
