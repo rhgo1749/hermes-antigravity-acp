@@ -3,6 +3,7 @@
 import pytest
 
 from antigravity_acp_mcp.conversation import (
+    BRIDGE_TOOL_ROUTING_NOTE,
     GUARD_LOOP_TEXT,
     MAX_REPLAY_BYTES,
     MAX_REPLAY_SEGMENTS,
@@ -108,7 +109,8 @@ def test_each_part_within_budget_and_count(long_history):
 
 
 def test_run_sends_numbered_parts_then_final(tmp_path, long_history):
-    parts = render_replay_prompts(long_history, fence=FENCE)
+    # conv.run declares TOOLS, so the conversation injects the routing note (#217) — expectations must carry it too
+    parts = render_replay_prompts(long_history, fence=FENCE, routing_note=BRIDGE_TOOL_ROUTING_NOTE)
     script = [[{"text": "ACK"}] for _ in parts[:-1]] + [[{"text": "final answer"}]]
     script[0] = [{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "not ack"}]
     conv, log = make_conv(tmp_path, script, fence=FENCE)
@@ -129,7 +131,7 @@ def test_run_sends_numbered_parts_then_final(tmp_path, long_history):
 
 
 def test_part_failure_propagates_without_retry(tmp_path, long_history):
-    parts = render_replay_prompts(long_history, fence=FENCE)
+    parts = render_replay_prompts(long_history, fence=FENCE, routing_note=BRIDGE_TOOL_ROUTING_NOTE)
     assert len(parts) >= 3
     script = [[{"text": "ACK"}], [{"error": {"code": -32000, "message": "boom"}}],
               [{"text": "must not run"}]]
@@ -149,7 +151,7 @@ def test_segmented_replay_charges_priming_output_and_refused_calls(tmp_path, lon
     stay in the server context, so they must reach _gen_output_est before the next part's
     _start_prompt resets the turn text — otherwise completion.usage under-estimates occupancy
     and delays compaction."""
-    parts = render_replay_prompts(long_history, fence=FENCE)
+    parts = render_replay_prompts(long_history, fence=FENCE, routing_note=BRIDGE_TOOL_ROUTING_NOTE)
     assert len(parts) > 1
     script = [[{"thought": "hmm"}, {"call": {"name": "fetch", "arguments": {"k": "a"}}},
                {"text": "ACK one"}]]

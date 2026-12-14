@@ -416,6 +416,17 @@ MAX_PROMPT_IMAGES = 8  # bounded: newest N attached; Hermes already replays only
 # MEASURED on agy_acp_server 1.5.2 (2026-11-24): USER_INPUT text is hard-truncated at 192,000 UTF-8 bytes,
 # silently dropping everything after it (including <ACTIVE_REQUEST> at the tail). Keep replays safely below it.
 MAX_REPLAY_BYTES = 180_000
+# Issue #217 (measured on the unified-CLI 1.5.29 runtime): ``_meta.antigravity.disabledTools`` is not a
+# native-tool kill switch there — listed names stay visible to the model and model-driven attempts reach
+# the permission/execute pipeline as foreign frames regardless of meta spelling or placement, tripping
+# the fail-closed #81 gate before any decision resolves. A prompt-level routing instruction keeps turns
+# on declared bridge tools (isolated probe: 3/3 effective), so ``render_replay`` injects this note into
+# the system band whenever a session declares bridge tools. The gate itself stays untouched as backstop.
+BRIDGE_TOOL_ROUTING_NOTE = (
+    "Tool routing policy: this runtime's built-in/native tools (e.g. run_command, write_file, "
+    "edit_file, read_file, search_web) are disabled by host policy — attempting one aborts the "
+    "turn. Use only the declared MCP bridge tools for every action."
+)
 _HISTORY_TOOL_TRIM_BYTES = 4_000
 _HISTORY_TOOL_COMPACT_BYTES = 320
 _HISTORY_TOOL_TIGHT_COMPACT_BYTES = 220
@@ -619,17 +630,23 @@ def _replay_text_budget(max_bytes: int) -> int:
 
 def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                   fence: str | None = None, seen_sys: set[str] | None = None,
-                  max_bytes: int = MAX_REPLAY_BYTES, *, out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                  max_bytes: int = MAX_REPLAY_BYTES, routing_note: str | None = None,
+                  *, out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Full replay for a fresh session as ACP prompt blocks; the system band rides at the top (no append).
 
     ``fence`` wraps tool output; a conversation passes its own (random once, then stable) so successive replays share
     a byte-identical prefix, which is meant to let the model provider's prefix cache hit (not measured).
     ``max_bytes`` keeps the rendered UTF-8 text below agy 1.5.2's 192,000-byte prompt cutoff so ``<ACTIVE_REQUEST>``
-    is never silently truncated away; replays already within budget are rendered byte-identically."""
+    is never silently truncated away; replays already within budget are rendered byte-identically.
+    ``routing_note`` (issue #217) rides at the head of the system band when provided — callers pass it only for
+    sessions that declare bridge tools, keeping pure-text turns and the deterministic-byte contract intact."""
     msgs = [m for m in messages if isinstance(m, dict)]
     fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)
     imgs = imgs if imgs is not None else _Images()
     system = [_text(m.get("content")) for m in msgs if m.get("role") == "system"]
+    if routing_note:
+        # Head of the band; constant per session shape, so successive replays stay byte-identical.
+        system = [routing_note, *system]
     last_user = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
     names: dict[str, Any] = {}
     for m in msgs:
@@ -1216,7 +1233,8 @@ def _segment_header(index: int, total: int) -> str:
 
 def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None = None,
                           fence: str | None = None, seen_sys: set[str] | None = None,
-                          max_bytes: int = MAX_REPLAY_BYTES) -> list[list[dict[str, Any]]]:
+                          max_bytes: int = MAX_REPLAY_BYTES,
+                          routing_note: str | None = None) -> list[list[dict[str, Any]]]:
     """The prompts that carry one replay, in order: ``[render_replay(...)]`` or numbered parts.
 
     The untrimmed replay is split only between rendered units (never inside a message), so the
@@ -1235,7 +1253,7 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
     imgs = imgs if imgs is not None else _Images()
     budget = _replay_text_budget(max_bytes)
     probe: dict[str, Any] = {}
-    render_replay(messages, imgs, fence, None, max_bytes=_UNBOUNDED, out=probe)
+    render_replay(messages, imgs, fence, None, max_bytes=_UNBOUNDED, routing_note=routing_note, out=probe)
     text, tail = probe["text"], probe["tail"]
     if _utf8_bytes(text) <= budget:
         if not seen_sys:
@@ -1244,7 +1262,7 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
             if seen_sys is not None:
                 seen_sys.update(_sys_digests(text))
             return [imgs.blocks("".join(probe["raw_pieces"]))]
-        return [render_replay(messages, imgs, fence, seen_sys, max_bytes)]
+        return [render_replay(messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
 
     def fallback(reason: str) -> list[list[dict[str, Any]]]:
         logger.warning("acp-mcp segmented replay skipped: %s; falling back to the trimmed replay", reason)
@@ -1253,7 +1271,7 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
         imgs.items.clear()
         imgs._index.clear()
         imgs._sent = 0
-        return [render_replay(messages, imgs, fence, seen_sys, max_bytes)]
+        return [render_replay(messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
 
     if _utf8_bytes(text[tail:]) > budget:
         return fallback(f"the final part exceeds the {budget}-byte part budget")
@@ -2257,7 +2275,11 @@ class Conversation:
                 self.view = _inflight_view(messages)
                 self.images = _Images()
                 self._seen_sys_msgs = set()
-                prompts = render_replay_prompts(messages, self.images, self.fence, self._seen_sys_msgs)
+                # Issue #217: bridge-only routing guidance rides the system band only when this
+                # session declares bridge tools; pure-text turns keep their prompts byte-identical.
+                prompts = render_replay_prompts(
+                    messages, self.images, self.fence, self._seen_sys_msgs,
+                    routing_note=BRIDGE_TOOL_ROUTING_NOTE if server.tool_names else None)
                 self._pending_prompts = prompts[1:]
                 logger.info("acp-mcp open: model=%s thinking=%s images=%d", model or "-", thinking or "-",
                             sum(1 for part in prompts for b in part if b.get("type") == "image"))
