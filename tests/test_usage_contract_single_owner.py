@@ -64,6 +64,11 @@ CONTRACT_NAMES = {
     "transcript_tokens",
     "estimated_completion_usage",
     "image_estimate_tokens",
+    # Issue #219: the gated occupancy anchor gates and provenance markers.
+    "occupancy_anchor_tokens",
+    "last_valid_occupancy",
+    "PROMPT_SOURCE_USAGE_UPDATE",
+    "PROMPT_SOURCE_LOCAL_ESTIMATE",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 

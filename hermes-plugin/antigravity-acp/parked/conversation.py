@@ -56,9 +56,12 @@ from ._hermes_seam import (
 from ._upstream import _AUTH_RE, _RATE_LIMIT_RE, get_hermes_home
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
+    PROMPT_SOURCE_LOCAL_ESTIMATE,
+    PROMPT_SOURCE_USAGE_UPDATE,
     estimate_tokens,
     estimated_completion_usage,
     image_estimate_tokens,
+    occupancy_anchor_tokens,
     usage_update_valid,
 )
 from .usage_store import (
@@ -232,14 +235,18 @@ def degenerate(text: str) -> bool:
 
 
 # ---- usage semantics (shared contract; docs/acp-usage-telemetry.md) -----------------------------------------
-# ACP ``usage_update`` frames carry per-model-call consumption DELTA observations (``used``/``size``) whose
-# server semantics are NOT verified — the canonical doc is explicit that ``used`` is not cumulative context
-# occupancy and never billing. Reporting them as ``prompt_tokens`` makes every Hermes reader integrate
-# frame snapshots as consumption (issue #6 class; #194 chain audit: 25.39M "tokens" that were a frame
-# integral), so they are exposed ONLY as an explicitly unverified observation channel.
-# ``completion.usage`` carries ONLY this adapter's own CJK-aware text estimate (built through
-# ``usage_contract.estimated_completion_usage``); NO server-reported reading — neither ``usage_update``
-# frames nor the ``session/prompt`` result breakdown (a per-turn consumption sum; #102) — may ever enter it.
+# ACP ``usage_update`` frames carry (``used``/``size``) readings whose vendor semantics were long
+# documented as unverified per-model-call consumption deltas. Ungated exposure of those values made
+# every Hermes reader integrate frame snapshots as consumption (issue #6 class; #194 chain audit:
+# 25.39M "tokens" that were a frame integral) — that violation shape stays pinned shut. Issue #219
+# measured the readings on unified-CLI 1.5.29 (two-turn isolated unit probe): token-scale deltas of
+# single-request context occupancy against a constant window size, so the LAST frame passing the
+# contract's gates (``usage_update_valid`` + both values present + ``0 < used <= size``, all owned by
+# ``usage_contract.py``) may serve as the prompt-side anchor of ``completion.usage`` — stamped with an
+# explicit ``prompt_tokens_source`` provenance marker while ``estimated=True`` keeps its meaning.
+# Everything else stays exactly as before: frames remain an explicitly unverified observation channel,
+# and the ``session/prompt`` result breakdown (a per-turn consumption sum; #102) may never enter
+# ``completion.usage`` in any form.
 # The magnitude gates that used to police the breakdown (8x growth #87, window cap #99) and their
 # baselines/limit tracking were retired with #102 and stay retired: the estimate needs no gate because it
 # is derived from text this adapter observed, bounded by what it sent.
@@ -1476,6 +1483,7 @@ class Conversation:
         self._gen_output_est = 0
         self.occupancy: dict[str, int | float] | None = None  # usage_update used/size: occupancy reading, never billing
         self.frame_usage: dict[str, int] | None = None  # usage_update token fields: telemetry only
+        self._occupancy_anchor: int | None = None  # issue #219: last gated usage_update anchor for completion.usage
         self.images = _Images()  # image numbering of the current ACP session
         self._seen_sys_msgs: set[str] = set()  # sha256 of large <system-message> blocks already sent in this session
         self.fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)  # unguessable to tool output, stable across replays
@@ -1699,7 +1707,7 @@ class Conversation:
                 self.handed = []
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
-                self.occupancy, self.frame_usage = None, None
+                self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
             elif decision.kind == "continue":
                 gen = self.gen
                 self._turn_session_id = req_session_id
@@ -2306,7 +2314,7 @@ class Conversation:
             sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
         )
         self.text, self.reasoning = [], []
-        self.occupancy, self.frame_usage = None, None
+        self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
         self.last_activity = time.monotonic()
 
         def worker() -> None:
@@ -2431,6 +2439,11 @@ class Conversation:
                     )
             if occ:
                 self.occupancy = occ
+            # Issue #219: the last gated anchor wins; invalid frames leave it untouched
+            # (the per-frame gates live in usage_contract — single owner).
+            anchor = occupancy_anchor_tokens(u.get("used"), u.get("size"))
+            if anchor is not None:
+                self._occupancy_anchor = anchor
         fu: dict[str, int] = dict(self.frame_usage or {})
         for src_k, dst_k in (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
                              ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens")):
@@ -2540,21 +2553,30 @@ class Conversation:
         return exc
 
     def _turn_usage(self, calls: list[Any]) -> Any:  # lock held
-        """Adapter-local usage estimate for the turn being returned (contract rule 1).
+        """Usage object for the turn being returned (contract rule 1, #219 revision).
 
-        ``prompt_tokens`` = everything this adapter has sent into the current
+        ``prompt_tokens`` = the last gated ``usage_update`` occupancy anchor of this
+        segment when one exists (token-scale single-request context occupancy,
+        provenance-marked), else everything this adapter has sent into the current
         native session plus everything the server has generated in it;
         ``completion_tokens`` = this turn's text + reasoning + handed-out tool
-        calls.  Server-reported readings are never consulted here — the
-        estimate is built solely from text this adapter observed.
+        calls.  The ``session/prompt`` result breakdown is never consulted here
+        (#102 cutoff stays); without a valid anchor the prompt side falls back to
+        the adapter-local estimate exactly as before #219.
         """
         reasoning_est = estimate_tokens("".join(self.reasoning))
         output_est = estimate_tokens("".join(self.text)) + reasoning_est
         for call in calls:
             output_est += (estimate_tokens(str(getattr(call, "name", "") or ""))
                            + estimate_tokens(canonical_args(getattr(call, "arguments", None))))
+        anchor = self._occupancy_anchor
+        if anchor is not None:
+            prompt_est, prompt_source = anchor, PROMPT_SOURCE_USAGE_UPDATE
+        else:
+            prompt_est = self._sent_est + self._gen_output_est
+            prompt_source = PROMPT_SOURCE_LOCAL_ESTIMATE
         usage = estimated_completion_usage(
-            self._sent_est + self._gen_output_est, output_est, reasoning_est
+            prompt_est, output_est, reasoning_est, prompt_source=prompt_source
         )
         self._gen_output_est += output_est  # the server keeps this output in context for later turns
         return usage

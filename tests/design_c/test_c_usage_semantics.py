@@ -105,9 +105,10 @@ def test_prompt_result_usage_never_surfaces_as_completion_usage(tmp_path):
 def test_s4_shaped_breakdown_never_surfaces(tmp_path):
     """2026-11-26 S4 replay: the hop-sum cache-read (861,529) that the #99
     window cap passed verbatim (it only checked inputTokens=0) must not reach
-    Core — the estimate channel carries only adapter-observed text."""
+    Core.  Issue #219 revision: the gated usage_update occupancy anchor DOES
+    surface now (provenance-marked); the result breakdown still never does."""
     from antigravity_acp_mcp.client import _completion
-    from antigravity_acp_mcp.usage_contract import estimate_tokens
+    from antigravity_acp_mcp.usage_contract import estimate_tokens, PROMPT_SOURCE_USAGE_UPDATE
     conv, _ = make_conv(tmp_path, [[
         {"usage": {"used": 45_000, "size": 1_048_576}},
         {"result_usage": {"inputTokens": 0, "outputTokens": 306, "thoughtTokens": 17_000,
@@ -119,8 +120,13 @@ def test_s4_shaped_breakdown_never_surfaces(tmp_path):
         u = c.usage
         assert u is not None
         assert u.completion_tokens == estimate_tokens("hi")
-        assert u.prompt_tokens not in {45_000, 878_835, 861_529, 1_048_576, 17_000, 306}
-        assert u.total_tokens < 10_000  # estimate scale, never a hop-sum
+        # The gated anchor of the valid frame is the prompt side (#219), and
+        # none of the hop-sum breakdown values (or the window size) leak in.
+        assert u.prompt_tokens == 45_000
+        assert u.prompt_tokens_source == PROMPT_SOURCE_USAGE_UPDATE
+        assert u.estimated is True
+        assert u.total_tokens == u.prompt_tokens + u.completion_tokens
+        assert u.prompt_tokens not in {878_835, 861_529, 1_048_576, 17_000, 306}
         # The server's own observation survives only as scoped telemetry.
         assert c.antigravity_usage_observations["used"] == 45_000
         assert c.antigravity_usage_observations["is_billing_usage"] is False
@@ -128,16 +134,20 @@ def test_s4_shaped_breakdown_never_surfaces(tmp_path):
         conv.close()
 
 
-def test_occupancy_only_prompt_keeps_frames_out_of_usage(tmp_path):
+def test_gated_occupancy_frame_promotes_to_anchored_usage(tmp_path):
+    """Issue #219: a frame passing every contract gate becomes the prompt-side
+    occupancy anchor, provenance-marked; the telemetry channel keeps its own copy."""
     from antigravity_acp_mcp.client import _completion
-    from antigravity_acp_mcp.usage_contract import estimate_tokens
+    from antigravity_acp_mcp.usage_contract import estimate_tokens, PROMPT_SOURCE_USAGE_UPDATE
     conv, _ = make_conv(tmp_path, [[{"usage": {"used": 1200, "size": 1000000}}, {"text": "hi"}]])
     try:
         r = conv.run([SYS, {"role": "user", "content": "q"}], TOOLS, "m")
         c = _completion(r, "m")
-        # the #194 class: frame `used` must never surface as prompt_tokens
+        # the #194 violation shape was UNGATED frame exposure; a gated anchor with
+        # an explicit provenance marker is the promoted contract value (#219).
         assert c.usage is not None
-        assert c.usage.prompt_tokens != 1200
+        assert c.usage.prompt_tokens == 1200
+        assert c.usage.prompt_tokens_source == PROMPT_SOURCE_USAGE_UPDATE
         assert c.usage.completion_tokens == estimate_tokens("hi")
         assert c.antigravity_usage_observations["used"] == 1200
         assert c.antigravity_usage_observations["is_billing_usage"] is False
