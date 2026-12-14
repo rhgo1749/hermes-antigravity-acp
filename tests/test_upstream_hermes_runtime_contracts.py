@@ -1331,3 +1331,63 @@ def test_account_usage_hook_assembles_core_types_and_policy(monkeypatch, tmp_pat
     if hasattr(au, "normalize_account_usage_policy"):
         policy = au.normalize_account_usage_policy({"fetch_mode": "on_demand", "display_mode": "low_only"})
         assert policy["fetch_mode"] == "on_demand" and policy["display_mode"] == "low_only"
+
+
+def test_account_usage_seam_multi_group_labels_distinct(monkeypatch, tmp_path):
+    """Seam-level pin: a tagged lane serving two synthetic groups (Group A / Group B, two
+    buckets each) keeps every window label distinct through the seam module's prepared payload.
+    Synthetic fixture only — no vendor CLI, no credentials."""
+    import importlib.util as _ilu
+    import json as _json
+    import sys as _sys
+    from pathlib import Path as _Path
+    from types import SimpleNamespace as _NS
+
+    module_path = (_Path(__file__).resolve().parents[1] / "hermes-plugin" / "antigravity-acp"
+                   / "parked" / "account_usage_fetch.py")
+    spec = _ilu.spec_from_file_location("_aaf220_multigroup", module_path)
+    assert spec and spec.loader
+    mod = _ilu.module_from_spec(spec)
+    _sys.modules["_aaf220_multigroup"] = mod
+    spec.loader.exec_module(mod)
+
+    root = tmp_path / "install"
+    ver = root / "1.5.29"
+    ver.mkdir(parents=True)
+    cli = ver / "antigravity"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o755)
+    par = ver / "pinned-launcher"
+    par.write_text("x")
+    home = tmp_path / "lane-home-multi"
+    home.mkdir()
+    reg = tmp_path / "acp-accounts.json"
+    reg.write_text(_json.dumps({"strategy": "lru", "accounts": [
+        {"home": str(home), "label": "lane-a", "priority": 0}]}))
+
+    def _buckets():
+        return [{"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
+                 "remaining_fraction": 0.5, "reset_time": "2026-12-20T02:12:56Z"},
+                {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
+                 "remaining_fraction": 0.75, "reset_time": "2026-12-14T14:09:59Z"}]
+
+    envelope = _json.dumps({
+        "status": "SUCCESS", "conversation_id": "", "response": "legacy\trow\n",
+        "usage": {"input_tokens": 0}, "duration_seconds": 0, "num_turns": 0,
+        "command": {"name": "usage", "data": {
+            "description": "synthetic multi-group payload",
+            "groups": [{"name": "Group A", "buckets": _buckets()},
+                       {"name": "Group B", "buckets": _buckets()}]}}})
+
+    monkeypatch.setattr(mod, "_spawn_usage",
+                        lambda cli_arg, env, cwd, timeout: _NS(returncode=0, stdout=envelope, stderr=""))
+    mod.clear_usage_cache()
+    declared = {"ACP_MUX_RUNTIME": "cli", "ACP_MUX_PAR": str(par), "ACP_MUX_ACCOUNTS": str(reg)}
+    prepared = mod.prepare_usage_payload(declared)
+    assert prepared is not None
+    labels = [w["label"] for w in prepared["windows"]]
+    assert labels == ["lane-a · Group A · Weekly Limit Remaining",
+                      "lane-a · Group A · Five Hour Limit Remaining",
+                      "lane-a · Group B · Weekly Limit Remaining",
+                      "lane-a · Group B · Five Hour Limit Remaining"]
+    assert len(set(labels)) == 4
