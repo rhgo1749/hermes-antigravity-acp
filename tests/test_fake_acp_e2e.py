@@ -2235,12 +2235,12 @@ for line in sys.stdin:
         model="fake-model-h",
         messages=[{"role": "user", "content": "hello"}],
     )
-    # The occupancy anchor Core would trust: never seeded from consumption sums.
+    # The occupancy anchor Core would trust (#219): the gated usage_update frame is
+    # promoted as measured single-request occupancy; consumption sums still never seed it.
     assert reply.usage is not None
-    # the estimate is adapter-scale; the fake's inflated frame readings
-    # (used/size) never surface in the occupancy anchor channel
-    assert reply.usage.total_tokens < 10_000
-    assert reply.usage.prompt_tokens not in {1_048_576, 900_000, 45_000, 1200}
+    assert reply.usage.prompt_tokens == 45_000
+    assert reply.usage.total_tokens == reply.usage.prompt_tokens + reply.usage.completion_tokens
+    assert reply.usage.prompt_tokens not in {1_048_576, 900_000, 878_835, 861_529, 17_000}
     telemetry = reply.antigravity_usage_telemetry
     assert all(value is None for value in telemetry["request_usage"].values())
     occupancy = telemetry["context_occupancy"]

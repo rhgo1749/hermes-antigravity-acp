@@ -14,6 +14,13 @@ rules.  The contract is:
    adapter is the only party that sees the exact serialized prompt the native
    session holds, so its estimate is the honest anchor — strictly better than
    Core's chars//4 fallback, which under-counts CJK transcripts ~4x.
+   Issue #219 revision: measured on unified-CLI 1.5.29 (two-turn isolated unit
+   probe), validated ``usage_update.used`` readings are single-request context
+   OCCUPANCY at token scale against a constant window ``size`` — so the last
+   frame passing :func:`occupancy_anchor_tokens` may serve as the prompt-side
+   anchor, stamped with an explicit ``prompt_tokens_source`` provenance field
+   while ``estimated=True`` keeps its whole-object meaning.  The local estimate
+   remains the default and the fallback whenever frames are absent or invalid.
    The issue #102 invariant survives in full force for SERVER-REPORTED data:
    the ACP ``session/prompt`` result ``usage`` is a per-turn CONSUMPTION sum
    over the server's internal model calls — ``cachedReadTokens`` accumulates
@@ -24,7 +31,9 @@ rules.  The contract is:
    adapter itself observed are eligible.
 2. ``usage_update`` frames are protocol-validated here (whole-frame validity)
    and captured ONLY as explicitly-scoped, ``is_billing_usage: False``
-   provider telemetry (observations, turn sums, durable deltas).
+   provider telemetry (observations, turn sums, durable deltas) — plus the one
+   gated occupancy anchor of rule 1 (#219), which is provenance-marked; no
+   other frame-derived value may enter ``completion.usage``.
 
 Issue #102 also retired the magnitude-gate machinery that the old contract
 hung off ``completion.usage`` — the 8x growth gate (#87/#6), the first-turn
@@ -77,6 +86,51 @@ def usage_update_valid(update: Any) -> bool:
     )
 
 
+# Issue #219: provenance markers stamped onto every contract-built completion.usage
+# object (additive ``prompt_tokens_source`` field; ``estimated=True`` keeps its
+# whole-object meaning so canary marker checks stay intact).
+PROMPT_SOURCE_USAGE_UPDATE = "usage_update_occupancy"
+PROMPT_SOURCE_LOCAL_ESTIMATE = "local_estimate"
+
+
+def occupancy_anchor_tokens(used: Any, size: Any) -> int | None:
+    """Validate one usage_update reading as a context-occupancy anchor (#219).
+
+    Every gate fails closed to ``None`` — callers fall back to their local
+    estimate exactly as before this revision: both values must pass
+    :func:`nonnegative_usage_number` (rejects bool/negative/NaN/non-finite and
+    anything non-numeric), and the pair must satisfy ``0 < used <= size``.  A
+    valid pair yields ``int(round(used))``; the lower bound also skips a
+    session's first frame (``used=0``), and an out-of-window reading can never
+    anchor.  Token-scale semantics were unit-determined by measurement on
+    unified-CLI 1.5.29 (issue #219 step-0 probe): per-hop deltas track tokens,
+    not bytes, against a constant window ``size``.
+    """
+    if not nonnegative_usage_number(used) or not nonnegative_usage_number(size):
+        return None
+    used_f = float(used)
+    size_f = float(size)
+    if used_f <= 0.0 or used_f > size_f:
+        return None
+    return int(round(used_f))
+
+
+def last_valid_occupancy(frames: Any) -> int | None:
+    """The anchor of the LAST frame in ``frames`` passing both validity gates (#219).
+
+    Convenience for consumers holding raw session updates; every per-frame rule
+    lives in :func:`occupancy_anchor_tokens` — this module stays the single owner.
+    """
+    anchor = None
+    for u in frames or ():
+        if not usage_update_valid(u):
+            continue
+        a = occupancy_anchor_tokens(u.get("used"), u.get("size"))
+        if a is not None:
+            anchor = a
+    return anchor
+
+
 def estimate_tokens(text: str) -> int:
     """Conservative token estimate (CJK ~1 token/char, other ~1 token/3 chars).
 
@@ -126,7 +180,8 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
-                               reasoning_tokens: int = 0) -> SimpleNamespace:
+                               reasoning_tokens: int = 0, *,
+                               prompt_source: str = PROMPT_SOURCE_LOCAL_ESTIMATE) -> SimpleNamespace:
     """Build the one ``completion.usage`` object shape both engines may return.
 
     Every field is an adapter-local :func:`estimate_tokens` reading over text
@@ -139,6 +194,15 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
     absent bucket is honest where a zero would be a claim.  ``estimated=True``
     marks the provenance for any consumer that can check it; consumers that
     cannot must treat these rows as estimates, not billing (docs).
+
+    Issue #219 revision (unit-determined by measurement on unified-CLI 1.5.29):
+    validated ``usage_update.used`` readings are single-request context
+    OCCUPANCY at token scale, so the last frame passing :func:`occupancy_anchor_tokens`
+    may serve as the prompt-side anchor — stamped onto the same object with an
+    explicit ``prompt_tokens_source`` provenance field while ``estimated=True``
+    keeps its whole-object meaning (canary marker checks stay intact).  The local
+    estimate remains the default and the fallback; the #102 cutoff below is
+    untouched: session/prompt result usage never enters ``completion.usage``.
     """
     prompt = max(0, int(prompt_tokens))
     completion = max(0, int(completion_tokens))
@@ -149,6 +213,7 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
         total_tokens=prompt + completion,
         estimated=True,
     )
+    usage.prompt_tokens_source = str(prompt_source or PROMPT_SOURCE_LOCAL_ESTIMATE)
     if reasoning:
         usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
     return usage

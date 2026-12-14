@@ -1592,12 +1592,13 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                 "pass" if follow_up["same_session_no_new"] else "fail"
             )
 
-            # Usage contract (issue #102 revision): completion.usage carries
-            # only the adapter-local estimate; no surfaced bucket may equal a
-            # server-reported figure (plausible, inflated, or malformed shapes
-            # alike).  Exact-equality collision between an estimate and a
-            # server bucket is possible in principle and negligible at real
-            # traffic magnitudes; a hit is still worth a human look.
+            # Usage contract (issue #102 revision; #219-consistent): completion.usage
+            # carries the adapter-local estimate or the gated occupancy anchor; no
+            # surfaced bucket may equal a server-reported figure (plausible, inflated,
+            # or malformed shapes alike).  An anchored prompt value comes from a
+            # usage_update frame — a different channel than the result breakdown this
+            # comparison reads — so an exact-equality collision with a reported figure
+            # stays negligible and fail-closed: it is still worth a human look.
             observations = getattr(third, "antigravity_usage_observations", None)
             prompt_ids = [entry["frame"].get("id")
                           for entry in out_frames("session/prompt")][:2]

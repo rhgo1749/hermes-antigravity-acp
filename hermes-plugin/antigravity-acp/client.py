@@ -61,14 +61,19 @@ from .hermes_compat import (
 from .native_limit_state import native_limit_registry as native_limit_registry
 from .parked import plugin_config as _plugin_config
 # Turn-usage validity contract: ONE owner for both engines.  completion.usage
-# carries only the contract-built adapter-local estimate; server-reported
-# readings never enter it.  The contract owns frame validity, the local token
-# estimator, and the usage builder (docs/acp-usage-telemetry.md).
+# carries the contract-built object: adapter-local estimate by default, plus
+# the single gated usage_update occupancy anchor of issue #219 (provenance-
+# marked; estimated=True unchanged).  Server-reported session/prompt readings
+# never enter it.  The contract owns frame validity, the local token estimator,
+# the occupancy gates, and the usage builder (docs/acp-usage-telemetry.md).
 from .parked.usage_contract import (
+    PROMPT_SOURCE_LOCAL_ESTIMATE,
+    PROMPT_SOURCE_USAGE_UPDATE,
     estimate_tokens,
     estimated_completion_usage,
     image_estimate_tokens,
     nonnegative_usage_number as nonnegative_usage_number,
+    occupancy_anchor_tokens,
     usage_update_valid as usage_update_valid,
 )
 from .process_teardown import (
@@ -1671,7 +1676,15 @@ class AntigravityACPClient:
                 reasoning_content=reasoning or None,
                 reasoning_details=native_reasoning_details or None,
             )
-            usage_prompt_est = occupancy_est
+            # Issue #219: same gated anchor as the Parked engine — single-owner contract gates decide;
+            # measured occupancy replaces the estimate wholesale (no image add-on on top), provenance
+            # stamped by the builder below. Fallback keeps the previous local-estimate path untouched.
+            _occ_capture = session_result.get("context_occupancy")
+            occ_anchor = (
+                occupancy_anchor_tokens(_occ_capture.get("used"), _occ_capture.get("size"))
+                if isinstance(_occ_capture, dict) else None
+            )
+            usage_prompt_est = occ_anchor if occ_anchor is not None else occupancy_est
             completion = SimpleNamespace(
                 antigravity_native_activity=native_activity,
                 antigravity_tool_bridge=tool_bridge_activity,
@@ -1689,7 +1702,9 @@ class AntigravityACPClient:
                     )
                 ],
                 usage=estimated_completion_usage(
-                    usage_prompt_est, usage_output_est, usage_reasoning_est
+                    usage_prompt_est, usage_output_est, usage_reasoning_est,
+                    prompt_source=(PROMPT_SOURCE_USAGE_UPDATE if occ_anchor is not None
+                                   else PROMPT_SOURCE_LOCAL_ESTIMATE),
                 ),
                 model=session_result.get("effective_model") or model or "antigravity-acp",
             )

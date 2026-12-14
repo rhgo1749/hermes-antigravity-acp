@@ -1,12 +1,24 @@
 # Truthful ACP usage telemetry contract
 
-## The contract (issue #102, revised by the estimated-usage channel)
+## The contract (issue #102, revised by the estimated-usage channel, revised again for the gated occupancy anchor)
 
-`completion.usage` carries **only the adapter-local token estimate** in both
-engines (Replay and Parked-MCP): a CJK-aware count of the text this adapter
-itself pushed into, and received back from, the native session — built by the
-single owner `parked/usage_contract.py::estimated_completion_usage`. **No
-server-reported reading ever enters the channel.** Hermes Core treats
+`completion.usage` carries the adapter-local token estimate in both engines
+(Replay and Parked-MCP): a CJK-aware count of the text this adapter itself
+pushed into, and received back from, the native session — built by the single
+owner `parked/usage_contract.py::estimated_completion_usage`. Since issue
+#219 the prompt side may instead be the **gated occupancy anchor**: the last
+`usage_update` frame passing every contract gate (`usage_update_valid`, both
+values present, `0 < used <= size`) is measured single-request context
+occupancy at token scale — unit-determined by a two-turn isolated probe on
+unified-CLI 1.5.29 (per-hop deltas track tokens, not bytes, against a constant
+window `size`). Promoted anchors are stamped with an explicit
+`prompt_tokens_source` provenance field (`usage_update_occupancy` vs the fallback's `local_estimate`) while
+`estimated=True` keeps its whole-object meaning. Measured caveat carried from
+the probe: the runtime counts its own request framing into `used`, so an
+anchor may exceed the adapter-visible transcript estimate — it is the total
+request context as the runtime counts it, never a billing figure. **No
+server-reported `session/prompt` result reading ever enters the channel** —
+that cutoff is unchanged from #102. Hermes Core treats
 `completion.usage.prompt_tokens` as the authoritative single-request context
 occupancy: `normalize_usage` reconstructs
 `prompt_tokens = input + cache_read + cache_write`, the value seeds the usage
@@ -58,13 +70,16 @@ occupancy. Until then this is an accepted limitation, not a claim of exactness
 closes.
 
 The rule is semantic, not numeric: no magnitude gate can make a consumption sum
-safe as an occupancy anchor, and no gate is needed either — the estimate
-builder has no access to wire readings. The decision is hardcoded in both
-engines (`parked/client.py::_completion`, `client.py` prompt-result handling);
-there is no eligibility flag, no configuration, and no compatibility layer. If
-a future ACP surface ever exposes a verified occupancy source, admitting it is
-a design change to `parked/usage_contract.py` first — never a local engine
-fork.
+safe as an occupancy anchor, and the result breakdown needs none — it never
+enters the channel at all. The gated anchor of issue #219 is the one exception
+by measurement, not by gate-counting: its validity rules (`usage_update_valid`,
+`nonnegative_usage_number`, `0 < used <= size`) are hardcoded in
+`parked/usage_contract.py::occupancy_anchor_tokens`, and both engines consume
+them through that single owner (`parked/conversation.py::_turn_usage`,
+`client.py` completion assembly). There is no eligibility flag, no
+configuration, and no compatibility layer. A future ACP surface exposing a
+different verified occupancy source is likewise a design change to
+`parked/usage_contract.py` first — never a local engine fork.
 
 ### Revision history
 
@@ -73,11 +88,20 @@ fork.
   its usage-less path for every ACP turn — no usage anchor, no per-model usage
   rows, and downstream reports (e.g. `hermes-kanban-capacity`) had to read the
   adapter's own durable store to see ACP usage at all.
-- **estimated-usage channel (this revision):** the channel carries the
+- **estimated-usage channel (v0.13 revision):** the channel carries the
   adapter-local estimate instead of `None`. Contamination stays structurally
   impossible (the builder cannot see server readings), compaction anchors stay
   at transcript scale, and plugin-to-plugin coupling disappears: usage reaches
   consumers exclusively through Core's accounting path.
+- **issue #219 (gated occupancy anchor):** measured on unified-CLI 1.5.29 by a
+  two-turn isolated unit probe — hop deltas of `usage_update.used` track
+  TOKENS (~500-scale) against a constant window `size`, not bytes, and behave
+  as single-request context occupancy (gentle growth, no per-hop multiplication).
+  The last frame passing every contract gate may now serve as the prompt-side
+  anchor of `completion.usage`, stamped with `prompt_tokens_source` provenance;
+  absent/invalid frames fall back to the local estimate exactly as before.
+  The #102 cutoff is untouched: the `session/prompt` result breakdown (per-turn
+  consumption sum) still never enters the channel in any form.
 
 ### Why: the 2026-11-26 production samples (anonymized S1–S4)
 
@@ -110,9 +134,12 @@ in git):
 ## What consumption telemetry still exists (and what it does NOT claim)
 
 `usage_update` frames remain visible as explicitly-scoped, non-billing
-telemetry. Nothing here is an invoice, a quota reading, or a context-occupancy
-claim; the scope label is the static `unverified_server_semantics` for every
-identity (the behavioral-verdict ladder that used to promote it is retired):
+telemetry. Nothing here is an invoice or a quota reading; the scope label is
+the static `unverified_server_semantics` for every identity (the
+behavioral-verdict ladder that used to promote it is retired). The one gated
+exception lives in the contract section above: a frame passing every gate may
+anchor the prompt side of `completion.usage` with provenance marking (#219) —
+that promotion is measured occupancy at token scale, not billing.
 
 ### Two different data classes — what is kept, what is lost
 
@@ -259,10 +286,12 @@ their honest limits are recorded here so nobody re-conflates them.
   `tests/design_c/test_c_usage_store.py` (issue #124 durable writer),
   `tests/test_llm_backend_policy_e2e.py`, `tests/test_121_client_stabilization.py`.
   These prove: on ANY server-reported shape (plausible, inflated, S4,
-  malformed) the usage channel carries only the adapter estimate — never a
-  server reading — consumption telemetry survives with the honest scope, and
-  no gate state exists (`RETIRED_NAMES` removal pin in
-  `tests/test_usage_contract_single_owner.py`).
+  malformed) the usage channel carries only the adapter estimate or the gated
+  occupancy anchor — never a result-breakdown reading — consumption telemetry
+  survives with the honest scope, and no gate state exists (`RETIRED_NAMES`
+  removal pin in `tests/test_usage_contract_single_owner.py`). The #219 gate
+  matrix and fallback shapes live in `tests/test_usage_occupancy_anchor.py`
+  (contract unit) and `tests/design_c/test_c_usage_occupancy.py` (engine).
 - Core boundary (upstream-compatibility job, unmodified Hermes):
   `tests/test_upstream_hermes_runtime_contracts.py` — FULL-PATH regressions
   on the measured S1–S4 incident reports plus C1/C2 controls. RED feeds the
@@ -291,6 +320,9 @@ an endurance test:
   surfaced `completion.usage` is inspected against three independent signals.
   Any surfaced bucket equal to a server-reported figure →
   `surfaced_consumption_sum` FAIL (production breach shape, checked first).
+  Issue #219 relaxes none of these rules: the gated anchor rides usage_update
+  frames — a different channel than the result breakdown compared here — and an
+  anchored value colliding with a reported figure still fails closed.
   Missing usage channel → `usage_channel_missing` FAIL. Marker not strictly
   `estimated=True` → `usage_provenance_unmarked` FAIL. The marker is a stamp
   CONVENTION (a boolean any hand-built object could set), not proof by
@@ -342,7 +374,8 @@ python -m pytest -q \
   tests/test_fake_acp_e2e.py \
   tests/test_121_client_stabilization.py \
   tests/test_usage_telemetry_contract.py \
-  tests/test_usage_contract_single_owner.py
+  tests/test_usage_contract_single_owner.py \
+  tests/test_usage_occupancy_anchor.py
 ```
 
 The upstream-boundary file runs only in the upstream-compatibility job
