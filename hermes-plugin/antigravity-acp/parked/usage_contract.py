@@ -104,6 +104,123 @@ PROMPT_SOURCE_LOCAL_ESTIMATE = "local_estimate"
 # the prompt-side anchor semantics are unchanged).
 CACHE_SOURCE_RATIO_PROJECTION = "session_prompt_ratio_projection"
 
+# Issue #225: provenance marker stamped when the measured per-hop delta chain
+# fills the cache-bucket channel (same additive ``cache_tokens_source`` field).
+# The marker DISTINGUISHES a measured hop delta from the bounded terminal-ratio
+# projection of #222 — both stay capped at the anchor, and every gate miss keeps
+# the absent-bucket behaviour exactly as before.
+CACHE_SOURCE_HOP_DELTA_PROJECTION = "hop_delta_ratio_projection"
+
+
+_TURN_USAGE_FIELDS = ("inputTokens", "cachedReadTokens")
+
+
+def _turn_usage_field(value: Any) -> int | None:
+    """One cumulative per-model-call counter of the vendor-namespaced turnUsage meta."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value >= 0.0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def parse_turn_usage_snapshot(update: Any) -> dict[str, int] | None:
+    """Validate one frame's ``_meta.antigravity.turnUsage`` cumulative readings (#225).
+
+    The unified-CLI runtime attaches per-model-call consumption counters to
+    ``usage_update`` frames under the vendor-namespaced meta key (measured on
+    1.5.29: monotonic within a native session series, one snapshot per model
+    call right before its handoff, and the last snapshot of a prompt equals
+    that prompt's RESULT breakdown).  Exactly two fields feed any projection —
+    ``inputTokens`` and ``cachedReadTokens`` — each passing :func:`_turn_usage_field`
+    (rejects bool/negative/NaN/non-finite/non-integral anything else); every other
+    meta key is ignored.  Fail-closed ``None`` on a non-dict update, any missing
+    link of the meta chain, or an invalid field: callers then keep the
+    absent-bucket behaviour exactly as before issue #225.
+    """
+    if not isinstance(update, dict):
+        return None
+    meta = update.get("_meta")
+    agy = meta.get("antigravity") if isinstance(meta, dict) else None
+    snap = agy.get("turnUsage") if isinstance(agy, dict) else None
+    if not isinstance(snap, dict):
+        return None
+    out: dict[str, int] = {}
+    for field in _TURN_USAGE_FIELDS:
+        value = _turn_usage_field(snap.get(field))
+        if value is None:
+            return None
+        out[field] = value
+    return out
+
+
+def hop_delta_ratio_tokens(prompt_anchor: Any, prev_snapshot: Any, cur_snapshot: Any) -> int | None:
+    """Bounded cache projection from ONE segment's measured delta chain (#225).
+
+    Each engine fold of a multi-hop turn projects the hop deltas it actually
+    consumed instead of sharing a single terminal ratio across N folds (the
+    r/N dilution of issue #225):
+
+        Δinput  = cur.inputTokens      - prev.inputTokens
+        Δcached = cur.cachedReadTokens - prev.cachedReadTokens
+        r = Δcached / (Δinput + Δcached)          in (0, 1]
+        projected = min(anchor, round(r * anchor))
+
+    ``prev_snapshot`` may be ``None`` — the zero baseline of a series' first
+    measured hop.  Every gate fails closed to ``None`` (the cache bucket stays
+    ABSENT, exactly as before):
+
+    - ``prompt_anchor`` must be a positive numeric reading (the gated occupancy
+      anchor of rule 1; engines refuse the projection when no anchor exists);
+    - both snapshots re-validate through :func:`_turn_usage_field` — a stored or
+      forged watermark is never trusted on shape alone;
+    - the series must be MONOTONIC: either field decreasing between ``prev`` and
+      ``cur`` fails closed (a negative delta never projects);
+    - ``Δcached`` must be strictly positive — a cold first hop with zero cache
+      reads has no hit claim to make, so its bucket stays absent;
+    - the delta denominator must be positive (two identical snapshots carry no
+      consumption to project).
+
+    Because ``r <= 1``, the projection can never exceed the anchor: the #219
+    prompt-side semantics, the inclusive split and every occupancy/compaction
+    reading are untouched.
+    """
+    if not nonnegative_usage_number(prompt_anchor):
+        return None
+    anchor = float(prompt_anchor)
+    if anchor <= 0.0:
+        return None
+    prev_in = prev_cac = cur_in = cur_cac = None
+    if prev_snapshot is None:
+        prev_in = prev_cac = 0
+    elif isinstance(prev_snapshot, dict):
+        pi = _turn_usage_field(prev_snapshot.get("inputTokens"))
+        pc = _turn_usage_field(prev_snapshot.get("cachedReadTokens"))
+        if pi is None or pc is None:
+            return None
+        prev_in, prev_cac = pi, pc
+    else:
+        return None
+    if not isinstance(cur_snapshot, dict):
+        return None
+    ci = _turn_usage_field(cur_snapshot.get("inputTokens"))
+    cc = _turn_usage_field(cur_snapshot.get("cachedReadTokens"))
+    if ci is None or cc is None:
+        return None
+    cur_in, cur_cac = ci, cc
+    d_input = cur_in - prev_in
+    d_cached = cur_cac - prev_cac
+    if d_input < 0 or d_cached < 0:
+        return None
+    denom = d_input + d_cached
+    if denom <= 0 or d_cached <= 0:
+        return None
+    ratio = d_cached / denom
+    projected = min(int(anchor), int(round(ratio * int(anchor))))
+    return max(0, projected)
+
 
 def occupancy_anchor_tokens(used: Any, size: Any) -> int | None:
     """Validate one usage_update reading as a context-occupancy anchor (#219).
@@ -236,7 +353,8 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
 def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
                                reasoning_tokens: int = 0, *,
                                prompt_source: str = PROMPT_SOURCE_LOCAL_ESTIMATE,
-                               cache_read_projection: int | None = None) -> SimpleNamespace:
+                               cache_read_projection: int | None = None,
+                               cache_source: str = CACHE_SOURCE_RATIO_PROJECTION) -> SimpleNamespace:
     """Build the one ``completion.usage`` object shape both engines may return.
 
     Every field is an adapter-local :func:`estimate_tokens` reading over text
@@ -278,9 +396,11 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
     if reasoning:
         usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
     if cache_read_projection is not None and int(cache_read_projection) > 0:
-        # Issue #222: the bounded ratio projection rides the cache-bucket channel only.
+        # Issue #222/#225: the bounded ratio projection rides the cache-bucket channel only;
+        # ``cache_source`` distinguishes the measured hop-delta chain (#225) from the
+        # terminal-ratio fallback (#222), defaulting to the latter for existing callers.
         usage.prompt_tokens_details = SimpleNamespace(cached_tokens=int(cache_read_projection))
-        usage.cache_tokens_source = CACHE_SOURCE_RATIO_PROJECTION
+        usage.cache_tokens_source = str(cache_source or CACHE_SOURCE_RATIO_PROJECTION)
     return usage
 
 

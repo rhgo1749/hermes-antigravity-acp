@@ -72,6 +72,11 @@ CONTRACT_NAMES = {
     # Issue #222: the bounded cache-hit ratio projection gate and its marker.
     "cache_ratio_tokens",
     "CACHE_SOURCE_RATIO_PROJECTION",
+    # Issue #225: the measured per-hop delta chain — frame meta parser, delta projection
+    # gate and its distinguishing provenance marker.
+    "parse_turn_usage_snapshot",
+    "hop_delta_ratio_tokens",
+    "CACHE_SOURCE_HOP_DELTA_PROJECTION",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 

@@ -40,6 +40,16 @@ see no change. Any gate miss — including runtimes whose result usage lacks the
 absent segment rather than printing a misleading zero. Because r ≤ 1 the projection can
 never exceed the anchor, so a >100% hit rate is impossible before consumer-side clamps.
 
+Issue #225 evolves that single exception from one terminal ratio into a measured per-hop
+chain: the runtime's `usage_update` frames may carry `_meta.antigravity.turnUsage` —
+cumulative per-model-call counters, monotonic within a native session series and equal to
+the prompt's RESULT breakdown at its last snapshot. Each fold then projects its own
+consumed deltas (Δcached/(Δinput+Δcached), same cap and marker channel, stamped
+`hop_delta_ratio_projection`) instead of sharing one terminal ratio across N folds — the
+r/N session dilution measured after #223 ends. Every gate miss (non-monotonic rebase,
+cold zero-read hop, absent meta) falls back to the bounded #222 terminal projection or
+stays absent, so no shape regresses and the Replay lane is untouched.
+
 The estimate is honest about what it is: an adapter-observed lower bound at
 transcript scale, deliberately missing the cache buckets by default (absence is honest;
 a zero would be a claim), with only the #222 bounded ratio projection able to fill them
@@ -122,6 +132,18 @@ different verified occupancy source is likewise a design change to
   A read-only seam probe against installed Core normalization confirmed inclusive
   handling without double-count (the canonical prompt property stays exactly at the
   anchor; buckets sum back to it). Every gate miss keeps today's absent-bucket behaviour.
+- **issue #225 (measured per-hop delta projection):** the preserved hop-probe evidence on
+  unified-CLI 1.5.29 showed `usage_update` frames carrying `_meta.antigravity.turnUsage` —
+  cumulative per-model-call counters, monotonic within a native session series, one snapshot
+  right before each handoff, and the last prompt's final snapshot equal to its RESULT
+  breakdown. Each fold now projects ITS OWN consumed deltas (Δcached/(Δinput+Δcached) onto
+  the anchor, capped, stamped `hop_delta_ratio_projection`) instead of sharing one terminal
+  ratio across N folds — ending the r/N session dilution measured after #223. Non-monotonic
+  observations rebase the chain fail-closed (that segment's bucket stays absent); a cold
+  first hop with zero cache reads projects nothing; meta absence anywhere falls back to the
+  bounded #222 terminal projection unchanged, so the Replay lane and the 1.5.2 standalone
+  keep exactly their previous behaviour. The chain resets with the native session identity
+  only — handoff resumes keep measuring across hops (the dilution fix depends on it).
 
 ### Why: the 2026-11-26 production samples (anonymized S1–S4)
 
@@ -322,7 +344,11 @@ their honest limits are recorded here so nobody re-conflates them.
   matrix and fallback shapes live in `tests/test_usage_occupancy_anchor.py`
   (contract unit) and `tests/design_c/test_c_usage_occupancy.py` (engine). The #222
   projection gate matrix lives in `tests/test_cache_ratio_projection.py` (contract
-  unit) and `tests/design_c/test_cache_ratio_parity.py` (engine); the inclusive-
+  unit) and `tests/design_c/test_cache_ratio_parity.py` (engine); the #225 hop-delta
+  gates live in `tests/test_hop_delta_projection.py` (contract unit, including the
+  simulated sixty-fold dilution resolution) and `tests/design_c/test_hop_delta_parity.py`
+  (engine parity: per-segment measured buckets, non-monotonic fail-closed + recovery,
+  meta-absent terminal fallback); the inclusive-
   normalization seam pin rides `tests/test_upstream_hermes_runtime_contracts.py`.
 - Core boundary (upstream-compatibility job, unmodified Hermes):
   `tests/test_upstream_hermes_runtime_contracts.py` — FULL-PATH regressions
