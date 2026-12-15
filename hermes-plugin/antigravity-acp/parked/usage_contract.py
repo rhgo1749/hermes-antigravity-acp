@@ -111,6 +111,18 @@ CACHE_SOURCE_RATIO_PROJECTION = "session_prompt_ratio_projection"
 # the absent-bucket behaviour exactly as before.
 CACHE_SOURCE_HOP_DELTA_PROJECTION = "hop_delta_ratio_projection"
 
+# Issue #225 carry-forward: provenance marker stamped when the LAST MEASURED hop ratio is
+# projected across an intermediate fold whose usage_update frame has not landed yet — the
+# cumulative turnUsage series simply repeats while the next snapshot is in flight, and a
+# zero-delta fold would otherwise drop its cache bucket to absent (the dashboard hit-share
+# distortion this fixes).  The carried value is capped at the fold's PROMPT SCALE — the gated
+# occupancy anchor when one exists, else the adapter-local estimate for real operational gap
+# folds whose frames never landed in the segment — so the inclusive bound stays untouched.
+# Every reset path fails closed to absent: a measured true miss, a non-monotonic rebase, or a
+# session retire all keep the carried ratio None (as does a standalone runtime without the
+# vendor turnUsage meta), blocking this channel 100% wherever no measurement ever landed.
+CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD = "hop_delta_ratio_carry_forward"
+
 
 _TURN_USAGE_FIELDS = ("inputTokens", "cachedReadTokens")
 
@@ -220,6 +232,50 @@ def hop_delta_ratio_tokens(prompt_anchor: Any, prev_snapshot: Any, cur_snapshot:
     ratio = d_cached / denom
     projected = min(int(anchor), int(round(ratio * int(anchor))))
     return max(0, projected)
+
+
+def hop_delta_measured_ratio(prev_snapshot: Any, cur_snapshot: Any) -> float | None:
+    """The raw measured hit ratio of ONE segment delta chain — carry-forward owner (#225).
+
+    Same validation and monotonicity gates as :func:`hop_delta_ratio_tokens`, minus the
+    anchor (the ratio itself is anchor-free), returning ``Δcached / (Δinput + Δcached)``:
+
+    - ``None`` when nothing was observed: identical snapshots (the next frame has not
+      landed yet — exactly the gap this carries across), invalid shapes, or a
+      non-monotonic series;
+    - ``0.0`` on a measured TRUE MISS (Δinput > 0, Δcached == 0): the engine resets its
+      carried ratio rather than projecting a stale shape across a real cache miss;
+    - otherwise ``r ∈ (0, 1]``, which the engine may carry forward across intermediate
+      folds whose frames have not landed yet — capped at the fold's prompt scale (the gated
+      occupancy anchor when one exists, else the adapter-local estimate), so the #219
+      prompt-side semantics and every occupancy reading stay put.
+    """
+    prev_in = prev_cac = cur_in = cur_cac = None
+    if prev_snapshot is None:
+        prev_in = prev_cac = 0
+    elif isinstance(prev_snapshot, dict):
+        pi = _turn_usage_field(prev_snapshot.get("inputTokens"))
+        pc = _turn_usage_field(prev_snapshot.get("cachedReadTokens"))
+        if pi is None or pc is None:
+            return None
+        prev_in, prev_cac = pi, pc
+    else:
+        return None
+    if not isinstance(cur_snapshot, dict):
+        return None
+    ci = _turn_usage_field(cur_snapshot.get("inputTokens"))
+    cc = _turn_usage_field(cur_snapshot.get("cachedReadTokens"))
+    if ci is None or cc is None:
+        return None
+    cur_in, cur_cac = ci, cc
+    d_input = cur_in - prev_in
+    d_cached = cur_cac - prev_cac
+    if d_input < 0 or d_cached < 0:
+        return None
+    denom = d_input + d_cached
+    if denom <= 0:
+        return None
+    return d_cached / denom
 
 
 def occupancy_anchor_tokens(used: Any, size: Any) -> int | None:

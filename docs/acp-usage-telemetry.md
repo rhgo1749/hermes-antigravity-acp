@@ -46,9 +46,16 @@ cumulative per-model-call counters, monotonic within a native session series and
 the prompt's RESULT breakdown at its last snapshot. Each fold then projects its own
 consumed deltas (Δcached/(Δinput+Δcached), same cap and marker channel, stamped
 `hop_delta_ratio_projection`) instead of sharing one terminal ratio across N folds — the
-r/N session dilution measured after #223 ends. Every gate miss (non-monotonic rebase,
-cold zero-read hop, absent meta) falls back to the bounded #222 terminal projection or
-stays absent, so no shape regresses and the Replay lane is untouched.
+r/N session dilution measured after #223 ends. An intermediate fold whose next frame has not
+landed yet (the cumulative series simply repeats — Δinput == 0 and Δcached == 0) now carries
+the last MEASURED ratio forward under `hop_delta_ratio_carry_forward` instead of dropping its
+bucket to absent while consumption keeps flowing; the carried value is capped at the fold's
+prompt scale — the gated occupancy anchor when one exists, else the adapter-local estimate for
+the real operational gap folds whose frames never landed in the segment (segment boundaries
+clear the anchor). A measured true miss (Δinput > 0, Δcached == 0), a non-monotonic rebase or
+a retire resets the carried ratio fail-closed. Every other gate miss
+(non-monotonic rebase, cold zero-read hop, absent meta) falls back to the bounded #222 terminal
+projection or stays absent, so no shape regresses and the Replay lane is untouched.
 
 The estimate is honest about what it is: an adapter-observed lower bound at
 transcript scale, deliberately missing the cache buckets by default (absence is honest;
@@ -138,7 +145,13 @@ different verified occupancy source is likewise a design change to
   right before each handoff, and the last prompt's final snapshot equal to its RESULT
   breakdown. Each fold now projects ITS OWN consumed deltas (Δcached/(Δinput+Δcached) onto
   the anchor, capped, stamped `hop_delta_ratio_projection`) instead of sharing one terminal
-  ratio across N folds — ending the r/N session dilution measured after #223. Non-monotonic
+  ratio across N folds — ending the r/N session dilution measured after #223. Folds whose
+  frames have not landed yet carry the last measured ratio forward (`hop_delta_ratio_carry_forward`,
+  capped at the fold's prompt scale — anchor or local estimate — same inclusive bound) instead
+  of dropping to absent while the next snapshot is merely in flight; the real operational gap
+  folds arrive with no frame at all (segment boundaries clear the anchor), which is the
+  dashboard hit-share distortion fix. A true miss, a rebase or a retire resets it fail-closed.
+  Non-monotonic
   observations rebase the chain fail-closed (that segment's bucket stays absent); a cold
   first hop with zero cache reads projects nothing; meta absence anywhere falls back to the
   bounded #222 terminal projection unchanged, so the Replay lane and the 1.5.2 standalone
@@ -346,9 +359,13 @@ their honest limits are recorded here so nobody re-conflates them.
   projection gate matrix lives in `tests/test_cache_ratio_projection.py` (contract
   unit) and `tests/design_c/test_cache_ratio_parity.py` (engine); the #225 hop-delta
   gates live in `tests/test_hop_delta_projection.py` (contract unit, including the
-  simulated sixty-fold dilution resolution) and `tests/design_c/test_hop_delta_parity.py`
+  simulated sixty-fold dilution resolution and the carry-forward ratio gates — None vs
+  0.0 true-miss distinction) and `tests/design_c/test_hop_delta_parity.py`
   (engine parity: per-segment measured buckets, non-monotonic fail-closed + recovery,
-  meta-absent terminal fallback); the inclusive-
+  meta-absent terminal fallback, and the carry-forward witnesses — frame-gap folds keep
+  the ρ/(1+ρ) hit share on both prompt scales (anchor-present and frameless local-estimate
+  operational shapes), true miss / cold start / dirty rebase / retire all suppress);
+  the inclusive-
   normalization seam pin rides `tests/test_upstream_hermes_runtime_contracts.py`.
 - Core boundary (upstream-compatibility job, unmodified Hermes):
   `tests/test_upstream_hermes_runtime_contracts.py` — FULL-PATH regressions

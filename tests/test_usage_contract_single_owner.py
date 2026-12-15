@@ -77,6 +77,10 @@ CONTRACT_NAMES = {
     "parse_turn_usage_snapshot",
     "hop_delta_ratio_tokens",
     "CACHE_SOURCE_HOP_DELTA_PROJECTION",
+    # Issue #225 carry-forward: the raw measured-ratio owner (None/0.0/r gates) and the
+    # marker distinguishing a carried gap fold from a measured projection.
+    "hop_delta_measured_ratio",
+    "CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 
@@ -272,6 +276,9 @@ def test_engines_import_the_contract_objects_themselves(monkeypatch, tmp_path) -
     assert client.nonnegative_usage_number is contract.nonnegative_usage_number
     assert client.estimate_tokens is contract.estimate_tokens
     assert conversation.usage_update_valid is contract.usage_update_valid
+    # Issue #225 carry-forward: the ratio owner rides through the engine's import too —
+    # a hand-copied twin in conversation.py fails here even when every gate agrees.
+    assert conversation.hop_delta_measured_ratio is contract.hop_delta_measured_ratio
 
 
 def test_replay_registry_delegates_usage_writes_to_the_store(monkeypatch, tmp_path) -> None:
