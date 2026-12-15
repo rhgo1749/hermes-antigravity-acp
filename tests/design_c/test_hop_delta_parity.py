@@ -228,6 +228,42 @@ def test_carry_forward_spans_the_frame_gap_and_keeps_the_hit_share(tmp_path):
         conv.close()
 
 
+def test_frameless_gap_fold_carries_onto_the_local_estimate(tmp_path):
+    """The operational shape behind the dashboard distortion: a resumed segment where NO
+    usage_update frame lands at all. The segment boundary cleared the occupancy anchor, so
+    the fold rides the adapter-local estimate — carry-forward still fires off the session-
+    scoped measured ratio (min()-capped, beside the prompt side), covering exactly the gap
+    folds whose frames never arrived while consumption kept flowing."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import (
+        CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD, CACHE_SOURCE_HOP_DELTA_PROJECTION,
+        PROMPT_SOURCE_LOCAL_ESTIMATE)
+    script = [
+        [_hop_step(12_000, CF_SA), {"call": {"name": "fetch", "arguments": {"k": "a"}}}],
+        [{"text": "gap fold with no frame in flight"}],
+    ]
+    conv, _ = make_conv(tmp_path, script)
+    try:
+        msgs = [SYS, {"role": "user", "content": "q"}]
+        r1 = conv.run(msgs, TOOLS, "m")
+        u1 = _completion(r1, "m").usage
+        # Segment 1 measured its own hop off the frame and booked ρ = 0.9.
+        assert u1.prompt_tokens == 12_000
+        assert u1.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], ["A"])]
+        r2 = conv.run(msgs, TOOLS, "m")   # prompt 2: NO frame lands at all
+        u2 = _completion(r2, "m").usage
+        assert u2.prompt_tokens_source == PROMPT_SOURCE_LOCAL_ESTIMATE  # anchor cleared
+        assert u2.prompt_tokens > 0
+        bucket = _bucket(u2)
+        assert bucket is not None                              # the gap fold carries forward
+        assert bucket <= u2.prompt_tokens                      # inclusive bound (#102 invariant)
+        assert bucket == min(u2.prompt_tokens, round(0.9 * u2.prompt_tokens))
+        assert u2.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD
+    finally:
+        conv.close()
+
+
 def test_carry_forward_true_miss_resets_the_ratio(tmp_path):
     """A new frame with Δinput > 0 and Δcached == 0 is a MEASURED cache miss: the fold projects
     nothing, resets the carried ratio inside itself, and every later gap fold stays absent —

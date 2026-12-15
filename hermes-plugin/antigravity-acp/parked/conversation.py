@@ -2660,13 +2660,16 @@ class Conversation:
         # #222 terminal ratio, and both require a valid anchor (the local-estimate fallback
         # never projects); a miss leaves the cache bucket absent, exactly as before. The
         # segment baseline advances at every fold so one snapshot pair never projects twice.
-        # Carry-forward sits between the two: a fold whose usage_update frame has NOT landed
-        # yet sees an unchanged cumulative series (Δinput == 0 and Δcached == 0) — dropping
-        # its bucket to absent there is what dragged the dashboard hit share down while the
-        # next snapshot was merely in flight, so it projects the last measured ratio under
-        # the carry-forward marker instead. Bookkeeping runs first: whenever a measurement
-        # lands it replaces the carried value (0.0 — a measured true miss — resets it), and
-        # identical snapshots leave it untouched.
+        # Issue #225 carry-forward sits between them on the fold's PROMPT SCALE instead: a
+        # fold whose usage_update frame has NOT landed yet sees an unchanged cumulative series
+        # (Δinput == 0 and Δcached == 0) — dropping its bucket to absent there is what dragged
+        # the dashboard hit share down while the next snapshot was merely in flight. The real
+        # operational gap folds often arrive with NO frame at all: the segment boundary cleared
+        # the occupancy anchor while the session-scoped measured ratio survives, so this branch
+        # needs only a positive prompt estimate (the anchor when one exists — then prompt_est
+        # IS the anchor — else the adapter-local estimate) plus the clean unchanged chain.
+        # Bookkeeping runs first: whenever a measurement lands it replaces the carried value
+        # (0.0 — a measured true miss — resets it), and identical snapshots leave it untouched.
         cache_projection = None
         cache_source = CACHE_SOURCE_RATIO_PROJECTION
         if self._hop_wm is not None:
@@ -2678,14 +2681,16 @@ class Conversation:
             hop_proj = hop_delta_ratio_tokens(anchor, self._hop_seg_base, self._hop_wm)
         if hop_proj is not None and hop_proj > 0:
             cache_projection, cache_source = hop_proj, CACHE_SOURCE_HOP_DELTA_PROJECTION
-        elif (anchor is not None and not self._hop_dirty
+        elif (prompt_est > 0 and not self._hop_dirty
                 and self._last_hop_ratio is not None
                 and self._hop_wm is not None and self._hop_seg_base == self._hop_wm):
             # Issue #225 carry-forward: no new frame landed for this fold — project the last
-            # measured ratio onto the anchor under the distinguishing marker. Same cap and
-            # inclusive bound as the measured projection (the bucket rides beside, never past,
-            # the anchor), so #102 occupancy semantics are untouched.
-            carried = min(int(anchor), int(round(self._last_hop_ratio * int(anchor))))
+            # measured ratio onto the fold's prompt scale under the distinguishing marker.
+            # min() keeps the inclusive bound (the bucket rides beside, never past, the prompt
+            # side) and #102 occupancy semantics are untouched. Every reset path keeps
+            # _last_hop_ratio None — standalone without turnUsage meta, cold start, true miss,
+            # non-monotonic rebase, retire — so this branch stays 100% blocked there.
+            carried = min(int(prompt_est), int(round(self._last_hop_ratio * int(prompt_est))))
             cache_projection, cache_source = max(0, carried), CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD
         elif anchor is not None and isinstance(self._turn_prompt_usage, dict):
             pru = self._turn_prompt_usage

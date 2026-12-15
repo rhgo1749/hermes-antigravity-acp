@@ -115,9 +115,12 @@ CACHE_SOURCE_HOP_DELTA_PROJECTION = "hop_delta_ratio_projection"
 # projected across an intermediate fold whose usage_update frame has not landed yet — the
 # cumulative turnUsage series simply repeats while the next snapshot is in flight, and a
 # zero-delta fold would otherwise drop its cache bucket to absent (the dashboard hit-share
-# distortion this fixes).  Same validation family as the measured projection: the carried
-# value stays capped at the anchor (inclusive bound untouched), and every reset path — a
-# measured true miss, a non-monotonic rebase, a session retire — fails closed to absent.
+# distortion this fixes).  The carried value is capped at the fold's PROMPT SCALE — the gated
+# occupancy anchor when one exists, else the adapter-local estimate for real operational gap
+# folds whose frames never landed in the segment — so the inclusive bound stays untouched.
+# Every reset path fails closed to absent: a measured true miss, a non-monotonic rebase, or a
+# session retire all keep the carried ratio None (as does a standalone runtime without the
+# vendor turnUsage meta), blocking this channel 100% wherever no measurement ever landed.
 CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD = "hop_delta_ratio_carry_forward"
 
 
@@ -243,8 +246,9 @@ def hop_delta_measured_ratio(prev_snapshot: Any, cur_snapshot: Any) -> float | N
     - ``0.0`` on a measured TRUE MISS (Δinput > 0, Δcached == 0): the engine resets its
       carried ratio rather than projecting a stale shape across a real cache miss;
     - otherwise ``r ∈ (0, 1]``, which the engine may carry forward across intermediate
-      folds whose frames have not landed yet — capped at the anchor exactly like the
-      measured projection, so the #219 prompt side and every occupancy reading stay put.
+      folds whose frames have not landed yet — capped at the fold's prompt scale (the gated
+      occupancy anchor when one exists, else the adapter-local estimate), so the #219
+      prompt-side semantics and every occupancy reading stay put.
     """
     prev_in = prev_cac = cur_in = cur_cac = None
     if prev_snapshot is None:
