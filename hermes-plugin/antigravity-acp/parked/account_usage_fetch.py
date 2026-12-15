@@ -194,21 +194,34 @@ def _parse_envelope(text: str) -> dict[str, Any] | None:
     return {"description": str(data.get("description") or ""), "groups": groups if isinstance(groups, list) else []}
 
 
+_MODELS_SUFFIX_RE = re.compile(r"\s+models$", re.IGNORECASE)
+
+
+def _short_group(group_name: str) -> str:
+    """Trim a trailing ' models' suffix from a group label; empty result keeps the original."""
+    shortened = _MODELS_SUFFIX_RE.sub("", group_name, count=1).strip()
+    return shortened or group_name
+
+
 def _lane_windows(tag: str | None, group_name: str, bucket: Mapping[str, Any]) -> dict[str, Any] | None:
     """One measured bucket → prepared window dict (assembly types stay core-side)."""
     fraction = bucket.get("remaining_fraction")
     if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
         return None
     used_percent = max(0.0, min(100.0, (1.0 - float(fraction)) * 100.0))
-    name = str(bucket.get("name") or "").strip() or str(bucket.get("id") or "limit")
-    if tag and group_name:
-        label = f"{tag} · {group_name} · {name}"
+    display = (str(bucket.get("window") or "").strip()
+               or str(bucket.get("name") or "").strip()
+               or str(bucket.get("id") or "").strip()
+               or "limit")
+    grp = _short_group(group_name) if group_name else ""
+    if tag and grp:
+        label = f"{tag} · {grp} · {display}"
     elif tag:
-        label = f"{tag} · {name}"
-    elif group_name:
-        label = f"{group_name} · {name}"
+        label = f"{tag} · {display}"
+    elif grp:
+        label = f"{grp} · {display}"
     else:
-        label = name
+        label = display
     return {
         "label": label,
         "used_percent": round(used_percent, 4),
@@ -341,10 +354,6 @@ def prepare_usage_payload(
                 lanes_raw[tag] = row["data"]
         else:
             details_out.append(f"{tag}: unavailable ({row['cause']})")
-    for row in ok:
-        desc = str((row.get("data") or {}).get("description") or "").strip()
-        if desc and desc not in details_out:
-            details_out.append(desc)
 
     prepared: dict[str, Any] = {
         "provider": provider_slug,

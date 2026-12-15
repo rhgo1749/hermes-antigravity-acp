@@ -120,10 +120,9 @@ def test_multi_lane_windows_tags_and_raw_shape(tmp_path, monkeypatch):
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
-    assert labels == ["lane-a · Gemini Models · Weekly Limit Remaining",
-                      "lane-a · Gemini Models · Five Hour Limit Remaining",
-                      "lane-b · Gemini Models · Weekly Limit Remaining",
-                      "lane-b · Gemini Models · Five Hour Limit Remaining"]
+    assert labels == ["lane-a · Gemini · weekly", "lane-a · Gemini · 5h",
+                      "lane-b · Gemini · weekly", "lane-b · Gemini · 5h"]
+    assert prepared["details"] == ()            # healthy fetch: no boilerplate detail rows
     weekly = prepared["windows"][0]
     assert weekly["used_percent"] == 20.0          # (1 - 0.8) * 100
     assert weekly["reset_at"] is not None and weekly["reset_at"].tzinfo is timezone.utc
@@ -174,10 +173,8 @@ def test_multi_group_same_lane_labels_stay_distinct(tmp_path, monkeypatch):
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
-    assert labels == ["lane-a · Group A · Weekly Limit Remaining",
-                      "lane-a · Group A · Five Hour Limit Remaining",
-                      "lane-a · Group B · Weekly Limit Remaining",
-                      "lane-a · Group B · Five Hour Limit Remaining"]
+    assert labels == ["lane-a · Group A · weekly", "lane-a · Group A · 5h",
+                      "lane-a · Group B · weekly", "lane-a · Group B · 5h"]
     assert len(set(labels)) == 4                     # the reported duplicate-label bug, pinned
     assert len(rec.calls) == 1                       # one lane query, both groups ride along
 
@@ -188,6 +185,24 @@ def test_lane_window_label_combination_matrix():
     assert AAF._lane_windows("lane-a", "", b)["label"] == "lane-a · N"                     # group absent
     assert AAF._lane_windows(None, "Group B", b)["label"] == "Group B · N"                 # single lane
     assert AAF._lane_windows(None, "", b)["label"] == "N"                                  # bare name
+
+
+def test_lane_window_display_prefers_window_token():
+    base = {"remaining_fraction": 0.5}
+    assert AAF._lane_windows("lane-a", "Group A", {**base, "window": "5h", "name": "N"})["label"] == "lane-a · Group A · 5h"   # window wins
+    assert AAF._lane_windows("lane-a", "Group A", {"name": "N", **base})["label"] == "lane-a · Group A · N"                    # name fallback
+    assert AAF._lane_windows("lane-a", "Group A", {"id": "lim-1", **base})["label"] == "lane-a · Group A · lim-1"              # id fallback
+    assert AAF._lane_windows("lane-a", "Group A", {**base})["label"] == "lane-a · Group A · limit"                             # last resort
+    assert AAF._lane_windows(None, "", {"window": "  ", "name": "N", **base})["label"] == "N"                                  # blank window → name
+
+
+def test_group_label_trims_models_suffix():
+    b = {"name": "N", "remaining_fraction": 0.5}
+    assert AAF._lane_windows(None, "Gemini Models", b)["label"] == "Gemini · N"              # suffix trimmed
+    assert AAF._lane_windows(None, "Claude and GPT models", b)["label"] == "Claude and GPT · N"  # case-insensitive
+    assert AAF._lane_windows("lane-a", "GEMINI MODELS", b)["label"] == "lane-a · GEMINI · N"   # mid-label kept
+    assert AAF._lane_windows(None, "models", b)["label"] == "models · N"                      # empty result keeps original
+    assert AAF._short_group("Group A") == "Group A"                                           # no suffix untouched
 
 
 def test_partial_failure_renders_successful_lanes_only(tmp_path, monkeypatch):
@@ -204,8 +219,8 @@ def test_partial_failure_renders_successful_lanes_only(tmp_path, monkeypatch):
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
     assert all(w["label"].startswith("lane-a") for w in prepared["windows"])
-    details = list(prepared["details"])
-    assert any(d.startswith("lane-b: unavailable (rc=1)") for d in details)
+    # partial failure: cause rows only — never the payload's boilerplate description
+    assert tuple(prepared["details"]) == ("lane-b: unavailable (rc=1)",)
     blob = json.dumps(prepared, default=str)
     # cause tokens only — vendor stderr text never rides along anywhere
     assert "token=***" not in blob and "opaque" not in blob
@@ -253,8 +268,8 @@ def test_ambient_single_query_env_passthrough(tmp_path, monkeypatch):
     assert prepared is not None and len(rec.calls) == 1
     env = rec.calls[0]["env"]
     assert not any(k.startswith("ACP_MUX_") for k in env)   # replica strips mux keys even ambient
-    assert prepared["raw"]["groups"][0]["name"] == "Gemini Models"  # raw = command.data directly
-    assert prepared["windows"][0]["label"].startswith("Gemini Models · ")
+    assert prepared["raw"]["groups"][0]["name"] == "Gemini Models"  # raw = command.data directly (untrimmed)
+    assert prepared["windows"][0]["label"].startswith("Gemini · ")   # label trims the suffix; window token first
 
 
 def test_lane_env_replica_pins(tmp_path, monkeypatch):
