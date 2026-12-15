@@ -56,6 +56,7 @@ from ._hermes_seam import (
 from ._upstream import _AUTH_RE, _RATE_LIMIT_RE, get_hermes_home
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
+    CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD,
     CACHE_SOURCE_HOP_DELTA_PROJECTION,
     CACHE_SOURCE_RATIO_PROJECTION,
     PROMPT_SOURCE_LOCAL_ESTIMATE,
@@ -63,6 +64,7 @@ from .usage_contract import (
     cache_ratio_tokens,
     estimate_tokens,
     estimated_completion_usage,
+    hop_delta_measured_ratio,
     hop_delta_ratio_tokens,
     image_estimate_tokens,
     occupancy_anchor_tokens,
@@ -1513,6 +1515,15 @@ class Conversation:
         self._hop_wm: dict[str, int] | None = None
         self._hop_seg_base: dict[str, int] | None = None
         self._hop_dirty = False
+        # Issue #225 carry-forward: the last MEASURED positive hop ratio of this session series.
+        # A fold whose usage_update frame has not landed yet sees an unchanged cumulative series
+        # (``_hop_seg_base == _hop_wm``, Δinput == 0 and Δcached == 0) — dropping its cache bucket
+        # to absent there dragged the dashboard hit share down while frames were merely in flight.
+        # Such a fold now projects ``min(anchor, round(_last_hop_ratio * anchor))`` under the
+        # carry-forward marker instead. The ratio is stored under self.lock whenever a valid
+        # measurement lands and reset to None on retire, non-monotonic rebase, and a measured
+        # TRUE MISS (Δinput > 0, Δcached == 0) so no stale shape ever projects over a real miss.
+        self._last_hop_ratio: float | None = None
         self.images = _Images()  # image numbering of the current ACP session
         self._seen_sys_msgs: set[str] = set()  # sha256 of large <system-message> blocks already sent in this session
         self.fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)  # unguessable to tool output, stable across replays
@@ -2371,6 +2382,8 @@ class Conversation:
         self._hop_wm = None
         self._hop_seg_base = None
         self._hop_dirty = False
+        # Issue #225 carry-forward: the carried ratio belongs to the retired series only.
+        self._last_hop_ratio = None
         self.retire_reason = reason
         self.handed = []
         self._pending_prompts = []
@@ -2477,10 +2490,13 @@ class Conversation:
                     self._hop_wm = dict(snap)
                 else:
                     # Non-monotonic series: fail closed for this segment (no hop projection)
-                    # and rebase the chain forward from the offending observation.
+                    # and rebase the chain forward from the offending observation. The carried
+                    # ratio belonged to the pre-rebase series — reset it so no stale shape can
+                    # project across the rebase gap (#225 carry-forward).
                     self._hop_dirty = True
                     self._hop_wm = dict(snap)
                     self._hop_seg_base = dict(snap)
+                    self._last_hop_ratio = None
         # Frames feed the OCCUPANCY and telemetry channels only; server-reported
         # readings never feed ``completion.usage`` (usage_contract rule 1 — that
         # channel carries only this adapter's own text estimate).
@@ -2621,8 +2637,10 @@ class Conversation:
         here (#102 cutoff stays); its bounded cache-hit ratio may fill the
         cache-bucket channel through :func:`cache_ratio_tokens` when a gated
         anchor exists (#222), behind the measured per-hop delta chain of #225 —
-        each fold prefers its own consumed deltas and falls back to the terminal
-        ratio on any gate miss.  Without a valid anchor the prompt side falls back
+        each fold prefers its own consumed deltas, carries the last measured
+        ratio forward across folds whose frames have not landed yet (the
+        carry-forward marker), and falls back to the terminal ratio on any other
+        gate miss.  Without a valid anchor the prompt side falls back
         to the adapter-local estimate exactly as before #219.
         """
         reasoning_est = estimate_tokens("".join(self.reasoning))
@@ -2642,13 +2660,33 @@ class Conversation:
         # #222 terminal ratio, and both require a valid anchor (the local-estimate fallback
         # never projects); a miss leaves the cache bucket absent, exactly as before. The
         # segment baseline advances at every fold so one snapshot pair never projects twice.
+        # Carry-forward sits between the two: a fold whose usage_update frame has NOT landed
+        # yet sees an unchanged cumulative series (Δinput == 0 and Δcached == 0) — dropping
+        # its bucket to absent there is what dragged the dashboard hit share down while the
+        # next snapshot was merely in flight, so it projects the last measured ratio under
+        # the carry-forward marker instead. Bookkeeping runs first: whenever a measurement
+        # lands it replaces the carried value (0.0 — a measured true miss — resets it), and
+        # identical snapshots leave it untouched.
         cache_projection = None
         cache_source = CACHE_SOURCE_RATIO_PROJECTION
+        if self._hop_wm is not None:
+            measured_ratio = hop_delta_measured_ratio(self._hop_seg_base, self._hop_wm)
+            if measured_ratio is not None:
+                self._last_hop_ratio = measured_ratio if measured_ratio > 0.0 else None
         hop_proj: int | None = None
         if anchor is not None and not self._hop_dirty:
             hop_proj = hop_delta_ratio_tokens(anchor, self._hop_seg_base, self._hop_wm)
         if hop_proj is not None and hop_proj > 0:
             cache_projection, cache_source = hop_proj, CACHE_SOURCE_HOP_DELTA_PROJECTION
+        elif (anchor is not None and not self._hop_dirty
+                and self._last_hop_ratio is not None
+                and self._hop_wm is not None and self._hop_seg_base == self._hop_wm):
+            # Issue #225 carry-forward: no new frame landed for this fold — project the last
+            # measured ratio onto the anchor under the distinguishing marker. Same cap and
+            # inclusive bound as the measured projection (the bucket rides beside, never past,
+            # the anchor), so #102 occupancy semantics are untouched.
+            carried = min(int(anchor), int(round(self._last_hop_ratio * int(anchor))))
+            cache_projection, cache_source = max(0, carried), CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD
         elif anchor is not None and isinstance(self._turn_prompt_usage, dict):
             pru = self._turn_prompt_usage
             cache_projection = cache_ratio_tokens(

@@ -151,3 +151,156 @@ def test_meta_absent_keeps_the_terminal_projection_no_regression(tmp_path):
         assert u.cache_tokens_source == CACHE_SOURCE_RATIO_PROJECTION
     finally:
         conv.close()
+
+
+# ---- issue #225 carry-forward: folds whose usage_update frame has not landed yet ------------
+#
+# The distortion this fixes: an intermediate fold seeing ``cur == prev`` (Δinput == 0 and
+# Δcached == 0 — the next cumulative snapshot is merely in flight) dropped its cache bucket
+# to absent while the occupancy anchor kept riding, dragging the dashboard hit share down
+# (~92% → ~38% shape). The engine now carries the last MEASURED ratio forward across such
+# folds under ``hop_delta_ratio_carry_forward``; every reset path (true miss, non-monotonic
+# rebase, retire) fails closed to absent. Fold-level witnesses below drive the real engine
+# object through the same contract gates — deterministic against the prompt-segment anchor
+# scoping (:1750/:2362 clears are pre-existing #219 semantics and stay untouched).
+
+CF_SA = {"inputTokens": 2_000, "cachedReadTokens": 18_000}   # Δ(zero→SA): ρ = 0.9
+CF_SB = {"inputTokens": 3_000, "cachedReadTokens": 27_000}   # Δ(SA→SB) = (1_000, 9_000): ρ = 0.9
+
+
+def _observe_frame(conv, used: int, snap: dict) -> None:
+    conv._observe_usage_frame({"sessionUpdate": "usage_update", "used": used, "size": 1_048_576,
+                               "_meta": {"antigravity": {"turnUsage": dict(snap)}}})
+
+
+def _fold(conv):
+    with conv.lock:
+        return conv._turn_usage([])
+
+
+def _bucket(u):
+    details = getattr(u, "prompt_tokens_details", None)
+    return getattr(details, "cached_tokens", None) if details is not None else None
+
+
+def test_carry_forward_spans_the_frame_gap_and_keeps_the_hit_share(tmp_path):
+    """One measured frame → two consecutive folds whose frames have not landed yet → the next
+    frame resumes measurement. Both gap folds carry ρ = 0.9 instead of dropping to absent, and
+    the aggregate hit share stays at the ρ/(1+ρ) saturation the measured chain established —
+    N-independent, exactly the property the dashboard distortion broke."""
+    from antigravity_acp_mcp.usage_contract import (
+        CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD, CACHE_SOURCE_HOP_DELTA_PROJECTION,
+        PROMPT_SOURCE_USAGE_UPDATE)
+    conv, _ = make_conv(tmp_path, [[{"text": "ok"}]])
+    try:
+        _observe_frame(conv, 12_000, CF_SA)
+        u1 = _fold(conv)                                   # measured first hop
+        assert _bucket(u1) == min(12_000, round(0.9 * 12_000))
+        assert u1.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        buckets = [_bucket(u1)]
+        prompts = [u1.prompt_tokens]
+        # Two consecutive folds with NO new frame landed: carry-forward covers both.
+        for _ in range(2):
+            gap = _fold(conv)
+            assert gap.prompt_tokens == 12_000             # the anchor rides through untouched
+            assert gap.prompt_tokens_source == PROMPT_SOURCE_USAGE_UPDATE
+            assert _bucket(gap) == min(12_000, round(0.9 * 12_000))
+            assert gap.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD
+            assert _bucket(gap) <= gap.prompt_tokens       # inclusive bound (#102 invariant)
+            buckets.append(_bucket(gap))
+            prompts.append(gap.prompt_tokens)
+        # The next frame lands: measurement resumes with its own delta and anchor.
+        _observe_frame(conv, 13_500, CF_SB)
+        u4 = _fold(conv)
+        assert u4.prompt_tokens == 13_500
+        assert _bucket(u4) == min(13_500, round(0.9 * 13_500))
+        assert u4.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        buckets.append(_bucket(u4))
+        prompts.append(u4.prompt_tokens)
+        # Per-fold hit shape preserved at ρ = 0.9 (rounding tolerance only).
+        for b, a in zip(buckets, prompts, strict=True):
+            assert abs(b / a - 0.9) < 0.01
+        # Aggregate: Σcached/Σinclusive saturates at ρ/(1+ρ) ≈ 0.4737 — the fold count no
+        # longer moves it (the pre-fix shape silently dropped every gap fold's numerator).
+        share = sum(buckets) / sum(p + b for p, b in zip(prompts, buckets, strict=True))
+        assert abs(share - 0.9 / 1.9) < 0.005
+    finally:
+        conv.close()
+
+
+def test_carry_forward_true_miss_resets_the_ratio(tmp_path):
+    """A new frame with Δinput > 0 and Δcached == 0 is a MEASURED cache miss: the fold projects
+    nothing, resets the carried ratio inside itself, and every later gap fold stays absent —
+    no stale shape may project across a real miss."""
+    conv, _ = make_conv(tmp_path, [[{"text": "ok"}]])
+    try:
+        _observe_frame(conv, 12_000, CF_SA)
+        assert _bucket(_fold(conv)) == min(12_000, round(0.9 * 12_000))   # measured; ratio booked
+        miss = {"inputTokens": 3_000, "cachedReadTokens": 18_000}         # Δ = (1_000, 0)
+        _observe_frame(conv, 12_500, miss)
+        u = _fold(conv)
+        assert not hasattr(u, "prompt_tokens_details")     # the measured miss projects nothing
+        with conv.lock:
+            assert conv._last_hop_ratio is None            # reset landed inside the fold
+        gap = _fold(conv)
+        assert not hasattr(gap, "prompt_tokens_details")   # carry-forward suppressed after reset
+        assert gap.prompt_tokens == 12_500                 # anchor invariant untouched (#102)
+    finally:
+        conv.close()
+
+
+def test_carry_forward_cold_start_and_retire_stay_absent(tmp_path):
+    """Cold start (no measured ratio yet — a zero-read first hop books nothing) and session
+    retire both suppress the carry-forward: the bucket stays absent until a fresh measurement
+    lands in the new series."""
+    from antigravity_acp_mcp.usage_contract import CACHE_SOURCE_HOP_DELTA_PROJECTION
+    conv, _ = make_conv(tmp_path, [[{"text": "ok"}]])
+    try:
+        cold = {"inputTokens": 10_000, "cachedReadTokens": 0}   # Δ(zero→cold): zero reads
+        _observe_frame(conv, 12_000, cold)
+        u1 = _fold(conv)
+        assert not hasattr(u1, "prompt_tokens_details")         # cold first hop: absent
+        with conv.lock:
+            assert conv._last_hop_ratio is None                 # nothing booked to carry
+        gap = _fold(conv)
+        assert not hasattr(gap, "prompt_tokens_details")        # carry-forward suppressed (cold)
+        # A measured frame lands afterwards: measurement works from the cold baseline.
+        hot = {"inputTokens": 11_500, "cachedReadTokens": 9_500}   # Δ = (1_500, 9_500)
+        _observe_frame(conv, 13_000, hot)
+        u2 = _fold(conv)
+        rho = 9_500 / (1_500 + 9_500)
+        assert _bucket(u2) == min(13_000, round(rho * 13_000))
+        assert u2.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        # Retire: the carried ratio belongs to the retired series — reset with the identity.
+        with conv.lock:
+            conv._retire("probe-retire")
+            assert conv._last_hop_ratio is None
+            assert conv._hop_wm is None and conv._hop_seg_base is None
+    finally:
+        conv.close()
+
+
+def test_carry_forward_non_monotonic_rebase_suppresses_then_recovers(tmp_path):
+    """A non-monotonic observation rebases the chain, resets the carried ratio and marks the
+    segment dirty — gap folds around the rebase stay absent; the next monotonic frame measures
+    again from the rebased baseline."""
+    from antigravity_acp_mcp.usage_contract import CACHE_SOURCE_HOP_DELTA_PROJECTION
+    conv, _ = make_conv(tmp_path, [[{"text": "ok"}]])
+    try:
+        _observe_frame(conv, 12_000, CF_SA)
+        assert _bucket(_fold(conv)) == min(12_000, round(0.9 * 12_000))   # measured; ratio booked
+        back = {"inputTokens": 1_500, "cachedReadTokens": 18_000}         # input decreased
+        _observe_frame(conv, 12_000, back)
+        with conv.lock:
+            assert conv._hop_dirty and conv._last_hop_ratio is None       # rebase resets both
+        gap = _fold(conv)
+        assert not hasattr(gap, "prompt_tokens_details")                  # dirty segment: absent
+        recovered = {"inputTokens": 3_000, "cachedReadTokens": 27_000}    # Δ from the rebase
+        _observe_frame(conv, 14_000, recovered)
+        u = _fold(conv)
+        rho = (27_000 - 18_000) / ((3_000 - 1_500) + (27_000 - 18_000))   # 9_000/10_500
+        assert u.prompt_tokens == 14_000
+        assert _bucket(u) == min(14_000, round(rho * 14_000))
+        assert u.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+    finally:
+        conv.close()

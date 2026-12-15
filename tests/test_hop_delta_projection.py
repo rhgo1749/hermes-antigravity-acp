@@ -117,11 +117,59 @@ def test_full_hit_caps_at_the_anchor():
     assert tiny is not None and tiny <= 3
 
 
+# ---- carry-forward ratio gates (#225 intermediate folds whose frames have not landed) ------
+
+def test_measured_ratio_returns_the_raw_segment_ratio():
+    # Δ = S2 − S1 = (2_500, 8_000): the raw hit shape of ONE measured hop.
+    assert UC.hop_delta_measured_ratio(S1, S2) == 8_000 / (2_500 + 8_000)
+    # Zero baseline: the whole snapshot is the first hop's delta.
+    assert abs(UC.hop_delta_measured_ratio(None, S2) - 8_000 / (12_500 + 8_000)) < 1e-12
+
+
+def test_measured_ratio_identical_snapshots_observe_nothing():
+    # The carry-forward gap itself: no new frame landed → nothing to bookkeep.
+    assert UC.hop_delta_measured_ratio(S2, dict(S2)) is None
+    zero = {"inputTokens": 0, "cachedReadTokens": 0}
+    assert UC.hop_delta_measured_ratio(zero, dict(zero)) is None
+
+
+def test_measured_ratio_true_miss_returns_zero_not_none():
+    # Δinput > 0 with Δcached == 0: a MEASURED miss — the engine resets its carried ratio
+    # instead of projecting a stale shape across it (0.0 is distinct from the None gate).
+    assert UC.hop_delta_measured_ratio(S1, {"inputTokens": 13_000, "cachedReadTokens": 0}) == 0.0
+
+
+def test_measured_ratio_full_hit_reaches_one():
+    hot = {"inputTokens": 0, "cachedReadTokens": 9_000}
+    assert UC.hop_delta_measured_ratio(None, hot) == 1.0
+
+
+def test_measured_ratio_gates_mirror_the_projection():
+    back = {"inputTokens": 9_000, "cachedReadTokens": 16_500}   # input decreased vs S3
+    assert UC.hop_delta_measured_ratio(S3, back) is None       # non-monotonic fails closed
+    forged_prev = {"inputTokens": "x", "cachedReadTokens": 8_000}
+    assert UC.hop_delta_measured_ratio(forged_prev, S2) is None
+    assert UC.hop_delta_measured_ratio(S1, [12_500, 8_000]) is None   # non-dict cur
+    assert UC.hop_delta_measured_ratio(7, S2) is None                  # non-dict prev
+    assert UC.hop_delta_measured_ratio({"inputTokens": True, "cachedReadTokens": 1}, S2) is None
+
+
 # ---- provenance marker + builder --------------------------------------------------------------------------------
 
 def test_hop_marker_constant_is_distinct():
     assert UC.CACHE_SOURCE_HOP_DELTA_PROJECTION == "hop_delta_ratio_projection"
+    assert UC.CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD == "hop_delta_ratio_carry_forward"
     assert UC.CACHE_SOURCE_HOP_DELTA_PROJECTION != UC.CACHE_SOURCE_RATIO_PROJECTION
+    # The carry-forward marker distinguishes a carried gap fold from BOTH projections.
+    assert UC.CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD != UC.CACHE_SOURCE_HOP_DELTA_PROJECTION
+    assert UC.CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD != UC.CACHE_SOURCE_RATIO_PROJECTION
+
+
+def test_builder_stamps_the_carry_forward_source():
+    usage = UC.estimated_completion_usage(1_000, 50, cache_read_projection=900,
+                                          cache_source=UC.CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD)
+    assert usage.prompt_tokens_details.cached_tokens == 900
+    assert usage.cache_tokens_source == UC.CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD
 
 
 def test_builder_stamps_the_requested_cache_source():
