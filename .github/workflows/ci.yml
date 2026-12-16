@@ -341,7 +341,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Hermes installer failed: $LASTEXITCODE" }
       - name: Run the actual Windows installer
         shell: cmd
-        run: call install-windows.cmd < NUL
+        run: call install-windows.cmd --runtime standalone < NUL
       - name: Verify owned probe cleanup and removal refusal contracts
         shell: pwsh
         run: |
@@ -367,7 +367,7 @@ jobs:
           if (($plugins -join "`n") -notmatch '(?m)^enabled\s+user\s+\S+\s+antigravity-acp-provider\s*$') {
             throw 'Installed provider is not enabled'
           }
-          & $python scripts/install_acp.py verify
+          & $python scripts/install_acp.py verify --runtime standalone
           if ($LASTEXITCODE -ne 0) { throw 'Unauthenticated ACP initialization failed' }
       - name: Verify process-tree teardown reaps the ACP child tree (x64)
         shell: pwsh
@@ -445,7 +445,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $python = Get-ChildItem "$env:HERMES_HOME\tools\python-*\python.exe" | Select-Object -Last 1 -ExpandProperty FullName
           if (-not $python) { throw 'Hermes managed Python is missing' }
-          & $python scripts/ci_provider_lifecycle.py --hermes-home $env:HERMES_HOME
+          & $python scripts/ci_provider_lifecycle.py --hermes-home $env:HERMES_HOME --runtime standalone
           if ($LASTEXITCODE -ne 0) { throw 'Provider lifecycle/removal verification failed' }
       - name: Attest tested SHA and verified stages
         id: attest
@@ -519,7 +519,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Hermes installer failed: $LASTEXITCODE" }
       - name: Run the actual Windows installer
         shell: cmd
-        run: call install-windows.cmd < NUL
+        run: call install-windows.cmd --runtime standalone < NUL
       - name: Verify owned probe cleanup and removal refusal contracts
         shell: pwsh
         run: |
@@ -545,7 +545,7 @@ jobs:
           if (($plugins -join "`n") -notmatch '(?m)^enabled\s+user\s+\S+\s+antigravity-acp-provider\s*$') {
             throw 'Installed provider is not enabled'
           }
-          & $python scripts/install_acp.py verify
+          & $python scripts/install_acp.py verify --runtime standalone
           if ($LASTEXITCODE -ne 0) { throw 'Unauthenticated ACP initialization failed' }
       - name: Verify Parked-ACP native process-tree teardown regressions (arm64)
         shell: pwsh
@@ -611,7 +611,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $python = Get-ChildItem "$env:HERMES_HOME\tools\python-*\python.exe" | Select-Object -Last 1 -ExpandProperty FullName
           if (-not $python) { throw 'Hermes managed Python is missing' }
-          & $python scripts/ci_provider_lifecycle.py --hermes-home $env:HERMES_HOME
+          & $python scripts/ci_provider_lifecycle.py --hermes-home $env:HERMES_HOME --runtime standalone
           if ($LASTEXITCODE -ne 0) { throw 'Provider lifecycle/removal verification failed' }
       - name: Attest tested SHA and verified stages
         id: attest
