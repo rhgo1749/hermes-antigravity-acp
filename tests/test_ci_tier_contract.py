@@ -138,14 +138,14 @@ def test_macos_and_linux_arm_lanes_execute_full_lifecycle(ci: str) -> None:
     for job_id in ("macos-arm64", "linux-aarch64"):
         block = _job_block(ci, job_id)
         for step in (
-            "install_official.py --prefix",
+            "install_official.py --runtime standalone --prefix",
             "--status",
             "--verify",
             "acp_probe.py --timeout",
             "--uninstall",
             # issue #28 Phase B: Hermes provider parity on both ARM lanes.
             "uv sync --frozen --python 3.14 --group dev",
-            "install_acp.py install --hermes-home",
+            "install_acp.py install --runtime standalone --hermes-home",
             "clean_room_provider_probe.py",
             "ci_provider_lifecycle.py --hermes-home",
         ):

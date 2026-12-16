@@ -97,7 +97,9 @@ def test_clean_vanilla_install_and_provider_registration(monkeypatch, tmp_path, 
     monkeypatch.setenv("HOME", str(tmp_path))
     if os.name == "nt":
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    launcher = tmp_path / ".local" / "bin" / installer._launcher_name()
+    # Standalone-shaped fixture (fake zip archive + pinned distribution): declare
+    # the explicit runtime opt-out instead of riding the post-#211 cli default.
+    launcher = tmp_path / ".local" / "bin" / installer._launcher_name("standalone")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(launcher))
     downloads = []
 
@@ -132,23 +134,27 @@ def test_clean_vanilla_install_and_provider_registration(monkeypatch, tmp_path, 
     non_target_config.write_text("profile settings remain untouched\n", encoding="utf-8")
 
     install_args = [
-        "install", "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)
+        "install", "--runtime", "standalone",
+        "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)
     ]
     assert installer.main(install_args) == 0
     assert len(downloads) == 1
     assert not (non_target_home / "plugins").exists()
     assert non_target_config.read_text(encoding="utf-8") == "profile settings remain untouched\n"
     assert installer.main([
-        "status", "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)
+        "status", "--runtime", "standalone",
+        "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)
     ]) == 0
     assert installer.main([
-        "status", "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir),
+        "status", "--runtime", "standalone",
+        "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir),
         "--all-profiles",
     ]) == 1
     assert installer.main(install_args) == 0
     assert len(downloads) == 1
     assert installer.main([
-        "verify", "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)
+        "verify", "--runtime", "standalone",
+        "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)
     ]) == 0
     assert "unauthenticated ACP initialize verified" in capsys.readouterr().out
 
@@ -157,7 +163,8 @@ def test_clean_vanilla_install_and_provider_registration(monkeypatch, tmp_path, 
     assert non_target_config.read_text(encoding="utf-8") == "profile settings remain untouched\n"
     assert len(downloads) == 1
     assert installer.main([
-        "status", "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir),
+        "status", "--runtime", "standalone",
+        "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir),
         "--all-profiles",
     ]) == 0
 
@@ -171,7 +178,7 @@ def test_clean_vanilla_install_and_provider_registration(monkeypatch, tmp_path, 
 
     provider = _load_installed_provider(monkeypatch, plugin)
     client = provider.antigravity_acp_replay.create_client()
-    assert client._acp_command == str(bin_dir / installer._launcher_name())
+    assert client._acp_command == str(bin_dir / installer._launcher_name("standalone"))
     assert client._acp_args == []
     # The generic install is NOT banned — the clean
     # obligation-evidence path loads the provider with zero overlays.

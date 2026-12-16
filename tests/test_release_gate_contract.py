@@ -763,8 +763,8 @@ STAGE_IMPLEMENTATION_FRAGMENTS = {
         "acp-clean-room": "ACP_EXPECTED_SHA256",
         "windows-x64": "install-windows.cmd",
         "windows-arm64": "install-windows.cmd",
-        "macos-arm64": "install_official.py --prefix",
-        "linux-aarch64": "install_official.py --prefix",
+        "macos-arm64": "install_official.py --runtime standalone --prefix",
+        "linux-aarch64": "install_official.py --runtime standalone --prefix",
     },
     "install_status_verify_uninstall": {
         "acp-clean-room": "hosted_clean_room_ci.py",
@@ -777,8 +777,8 @@ STAGE_IMPLEMENTATION_FRAGMENTS = {
         "acp-clean-room": "hosted_clean_room_ci.py",
         "windows-x64": "antigravity-acp-provider",
         "windows-arm64": "antigravity-acp-provider",
-        "macos-arm64": "install_acp.py install --hermes-home",
-        "linux-aarch64": "install_acp.py install --hermes-home",
+        "macos-arm64": "install_acp.py install --runtime standalone --hermes-home",
+        "linux-aarch64": "install_acp.py install --runtime standalone --hermes-home",
     },
     "provider_selection_factory": {
         "acp-clean-room": "hosted_clean_room_ci.py",

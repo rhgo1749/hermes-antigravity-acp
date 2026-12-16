@@ -240,7 +240,7 @@ def test_standalone_gate_zero_spawns(tmp_path, monkeypatch):
     monkeypatch.setattr(AAF, "_spawn_usage", rec)
     AAF.clear_usage_cache()
     assert AAF.prepare_usage_payload(declared) is None
-    assert rec.calls == []                          # 1.5.2-style lane: byte-for-byte today
+    assert rec.calls == []                          # explicit opt-out lane: byte-for-bit historical shape
 
 
 def test_unresolved_cli_fails_closed(tmp_path, monkeypatch):
@@ -356,9 +356,11 @@ def test_profile_wiring_slugs_and_policy():
         assert '{"fetch_mode": "on_demand", "display_mode": "low_only"}' in text
 
 
-def test_unset_runtime_defaults_to_noop(tmp_path, monkeypatch):
-    """Positive gate: mux reads empty ACP_MUX_RUNTIME as unset (= standalone default);
-    the default 1.5.2 lane must spawn nothing and return None immediately."""
+def test_unset_runtime_matches_cli_default(tmp_path, monkeypatch):
+    """Issue #211 sync: mux reads empty ACP_MUX_RUNTIME as unset — and since the
+    v0.13.0 default flip that resolves to the cli runtime, so the fetch gate must
+    agree: unset/empty passes (lanes spawn like any other cli declaration), while
+    an explicit ``standalone`` opt-out and unknown values keep zero subprocesses."""
     declared, _homes, _cli = _fixture(tmp_path)
     for key in ("ACP_MUX_RUNTIME", "ACP_MUX_PAR", "ACP_MUX_ACCOUNTS"):
         monkeypatch.delenv(key, raising=False)   # isolate from ambient pins too
@@ -366,10 +368,17 @@ def test_unset_runtime_defaults_to_noop(tmp_path, monkeypatch):
     monkeypatch.setattr(AAF, "_spawn_usage", rec)
     AAF.clear_usage_cache()
     unset = {k: v for k, v in declared.items() if k != "ACP_MUX_RUNTIME"}
-    assert AAF.prepare_usage_payload(unset) is None                             # key absent → merged sees ""
-    assert AAF.prepare_usage_payload({**declared, "ACP_MUX_RUNTIME": ""}) is None  # explicit empty
+    before = len(rec.calls)
+    assert AAF.prepare_usage_payload(unset) is not None                         # key absent → merged sees "" → cli default passes
+    assert len(rec.calls) > before
+    AAF.clear_usage_cache()
+    before = len(rec.calls)
+    assert AAF.prepare_usage_payload({**declared, "ACP_MUX_RUNTIME": ""}) is not None  # explicit empty passes too
+    assert len(rec.calls) > before
+    AAF.clear_usage_cache()
+    before = len(rec.calls)
     assert AAF.prepare_usage_payload({**declared, "ACP_MUX_RUNTIME": "unified"}) is None  # unknown fails closed
-    assert rec.calls == []                                                      # zero subprocesses in every variant
+    assert len(rec.calls) == before                                             # zero subprocesses for the fail-closed variant
 
 
 def test_version_sibling_semver_tuple_order(tmp_path):

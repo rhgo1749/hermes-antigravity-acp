@@ -34,7 +34,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
         self.version_dir.mkdir(parents=True)
         self.executable = self.version_dir / official.resolve_distribution().executable
         self.executable.write_bytes(b"owned fixture, never executed")
-        self.launcher = self.bin_dir / official._launcher_name()
+        self.launcher = self.bin_dir / official._launcher_name("standalone")
         official._write_launcher(self.launcher, self.executable, official.resolve_distribution().args)
 
     @unittest.skipIf(os.name == "nt", "symlink creation requires privileges on Windows; native temp alias is exercised there")
@@ -52,7 +52,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
             try:
                 # Production install() canonicalizes roots before writing its
                 # ownership launcher; the test fixture must do the same.
-                official.uninstall(case.prefix, case.bin_dir)
+                official.uninstall(case.prefix, case.bin_dir, runtime="standalone")
                 self.assertFalse(case.version_dir.exists())
             finally:
                 case.doCleanups()
@@ -60,7 +60,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
     def test_unmanaged_launcher_is_preserved_before_deletion(self):
         self.launcher.write_text("unmanaged fixture\n", encoding="utf-8")
         with self.assertRaises(RuntimeError):
-            official.uninstall(self.prefix, self.bin_dir)
+            official.uninstall(self.prefix, self.bin_dir, runtime="standalone")
         self.assertTrue(self.executable.exists())
         self.assertEqual(self.launcher.read_text(encoding="utf-8"), "unmanaged fixture\n")
 
@@ -86,7 +86,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
             return original(path, *a, **kw)
         with patch.object(Path, "unlink", denied):
             with self.assertRaises(PermissionError):
-                official.uninstall(self.prefix, self.bin_dir)
+                official.uninstall(self.prefix, self.bin_dir, runtime="standalone")
         self.assertEqual(len(calls), 1)
         self.assertTrue(self.executable.exists())
         self.assertTrue(self.launcher.exists())
@@ -99,7 +99,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
         self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
         try:
             with self.assertRaises(PermissionError) as caught:
-                official.uninstall(self.prefix, self.bin_dir)
+                official.uninstall(self.prefix, self.bin_dir, runtime="standalone")
             self.assertTrue(self.executable.exists())
             record = lifecycle.failure_record(caught.exception, self.home, self.prefix, self.bin_dir)
             self.assertEqual(record["status"], "FAIL")

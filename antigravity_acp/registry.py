@@ -4,10 +4,12 @@ import platform
 from dataclasses import dataclass
 
 VERSION = "1.5.2"
-# Opt-in unified-CLI runtime (issue #204): the same first-party feed channel
-# that advertises this standalone version also serves the newer ``antigravity``
-# CLI distribution. The default install/runtime stays on the standalone table
-# below; nothing selects the CLI table unless an operator opts in explicitly.
+# Default runtime since issue #211 (v0.13.0 Plan B): the same first-party feed
+# channel that advertises this standalone version also serves the newer
+# ``antigravity`` CLI distribution, and the unified-CLI table below is now the
+# default selection. The standalone table above survives as the explicit
+# opt-out lane (installer/login driver/mux ``--runtime standalone`` or
+# ``ACP_MUX_RUNTIME=standalone``), pinned byte-for-byte as before.
 CLI_VERSION = "1.5.29"
 
 # The SHA-256 digests below are the publisher digests published by Google's
@@ -98,10 +100,10 @@ def resolve_distribution(system: str | None = None, machine: str | None = None) 
 # standalone table. Linux/macOS distribute ``.tar.gz`` archives holding a
 # single ``antigravity`` binary (no companion harness file); Windows
 # distributes raw ``.exe`` binaries. Every distribution carries the ACP
-# launch args from the feed's own command contract. This table is selected
-# ONLY by an explicit opt-in (installer ``--runtime cli``, login driver
-# ``--runtime cli``, mux ``ACP_MUX_RUNTIME=cli``); the default runtime never
-# reads it.
+# launch args from the feed's own command contract. Since issue #211
+# (v0.13.0 Plan B) this table is selected by DEFAULT (installer/login driver/mux
+# ``--runtime cli``, or a mux declaration left unset/empty); the explicit
+# standalone opt-out never reads it.
 _CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592"
 _CLI_ARGS = ("acp", "--process-per-session")
 

@@ -38,14 +38,18 @@ Environment:
                           entry to the control home with a logged diagnostic,
                           while a ``schema_version: 1`` registry refuses the
                           entry instead of silently adopting process HOME.
-  ACP_MUX_PAR             official server binary path (required): the standalone
-                          agy_acp_server.par, or — with ACP_MUX_RUNTIME=cli —
-                          the unified antigravity CLI binary
-  ACP_MUX_RUNTIME        official runtime spawn contract (opt-in, issue #204):
-                          "standalone" (default) keeps the historical ``--uid=``
-                          argv; "cli" spawns the CLI binary from ACP_MUX_PAR
-                          with its feed args ("acp", "--process-per-session").
-                          Any other value fails closed at bind/probe time.
+  ACP_MUX_PAR             official server binary path (required): the unified
+                          antigravity CLI binary (the default runtime), or —
+                          with ACP_MUX_RUNTIME=standalone — the standalone
+                          agy_acp_server.par
+  ACP_MUX_RUNTIME        official runtime spawn contract (issue #204 opt-in;
+                          issue #211 default flip): "cli" is the DEFAULT since
+                          v0.13.0 and spawns the CLI binary from ACP_MUX_PAR
+                          with its feed args ("acp", "--process-per-session");
+                          "standalone" is the explicit opt-out keeping the
+                          historical ``--uid=`` argv byte-identically; empty
+                          means unset (the cli default, like every other mux
+                          knob). Any other value fails closed at bind/probe time.
   ACP_MUX_STATE           routing/health state (default ~/.hermes/cache/acp-mux-state.json)
   ACP_MUX_LOG             selection log (default ~/.hermes/logs/acp-mux.log)
   ACP_MUX_AFFINITY        opaque client-supplied conversation affinity key; when
@@ -205,10 +209,11 @@ _PAR_ENV_ORDER = ("ACP_MUX_PAR", "HERMES_ANTIGRAVITY_ACP_PAR")
 _RUNTIME_ENV_ORDER = ("ACP_MUX_RUNTIME",)
 _DEFAULT_HOME_ENV_ORDER = ("ACP_MUX_DEFAULT_HOME",)
 
-# Issue #204 opt-in spawn contracts for the official server child. The
-# ``standalone`` default keeps the historical ``--uid=`` argv byte-identically;
-# ``cli`` spawns the unified antigravity CLI binary named by ACP_MUX_PAR with
-# the feed's own command args. An unknown value fails closed at both spawn
+# Issue #204 spawn contracts for the official server child; issue #211 (v0.13.0,
+# Plan B) flipped the default: ``cli`` is now the DEFAULT and spawns the unified
+# antigravity CLI binary named by ACP_MUX_PAR with the feed's own command args,
+# while ``standalone`` survives as the explicit opt-out keeping the historical
+# ``--uid=`` argv byte-identically. An unknown value fails closed at both spawn
 # sites instead of guessing an argv shape.
 _STANDALONE_SPAWN_ARGS = ("--uid=",)
 _CLI_SPAWN_ARGS = ("acp", "--process-per-session")
@@ -218,12 +223,14 @@ def _upstream_spawn_args(values: Mapping[str, str]) -> tuple[tuple[str, ...], st
     """ ``(spawn args, failure reason)`` for the configured runtime mode.
 
     Reads ``ACP_MUX_RUNTIME`` from the given control-environment mapping with
-    the same empty-means-unset rule as every other mux knob. Returns
-    ``(args, None)`` for the two supported modes and ``((), reason)`` for any
-    other value; callers surface the reason instead of spawning anything.
+    the same empty-means-unset rule as every other mux knob; since issue #211
+    (v0.13.0) unset resolves to the ``cli`` DEFAULT and ``standalone`` is the
+    explicit opt-out. Returns ``(args, None)`` for the two supported modes and
+    ``((), reason)`` for any other value; callers surface the reason instead
+    of spawning anything.
     """
     raw, _source = _first_nonempty(values, _RUNTIME_ENV_ORDER)
-    runtime = (raw or "standalone").strip().lower()
+    runtime = (raw or "cli").strip().lower()
     if runtime == "cli":
         return _CLI_SPAWN_ARGS, None
     if runtime == "standalone":

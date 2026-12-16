@@ -93,7 +93,7 @@ def test_matching_publisher_digest_installs(tmp_path, monkeypatch):
     prefix = tmp_path / "opt" / "antigravity-acp"
     bin_dir = tmp_path / "bin"
 
-    result = module.install(prefix, bin_dir)
+    result = module.install(prefix, bin_dir, runtime="standalone")
 
     version_dir, launcher = _paths(prefix, bin_dir, module)
     assert calls == ["https://fake.invalid/match/agy-acp-server.zip"]
@@ -112,10 +112,10 @@ def test_existing_install_acquires_only_pinned_archive(tmp_path, monkeypatch):
     version_dir.mkdir(parents=True)
     executable = version_dir / "agy_acp_server.par"
     executable.write_bytes(SERVER)
-    module.install(prefix, tmp_path / "bin")
+    module.install(prefix, tmp_path / "bin", runtime="standalone")
     assert (version_dir / "agy-acp-server.zip").read_bytes() == ARCHIVE
     assert executable.read_bytes() == SERVER
-    module.install(prefix, tmp_path / "bin")
+    module.install(prefix, tmp_path / "bin", runtime="standalone")
     assert len(calls) == 1
 
 
@@ -128,7 +128,7 @@ def test_existing_install_refuses_tampered_archive(tmp_path, monkeypatch):
     executable = version_dir / "agy_acp_server.par"
     executable.write_bytes(SERVER)
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        module.install(prefix, tmp_path / "bin")
+        module.install(prefix, tmp_path / "bin", runtime="standalone")
     assert executable.read_bytes() == SERVER
     assert not (version_dir / "agy-acp-server.zip").exists()
 
@@ -152,7 +152,7 @@ def test_tampered_archive_fails_before_extraction_and_preserves_existing_install
     launcher.write_text("user sentinel launcher\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     assert len(calls) == 1
     version_dir, _ = _paths(prefix, bin_dir, module)
@@ -176,7 +176,7 @@ def test_missing_pin_stops_install_without_network(tmp_path, monkeypatch):
     module = _load_official_installer("integrity_missing_pin_install")
     calls = _patched(monkeypatch, module, sha256="", serve=ARCHIVE, name="stopped")
     with pytest.raises(RuntimeError, match="no verifiable SHA-256 pin"):
-        module.install(tmp_path / "opt" / "antigravity-acp", tmp_path / "bin")
+        module.install(tmp_path / "opt" / "antigravity-acp", tmp_path / "bin", runtime="standalone")
     assert calls == []
 
 
@@ -208,7 +208,7 @@ def test_interrupted_download_fails_closed_without_state_mutation(
     # download-failure diagnostic (chained from the transport error) instead
     # of a bare transport traceback.
     with pytest.raises(RuntimeError, match="download failed or was interrupted") as excinfo:
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
     assert isinstance(excinfo.value.__cause__, urllib.error.URLError)
 
     version_dir, launcher = _paths(prefix, bin_dir, module)
@@ -231,7 +231,7 @@ def test_truncated_archive_fails_closed(tmp_path, monkeypatch):
     )
     prefix = tmp_path / "opt" / "antigravity-acp"
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        module.install(prefix, tmp_path / "bin")
+        module.install(prefix, tmp_path / "bin", runtime="standalone")
     version_dir, _ = _paths(prefix, tmp_path / "bin", module)
     assert not version_dir.exists()
 
@@ -246,7 +246,7 @@ def test_failed_update_then_rollback_preserves_previous_version(tmp_path, monkey
 
     monkeypatch.setattr(module, "VERSION", old_version)
     _patched(monkeypatch, module, sha256=ARCHIVE_SHA256, serve=ARCHIVE, name="old")
-    old_result = module.install(prefix, bin_dir)
+    old_result = module.install(prefix, bin_dir, runtime="standalone")
     launcher: Path = old_result["launcher"]
     old_target = str(old_result["executable"])
     assert launcher.read_text(encoding="utf-8") == _launcher_text(old_target)
@@ -254,14 +254,14 @@ def test_failed_update_then_rollback_preserves_previous_version(tmp_path, monkey
     monkeypatch.setattr(module, "VERSION", new_version)
     _patched(monkeypatch, module, sha256=ARCHIVE_SHA256, serve=TAMPERED, name="bad")
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
     assert not (prefix / new_version).exists()
     assert launcher.read_text(encoding="utf-8") == _launcher_text(old_target)
     assert (prefix / old_version / "agy_acp_server.par").read_bytes() == SERVER
 
     monkeypatch.setattr(module, "VERSION", old_version)
     _patched(monkeypatch, module, sha256=ARCHIVE_SHA256, serve=ARCHIVE, name="old2")
-    again = module.install(prefix, bin_dir)
+    again = module.install(prefix, bin_dir, runtime="standalone")
     assert again["executable"] == old_result["executable"]
     assert launcher.read_text(encoding="utf-8") == _launcher_text(old_target)
 
@@ -298,6 +298,7 @@ def _install_prior_official(tmp_path, monkeypatch, module, *, runtime_prefix=Non
         tmp_path / "opt" / "antigravity-acp",
         tmp_path / "bin",
         runtime_prefix=runtime_prefix,
+        runtime="standalone",
     )
 
 
@@ -317,7 +318,7 @@ def test_upgrade_adopts_exact_prior_official_launcher(tmp_path, monkeypatch):
     prior_archive = (prefix / PRIOR_VERSION / "agy-acp-server.zip").read_bytes()
 
     _promote_to_new_version(module, monkeypatch)
-    result = module.install(prefix, bin_dir)
+    result = module.install(prefix, bin_dir, runtime="standalone")
 
     launcher = bin_dir / "antigravity-acp-official"
     assert launcher.read_text(encoding="utf-8") == _launcher_text(str(result["executable"]))
@@ -338,7 +339,7 @@ def test_upgrade_adopts_legacy_unmarked_prior_launcher(tmp_path, monkeypatch):
     launcher.write_text(_legacy_launcher_text(str(prior["executable"])), encoding="utf-8")
 
     _promote_to_new_version(module, monkeypatch)
-    result = module.install(prefix, bin_dir)
+    result = module.install(prefix, bin_dir, runtime="standalone")
 
     assert launcher.read_text(encoding="utf-8") == _launcher_text(str(result["executable"]))
 
@@ -353,7 +354,7 @@ def test_upgrade_tampered_new_archive_keeps_prior_launcher_untouched(tmp_path, m
 
     _promote_to_new_version(module, monkeypatch, serve=TAMPERED)
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     # The new archive is verified before the launcher is ever repointed.
     assert prior["launcher"].read_text(encoding="utf-8") == prior_text
@@ -372,7 +373,7 @@ def test_upgrade_refuses_unmanaged_launcher(tmp_path, monkeypatch):
 
     _promote_to_new_version(module, monkeypatch)
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     assert prior["launcher"].read_text(encoding="utf-8") == sentinel
     assert (prefix / PRIOR_VERSION / "agy_acp_server.par").read_bytes() == SERVER
@@ -392,7 +393,7 @@ def test_upgrade_refuses_prior_shaped_launcher_with_foreign_target(tmp_path, mon
 
     _promote_to_new_version(module, monkeypatch)
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     assert prior["launcher"].read_text(encoding="utf-8") == text
 
@@ -412,7 +413,7 @@ def test_upgrade_refuses_prior_target_with_foreign_args(tmp_path, monkeypatch):
 
     _promote_to_new_version(module, monkeypatch)
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     assert prior["launcher"].read_text(encoding="utf-8") == text
 
@@ -432,7 +433,7 @@ def test_upgrade_refuses_prior_shaped_launcher_without_installed_version(tmp_pat
 
     _promote_to_new_version(module, monkeypatch)
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     assert prior["launcher"].read_text(encoding="utf-8") == prior_text
 
@@ -453,7 +454,7 @@ def test_upgrade_refuses_prior_launcher_behind_symlinked_version_dir(tmp_path, m
 
     _promote_to_new_version(module, monkeypatch)
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
 
     assert prior["launcher"].read_text(encoding="utf-8") == prior_text
     assert (real / "agy_acp_server.par").read_bytes() == SERVER
@@ -478,7 +479,7 @@ def test_upgrade_refuses_non_release_prior_target(tmp_path, monkeypatch, shape):
     prior["launcher"].write_text(launcher_text, encoding="utf-8")
     _promote_to_new_version(module, monkeypatch)
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir)
+        module.install(prefix, bin_dir, runtime="standalone")
     assert prior["launcher"].read_text(encoding="utf-8") == launcher_text
 
 
@@ -493,7 +494,7 @@ def test_upgrade_with_runtime_prefix_adopts_prior_runtime_prefixed_launcher(tmp_
     assert prior["launcher"].read_text(encoding="utf-8") == _launcher_text(str(prior_target))
 
     _promote_to_new_version(module, monkeypatch)
-    result = module.install(prefix, bin_dir, runtime_prefix=runtime_prefix)
+    result = module.install(prefix, bin_dir, runtime_prefix=runtime_prefix, runtime="standalone")
 
     new_target = runtime_prefix / NEW_VERSION / "agy_acp_server.par"
     assert result["launcher"].read_text(encoding="utf-8") == _launcher_text(str(new_target))
@@ -501,7 +502,7 @@ def test_upgrade_with_runtime_prefix_adopts_prior_runtime_prefixed_launcher(tmp_
     old_text = _launcher_text(str(prior_target))
     result["launcher"].write_text(old_text, encoding="utf-8")
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        module.install(prefix, bin_dir, runtime_prefix=tmp_path / "mnt" / "other")
+        module.install(prefix, bin_dir, runtime_prefix=tmp_path / "mnt" / "other", runtime="standalone")
     assert result["launcher"].read_text(encoding="utf-8") == old_text
 
 
@@ -517,14 +518,14 @@ def test_rollback_replays_prior_launcher_after_upgrade(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     prior = _install_prior_official(tmp_path, monkeypatch, module)
     _promote_to_new_version(module, monkeypatch)
-    upgraded = module.install(prefix, bin_dir)
+    upgraded = module.install(prefix, bin_dir, runtime="standalone")
     assert upgraded["launcher"].read_text(encoding="utf-8") == _launcher_text(
         str(upgraded["executable"])
     )
 
     monkeypatch.setattr(module, "VERSION", PRIOR_VERSION)
     _patched(monkeypatch, module, sha256=ARCHIVE_SHA256, serve=ARCHIVE, name="v144-again")
-    rolled_back = module.install(prefix, bin_dir)
+    rolled_back = module.install(prefix, bin_dir, runtime="standalone")
 
     assert rolled_back["executable"] == prior["executable"]
     assert upgraded["launcher"].read_text(encoding="utf-8") == _launcher_text(
@@ -807,8 +808,8 @@ def test_both_runtimes_coexist_and_cli_uninstall_is_isolated(tmp_path, monkeypat
 
     prefix = tmp_path / "opt" / "antigravity-acp"
     bin_dir = tmp_path / "bin"
-    module.install(prefix, bin_dir)  # unchanged default standalone install
-    module.install(prefix, bin_dir, runtime="cli")  # opt-in CLI alongside it
+    module.install(prefix, bin_dir, runtime="standalone")  # explicit opt-out install (historical default lane)
+    module.install(prefix, bin_dir, runtime="cli")  # unified CLI alongside it (default since #211)
 
     sa_version_dir, sa_launcher = _paths(prefix, bin_dir, module)
     cli_version_dir, cli_launcher = _cli_paths(prefix, bin_dir, module)
@@ -820,9 +821,9 @@ def test_both_runtimes_coexist_and_cli_uninstall_is_isolated(tmp_path, monkeypat
     assert cli_launcher in removed and cli_version_dir in removed
     assert not cli_version_dir.exists()
     assert not cli_launcher.exists()
-    # The default installation survived the opt-in removal untouched.
+    # The standalone-lane installation survived the cli-side removal untouched.
     assert sa_version_dir.is_dir() and sa_launcher.is_file()
-    assert module.status(prefix, bin_dir) == {
+    assert module.status(prefix, bin_dir, runtime="standalone") == {
         "server_installed": True, "launcher_available": True,
     }
     assert module.status(prefix, bin_dir, runtime="cli") == {
@@ -841,13 +842,15 @@ def test_verify_missing_binary_guidance_names_the_selected_runtime(tmp_path):
         module.verify(prefix, bin_dir, runtime="cli")
     text = str(cli_exc.value)
     assert "Official ACP server binary is missing" in text
-    assert "'python3 scripts/install_official.py --runtime cli'" in text
-    with pytest.raises(RuntimeError) as sa_exc:
-        module.verify(prefix, bin_dir)
-    text = str(sa_exc.value)
-    # The standalone rendering stays the historical literal byte-for-byte:
-    # the hosted clean-room chain pins these fail-closed messages.
+    # Since issue #211 the cli rendering carries the historical bare literal.
     assert ("Install it first with 'python3 scripts/install_official.py' "
+            "(server-only path") in text
+    with pytest.raises(RuntimeError) as sa_exc:
+        module.verify(prefix, bin_dir, runtime="standalone")
+    text = str(sa_exc.value)
+    # The explicit opt-out rendering adds its selection flag; the hosted
+    # clean-room chain pins these fail-closed messages per lane.
+    assert ("Install it first with 'python3 scripts/install_official.py --runtime standalone' "
             "(server-only path") in text
     assert "--runtime cli" not in text
 
@@ -860,11 +863,12 @@ def test_verify_version_mismatch_guidance_branches_per_runtime(tmp_path):
     with pytest.raises(RuntimeError) as cli_exc:
         module.verify(prefix, bin_dir, runtime="cli")
     text = str(cli_exc.value)
-    assert "'python3 scripts/install_official.py --runtime cli'" in text
+    # The cli mismatch branch names the bare re-run command (the default since #211).
+    assert "'python3 scripts/install_official.py' to install" in text
     # The standalone-only update hint must not leak into CLI guidance.
     assert "install_acp.py update" not in text
     with pytest.raises(RuntimeError) as sa_exc:
-        module.verify(prefix, bin_dir)
+        module.verify(prefix, bin_dir, runtime="standalone")
     text = str(sa_exc.value)
     assert "'python3 scripts/install_acp.py update' (or scripts/install_official.py)" in text
     assert "--runtime cli" not in text
@@ -876,9 +880,10 @@ def test_archive_digest_mismatch_guidance_names_the_selected_runtime(tmp_path):
     archive.write_bytes(b"fixture bytes")
     with pytest.raises(RuntimeError) as cli_exc:
         module._verify_archive_digest(archive, "0" * 64, runtime="cli")
-    assert "--runtime cli" in str(cli_exc.value)
+    assert "'python3 scripts/install_official.py'; if the mismatch persists," in str(cli_exc.value)
     with pytest.raises(RuntimeError) as sa_exc:
-        module._verify_archive_digest(archive, "0" * 64)
+        module._verify_archive_digest(archive, "0" * 64, runtime="standalone")
     text = str(sa_exc.value)
-    assert "Re-run 'python3 scripts/install_official.py'; if the mismatch persists," in text
+    assert ("Re-run 'python3 scripts/install_official.py --runtime standalone'; if the mismatch persists,"
+            in text)
     assert "--runtime cli" not in text

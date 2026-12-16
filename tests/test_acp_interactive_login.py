@@ -277,7 +277,8 @@ def test_public_cli_with_real_tty_and_fake_server(tmp_path):
     env.pop("HERMES_ANTIGRAVITY_ACP_COMMAND", None)
     env.pop("HERMES_ANTIGRAVITY_ACP_ARGS", None)
     master, slave = pty.openpty()
-    process = subprocess.Popen([sys.executable, str(SCRIPT), "--method", "oauth-personal"],
+    process = subprocess.Popen([sys.executable, str(SCRIPT), "--runtime", "standalone",
+                                "--method", "oauth-personal"],
                                stdin=slave, stdout=slave, stderr=slave, env=env,
                                start_new_session=True)
     os.close(slave)
@@ -316,7 +317,8 @@ def test_public_cli_with_real_tty_and_fake_server(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout")
-def test_cli_refuses_unmanaged_launcher(tmp_path, monkeypatch, capsys):
+def test_standalone_optout_refuses_unmanaged_launcher(tmp_path, monkeypatch, capsys):
+    """The explicit opt-out lane still refuses an unmanaged launcher body."""
     login = load_login()
     launcher = tmp_path / ".local" / "bin" / "antigravity-acp-official"
     launcher.parent.mkdir(parents=True)
@@ -334,12 +336,13 @@ def test_cli_refuses_unmanaged_launcher(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda prompt="": "LOGIN")
     monkeypatch.setattr(login.subprocess, "Popen",
                         lambda *args, **kwargs: pytest.fail("spawned unmanaged launcher"))
-    assert login.main([]) == 2
+    assert login.main(["--runtime", "standalone"]) == 2
     assert "not managed" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout")
-def test_cli_refuses_binary_diverging_from_publisher_pin(tmp_path, monkeypatch, capsys):
+def test_standalone_optout_refuses_binary_diverging_from_publisher_pin(tmp_path, monkeypatch, capsys):
+    """The explicit opt-out lane still refuses bytes diverging from the pin."""
     login = load_login()
     executable = tmp_path / ".local" / "opt" / "antigravity-acp" / "9.9.9-test" / "agy_acp_server.par"
     executable.parent.mkdir(parents=True)
@@ -362,7 +365,7 @@ def test_cli_refuses_binary_diverging_from_publisher_pin(tmp_path, monkeypatch, 
     monkeypatch.setattr("builtins.input", lambda prompt="": "LOGIN")
     monkeypatch.setattr(login.subprocess, "Popen",
                         lambda *args, **kwargs: pytest.fail("spawned tampered binary"))
-    assert login.main([]) == 2
+    assert login.main(["--runtime", "standalone"]) == 2
     assert "not managed" in capsys.readouterr().err
 
 

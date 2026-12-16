@@ -391,10 +391,14 @@ def test_verify_fails_loudly_on_stale_body(tmp_path, monkeypatch) -> None:
     home, _ = _fake_home(tmp_path, str(pin), {"ACP_MUX_RUNTIME": "cli"})
 
     monkeypatch.setattr(
-        module.official_installer, "verify", lambda prefix, bin_dir, runtime_prefix=None: {"launcher": "/unused"}
+        module.official_installer, "verify",
+        lambda prefix, bin_dir, runtime_prefix=None, *, runtime="standalone": {"launcher": "/unused"}
     )
     monkeypatch.setattr(module.provider_installer, "verify", lambda home_, **kw: [])
-    monkeypatch.setattr(module, "_provider_command", lambda bin_dir, *, require_existing: str(pin))
+    monkeypatch.setattr(
+        module, "_provider_command",
+        lambda bin_dir, *, require_existing, runtime="standalone": str(pin)
+    )
     monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
 
     with pytest.raises(RuntimeError, match=r"issue #214 stale duplicate bundle"):

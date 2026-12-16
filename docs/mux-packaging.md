@@ -213,6 +213,24 @@ compare the `.acp-mux-version` marker of each bundle directory, and remove
 copies that are not the pinned target. A deliberate rollback copy may be kept,
 but only outside every Hermes process `PATH`.
 
+**Split-service `HOME`/`PATH` caution (issue #216):** service units frequently
+run with a different effective `HOME`/`PATH` than the interactive shell, so the
+copy your shell resolves is not necessarily the copy the mux child executes.
+Never delete a same-basename duplicate blindly:
+
+1. Confirm which copy each Hermes process actually resolves first — inspect the
+   service unit's effective `HOME`/`PATH` (or its live process environment)
+   instead of trusting the interactive shell's resolution order.
+2. Prefer **replacing** a stale duplicate with a symlink to the pinned target
+   over removing it, when something outside your control may still resolve that
+   path (a wrapper script, an old unit file, another profile's pin).
+3. Re-check the service's effective `PATH`/`HOME` after any cleanup, and restart
+   affected units only through their own supervisor contract.
+
+The installer's stale-duplicate warning (`scripts/install_acp.py status`) names
+the conflicting copies but never deletes anything; its exit codes and realpath
+matching are unchanged by this guidance.
+
 ## Rollback
 
 ```sh

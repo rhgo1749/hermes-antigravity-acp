@@ -1,9 +1,11 @@
-"""Opt-in unified-CLI runtime (issue #204): pins, login driver, mux spawn args.
+"""Dual official runtimes (issue #204 machinery; issue #211 default flip): pins,
+login driver, mux spawn args.
 
 Credential-free throughout — every fake server/binary is a local script or
 fixture byte string; nothing downloads, authenticates, or reads vendor state.
-The unchanged default standalone path is pinned alongside these tests so an
-opt-in regression can never silently rewrite default behavior.
+Since v0.13.0 the unified-CLI runtime is the DEFAULT and the pinned standalone
+path survives as an explicit opt-out; both contracts are pinned here so neither
+side can silently rewrite the other's behavior.
 """
 from __future__ import annotations
 
@@ -604,12 +606,15 @@ def test_main_cli_runtime_missing_launcher_refuses(tmp_path, monkeypatch, capsys
                         lambda *args, **kwargs: pytest.fail("spawned without a verified launcher"))
     assert login.main(["--runtime", "cli", "--isolated-home", str(isolated)]) == 2
     err = capsys.readouterr().err
-    assert "--runtime cli" in err
+    # Issue #211 acceptance: the guidance carries the one-time login route AND
+    # the explicit standalone opt-out rollback hint.
+    assert "Unified CLI ACP launcher is missing" in err
+    assert "--runtime standalone" in err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout")
-def test_main_standalone_default_is_unchanged(tmp_path, monkeypatch, capsys):
-    """The default runtime still resolves the standalone launcher name."""
+def test_main_default_runtime_resolves_cli_flow(tmp_path, monkeypatch, capsys):
+    """Since issue #211 the default resolves the unified-CLI paste-code flow."""
     login = load_login()
     isolated = tmp_path / "iso-home"
     _hermetic_main_env(monkeypatch, tmp_path, login)
@@ -618,6 +623,20 @@ def test_main_standalone_default_is_unchanged(tmp_path, monkeypatch, capsys):
                         lambda *args, **kwargs: pytest.fail("spawned without a verified launcher"))
     assert login.main(["--isolated-home", str(isolated)]) == 2
     err = capsys.readouterr().err
+    assert "Unified CLI ACP launcher is missing" in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher layout")
+def test_main_standalone_optout_explicit(tmp_path, monkeypatch, capsys):
+    """The explicit opt-out still resolves the historical standalone flow."""
+    login = load_login()
+    isolated = tmp_path / "iso-home"
+    _hermetic_main_env(monkeypatch, tmp_path, login)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "LOGIN")
+    monkeypatch.setattr(login.subprocess, "Popen",
+                        lambda *args, **kwargs: pytest.fail("spawned without a verified launcher"))
+    assert login.main(["--runtime", "standalone", "--isolated-home", str(isolated)]) == 2
+    err = capsys.readouterr().err
     assert "Official ACP launcher is missing" in err
 
 
@@ -625,12 +644,16 @@ def test_main_standalone_default_is_unchanged(tmp_path, monkeypatch, capsys):
 
 def test_mux_upstream_spawn_args_default_and_modes():
     mux = load_mux()
-    assert mux._upstream_spawn_args({}) == (("--uid=",), None)
-    # Empty means unset, like every other mux knob.
-    assert mux._upstream_spawn_args({"ACP_MUX_RUNTIME": ""}) == (("--uid=",), None)
+    # Issue #211 (v0.13.0 Plan B): unset resolves to the cli DEFAULT.
+    assert mux._upstream_spawn_args({}) == (("acp", "--process-per-session"), None)
+    # Empty means unset, like every other mux knob — same default.
     assert mux._upstream_spawn_args(
-        {"ACP_MUX_RUNTIME": "cli"}
+        {"ACP_MUX_RUNTIME": ""}
     ) == (("acp", "--process-per-session"), None)
+    # The explicit standalone opt-out keeps the historical --uid= argv byte-identically.
+    assert mux._upstream_spawn_args(
+        {"ACP_MUX_RUNTIME": "standalone"}
+    ) == (("--uid=",), None)
     # Case/whitespace tolerant, like the other normalized knobs.
     assert mux._upstream_spawn_args({"ACP_MUX_RUNTIME": " CLI "})[0] == (
         "acp", "--process-per-session"
@@ -638,3 +661,60 @@ def test_mux_upstream_spawn_args_default_and_modes():
     args, reason = mux._upstream_spawn_args({"ACP_MUX_RUNTIME": "par"})
     assert args == ()
     assert reason == "unsupported-runtime:par"
+
+
+# ------------------------------------------------- installer defaults (#211)
+
+def _load_script(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_installer_default_runtime_is_cli_and_optout_keeps_historical_names():
+    official = _load_script(ROOT / "scripts" / "install_official.py", "optin_default_official")
+    combined = _load_script(ROOT / "scripts" / "install_acp.py", "optin_default_combined")
+    # Default launcher names follow the new cli default; explicit opt-out keeps history.
+    assert official._launcher_name() == "antigravity-acp-cli"
+    assert official._launcher_name("standalone") == "antigravity-acp-official"
+    assert combined._launcher_name() == "antigravity-acp-cli"
+    assert combined._launcher_name("standalone") == "antigravity-acp-official"
+    # Guidance renders the selected runtime's re-run command (never the wrong side):
+    # since #211 the cli rendering carries the historical bare literal.
+    assert official._installer_command("cli") == "python3 scripts/install_official.py"
+    assert official._installer_command("standalone").endswith("--runtime standalone")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX argparse surface")
+def test_combined_installer_forwards_selected_runtime(tmp_path, monkeypatch):
+    """Every main() action threads --runtime through; bare invocations select the
+    cli DEFAULT (issue #211), and the explicit opt-out reaches its callees too."""
+    combined = _load_script(ROOT / "scripts" / "install_acp.py", "optin_forward_combined")
+    seen: list[dict] = []
+
+    def fake_status(hermes_home, prefix, bin_dir, *, all_profiles=False, runtime="cli"):
+        seen.append({"action": "status", "runtime": runtime})
+        return {"official_server": True, "official_launcher": True,
+                "provider_registered": True, "provider_executable": True}
+
+    def fake_install(hermes_home, prefix, bin_dir, runtime_prefix=None, *,
+                     all_profiles=False, runtime="cli"):
+        seen.append({"action": "install", "runtime": runtime})
+
+    monkeypatch.setattr(combined, "status", fake_status)
+    monkeypatch.setattr(combined, "install", fake_install)
+    base = ["--hermes-home", str(tmp_path / "hh"), "--prefix", str(tmp_path / "pfx"),
+            "--bin-dir", str(tmp_path / "bin")]
+    assert combined.main([*base, "status"]) == 0
+    assert combined.main(["install", *base]) == 0
+    assert seen == [{"action": "status", "runtime": "cli"},
+                    {"action": "install", "runtime": "cli"}]
+    seen.clear()
+    optout = ["--runtime", "standalone", *base]
+    assert combined.main([*optout, "status"]) == 0
+    assert combined.main(["install", "--runtime", "standalone", *base]) == 0
+    assert seen == [{"action": "status", "runtime": "standalone"},
+                    {"action": "install", "runtime": "standalone"}]

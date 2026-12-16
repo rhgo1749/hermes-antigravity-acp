@@ -26,12 +26,13 @@ from antigravity_acp.registry import (
     resolve_distribution,
 )
 
-# Opt-in runtimes (issue #204). ``standalone`` is the unchanged default: the
-# pinned 1.5.2 standalone server archive and the ``antigravity-acp-official``
-# launcher. ``cli`` selects the registry's unified-CLI table (1.5.29) and a
-# separate ``antigravity-acp-cli`` launcher under its own version directory,
-# so an opt-in install never overwrites the default runtime and rolling back
-# is deleting only the CLI artifacts.
+# Runtimes (issue #204 machinery; issue #211 v0.13.0 Plan B default flip).
+# ``cli`` is the DEFAULT: the registry's unified-CLI table (1.5.29) and the
+# separate ``antigravity-acp-cli`` launcher under its own version directory.
+# ``standalone`` survives as the explicit opt-out — the pinned 1.5.2 standalone
+# server archive and the ``antigravity-acp-official`` launcher — so a legacy
+# deployment only ever changes by declaring it, and an install of either runtime
+# never overwrites the other's artifacts (rollback is deleting one side alone).
 _RUNTIME_STANDALONE = "standalone"
 _RUNTIME_CLI = "cli"
 _RUNTIMES = (_RUNTIME_STANDALONE, _RUNTIME_CLI)
@@ -40,17 +41,18 @@ _RUNTIMES = (_RUNTIME_STANDALONE, _RUNTIME_CLI)
 def _installer_command(runtime: str) -> str:
     """The user-facing re-run command for this runtime's lifecycle guidance.
 
-    The standalone rendering is the historical literal byte-for-byte (the
-    hosted clean-room chain pins its fail-closed messages via stderr
-    contracts); the opt-in CLI adds its explicit selection flag so guidance
-    never points at the wrong runtime's install path.
+    Since issue #211 the DEFAULT is ``cli``, so the cli rendering carries the
+    historical bare literal byte-for-byte and the standalone opt-out adds its
+    explicit selection flag — guidance never points at the wrong runtime's
+    install path under either default era (the hosted clean-room chain pins
+    fail-closed messages via stderr contracts).
     """
     base = "python3 scripts/install_official.py"
-    return base if runtime == _RUNTIME_STANDALONE else f"{base} --runtime {_RUNTIME_CLI}"
+    return f"{base} --runtime {_RUNTIME_STANDALONE}" if runtime == _RUNTIME_STANDALONE else base
 
 
-def _launcher_name(runtime: str = _RUNTIME_STANDALONE) -> str:
-    stem = "antigravity-acp-official" if runtime == _RUNTIME_STANDALONE else "antigravity-acp-cli"
+def _launcher_name(runtime: str = _RUNTIME_CLI) -> str:
+    stem = "antigravity-acp-cli" if runtime == _RUNTIME_CLI else "antigravity-acp-official"
     return stem + ".cmd" if os.name == "nt" else stem
 
 
@@ -134,7 +136,7 @@ def _validate_archive_pin(expected_sha256: str) -> str:
 
 
 def _verify_archive_digest(
-    archive: Path, expected_sha256: str, *, runtime: str = _RUNTIME_STANDALONE
+    archive: Path, expected_sha256: str, *, runtime: str = _RUNTIME_CLI
 ) -> None:
     """Compare the downloaded archive against the publisher pin before use."""
     expected = _validate_archive_pin(expected_sha256)
@@ -279,7 +281,7 @@ def install(
     bin_dir: Path | None = None,
     runtime_prefix: Path | None = None,
     *,
-    runtime: str = _RUNTIME_STANDALONE,
+    runtime: str = _RUNTIME_CLI,
 ) -> dict[str, Path]:
     """Install the pinned server version without touching unrelated user state.
 
@@ -288,11 +290,12 @@ def install(
     renamed into place; any mismatch, interruption, or missing pin fails
     closed and leaves an existing installation and launcher untouched.
 
-    ``runtime`` selects between the unchanged default standalone server and
-    the opt-in unified CLI runtime (issue #204). The CLI runtime installs
-    under its own version directory with its own managed launcher name, so
-    it never replaces the default installation; both can coexist and either
-    can be removed alone.
+    ``runtime`` selects between the two official runtimes (issue #204
+    machinery; issue #211 v0.13.0 default flip): ``cli`` — the unified CLI
+    distribution under its own version directory with its own managed
+    launcher name — is the DEFAULT, and ``standalone`` is the explicit opt-out
+    keeping the historical pinned server untouched. Neither side ever replaces
+    the other's artifacts; both can coexist and either can be removed alone.
     """
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
@@ -396,7 +399,7 @@ def status(
     prefix: Path | None = None,
     bin_dir: Path | None = None,
     *,
-    runtime: str = _RUNTIME_STANDALONE,
+    runtime: str = _RUNTIME_CLI,
 ) -> dict[str, bool]:
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
@@ -424,7 +427,7 @@ def verify(
     bin_dir: Path | None = None,
     runtime_prefix: Path | None = None,
     *,
-    runtime: str = _RUNTIME_STANDALONE,
+    runtime: str = _RUNTIME_CLI,
 ) -> dict[str, Path]:
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
@@ -509,7 +512,7 @@ def uninstall(
     bin_dir: Path | None = None,
     runtime_prefix: Path | None = None,
     *,
-    runtime: str = _RUNTIME_STANDALONE,
+    runtime: str = _RUNTIME_CLI,
 ) -> list[Path]:
     """Delete only the pinned version directory and the managed launcher.
 
@@ -573,12 +576,13 @@ def main() -> int:
     parser.add_argument(
         "--runtime",
         choices=_RUNTIMES,
-        default=_RUNTIME_STANDALONE,
-        help="Official ACP runtime to install (issue #204). 'standalone' (default) "
-             "is the unchanged pinned standalone server and launcher; 'cli' opts "
-             "into the unified antigravity CLI distribution under its own version "
-             "directory and separate 'antigravity-acp-cli' launcher, leaving the "
-             "default installation untouched.",
+        default=_RUNTIME_CLI,
+        help="Official ACP runtime to install (issue #204 machinery; issue #211 "
+             "v0.13.0 default flip). 'cli' (default) is the unified antigravity CLI "
+             "distribution under its own version directory and separate "
+             "'antigravity-acp-cli' launcher; 'standalone' is the explicit opt-out "
+             "keeping the historical pinned standalone server and its "
+             "'antigravity-acp-official' launcher untouched.",
     )
     parser.add_argument("--status", action="store_true", help="Report installation presence without changing files")
     parser.add_argument("--verify", action="store_true", help="Verify installation without authenticating")

@@ -157,7 +157,7 @@ def _prepare_combined_installer(monkeypatch, tmp_path, downloads: list[str]):
         "install_acp.py", f"catalog_imm_install_acp_{uuid.uuid4().hex[:8]}"
     )
     monkeypatch.setenv("HOME", str(tmp_path))
-    launcher = tmp_path / ".local" / "bin" / installer._launcher_name()
+    launcher = tmp_path / ".local" / "bin" / installer._launcher_name("standalone")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(launcher))
 
     def fake_download(_url: str, filename: str):
@@ -388,16 +388,16 @@ def test_official_server_lifecycle_preserves_catalog_bytes_and_sentinels(tmp_pat
     prefix = tmp_path / ".local" / "opt" / "antigravity-acp"
     bin_dir = tmp_path / ".local" / "bin"
 
-    installed = official.install(prefix, bin_dir)
-    assert official.status(prefix, bin_dir) == {
+    installed = official.install(prefix, bin_dir, runtime="standalone")
+    assert official.status(prefix, bin_dir, runtime="standalone") == {
         "server_installed": True,
         "launcher_available": True,
     }
-    official.verify(prefix, bin_dir)
+    official.verify(prefix, bin_dir, runtime="standalone")
     assert installed["version_dir"].is_dir()
     assert _snapshot(home) == before
 
-    removed = official.uninstall(prefix, bin_dir)
+    removed = official.uninstall(prefix, bin_dir, runtime="standalone")
     assert Path(installed["launcher"]) in removed
     assert installed["version_dir"] in removed
     assert not installed["version_dir"].exists()
@@ -431,10 +431,10 @@ def test_provider_diagnostics_do_not_mutate_catalog_tree(tmp_path, monkeypatch):
     target = _seed_catalog_provider(home)
     prefix = tmp_path / ".local" / "opt" / "antigravity-acp"
     bin_dir = tmp_path / ".local" / "bin"
-    official.install(prefix, bin_dir)
+    official.install(prefix, bin_dir, runtime="standalone")
     after_server = _snapshot(home)
-    assert official.status(prefix, bin_dir)["server_installed"] is True
-    assert official.verify(prefix, bin_dir)["version_dir"].is_dir()
+    assert official.status(prefix, bin_dir, runtime="standalone")["server_installed"] is True
+    assert official.verify(prefix, bin_dir, runtime="standalone")["version_dir"].is_dir()
     assert deploy.verify(home) == []
     assert deploy.verify(home, allow_missing=True) == []
     assert _snapshot(home) == after_server
@@ -459,6 +459,8 @@ def test_combined_install_refuses_catalog_provider_after_server_lifecycle_comple
     exit_code = installer.main(
         [
             "install",
+            "--runtime",
+            "standalone",
             "--hermes-home",
             str(home),
             "--prefix",
@@ -670,7 +672,7 @@ def test_official_uninstall_refuses_unmanaged_launcher(tmp_path):
     launcher.write_text("#!/bin/sh\n# user-owned wrapper\nexit 0\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
-        official.uninstall(prefix, bin_dir)
+        official.uninstall(prefix, bin_dir, runtime="standalone")
 
     assert "user-owned wrapper" in launcher.read_text(encoding="utf-8")
     assert version_dir.is_dir()
@@ -691,6 +693,8 @@ def test_empty_hermes_home_install_status_verify_delete_reinstall(monkeypatch, t
     prefix = tmp_path / ".local" / "opt" / "antigravity-acp"
     bin_dir = tmp_path / ".local" / "bin"
     args = [
+        "--runtime",
+        "standalone",
         "--hermes-home",
         str(home),
         "--prefix",
@@ -748,14 +752,14 @@ def test_version_mismatch_error_is_distinct_from_missing(tmp_path):
     (stale / resolve_distribution().executable).write_bytes(b"# stale server\n")
 
     with pytest.raises(RuntimeError, match="version mismatch") as caught:
-        official.verify(prefix, tmp_path / "bin")
+        official.verify(prefix, tmp_path / "bin", runtime="standalone")
     mismatch = str(caught.value)
     assert VERSION in mismatch
     assert "1.2.3-ancient" in mismatch
     assert "install_acp.py update" in mismatch
 
     with pytest.raises(RuntimeError, match="server binary is missing") as missing:
-        official.verify(tmp_path / "nothing-here", tmp_path / "bin")
+        official.verify(tmp_path / "nothing-here", tmp_path / "bin", runtime="standalone")
     assert "version mismatch" not in str(missing.value)
     assert "missing" not in mismatch.lower().replace("version mismatch", "")
 
@@ -797,6 +801,8 @@ def test_acp_initialize_failure_error_is_actionable(monkeypatch, tmp_path):
     bin_dir = tmp_path / ".local" / "bin"
     args = [
         "install",
+        "--runtime",
+        "standalone",
         "--hermes-home",
         str(home),
         "--prefix",
@@ -811,7 +817,7 @@ def test_acp_initialize_failure_error_is_actionable(monkeypatch, tmp_path):
 
     monkeypatch.setattr(installer.subprocess, "run", failing_probe)
     with pytest.raises(RuntimeError, match="initialize probe failed") as caught:
-        installer.verify(home, prefix, bin_dir)
+        installer.verify(home, prefix, bin_dir, runtime="standalone")
     assert "acp_probe.py" in str(caught.value)
 
 

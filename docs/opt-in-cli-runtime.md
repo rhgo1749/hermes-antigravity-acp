@@ -1,21 +1,25 @@
-# Opt-in unified-CLI runtime (issue #204)
+# Unified CLI runtime — default since v0.13.0 (issue #211)
 
 The official Antigravity ACP update feed that advertises the pinned standalone
-server `1.5.2` now also serves a newer **unified CLI distribution** (`1.5.29`,
+server `1.5.2` also serves a newer **unified CLI distribution** (`1.5.29`,
 single `antigravity` binary, `acp --process-per-session`). This document covers
-the repository's **opt-in** support for that runtime.
+both official runtimes and their selection contract: issue #204 shipped the
+machinery as an opt-in, and issue #211 (v0.13.0, Plan B) moved the default.
 
-**The default is unchanged.** A default install, the default launcher
-(`antigravity-acp-official`), the default login flow, and the default mux
-spawn contract all stay on standalone `1.5.2`. Nothing reads the CLI tables
-unless an operator explicitly selects the opt-in runtime. Isolated probe
-evidence for the `1.5.2` → `1.5.29` transition lives in issue #204 (including
-the comment recording the side-by-side probe results); this feature ships the
-machinery, not a default-pin decision — see the canary gates below.
+**Default since v0.13.0.** A default install, the default launcher
+(`antigravity-acp-cli`), the default login flow, and the default mux spawn
+contract all use unified CLI `1.5.29`. The pinned standalone server `1.5.2`,
+its launcher name (`antigravity-acp-official`), its credential layout, and its
+historical spawn argv survive unchanged as an **explicit opt-out** —
+`--runtime standalone` (installer/login driver) or `ACP_MUX_RUNTIME=standalone`
+(mux declaration); nothing about them needs re-verification. Isolated probe
+evidence for the `1.5.2` → `1.5.29` transition lives in issue #204; the default
+decision itself is recorded in issue #211, and the pre-flip canary gates below
+remain as the historical evidence log.
 
-## What changes when you opt in
+## Runtime surfaces at a glance
 
-| Surface | Default (standalone `1.5.2`) | Opt-in (`--runtime cli`, CLI `1.5.29`) |
+| Surface | Standalone opt-out (pinned `1.5.2`) | **Default** (`--runtime cli`, CLI `1.5.29`) |
 |---|---|---|
 | Version directory | `<prefix>/1.5.2/` | `<prefix>/1.5.29/` |
 | Archive format | `.zip` (`agy_acp_server.par` + `localharness_external`) | `.tar.gz` (single `antigravity` binary) on Linux/macOS; raw `.exe` on Windows |
@@ -23,7 +27,7 @@ machinery, not a default-pin decision — see the canary gates below.
 | Spawn args | `--uid=` | `acp --process-per-session` (per-session worker processes) |
 | Vendor state dir | `<HOME>/.gemini/antigravity-acp/` | `<HOME>/.gemini/antigravity-cli/` |
 | Headless login | JSON-RPC `authenticate`, URL prompt on stderr | paste-code flow via `acp --login` (headless JSON-RPC `authenticate` returns `-32603` and prints no URL) |
-| Mux spawn contract | `ACP_MUX_PAR` + historical `--uid=` argv | `ACP_MUX_PAR` pointing at the versioned binary + `ACP_MUX_RUNTIME=cli` |
+| Mux spawn contract | `ACP_MUX_PAR` + historical `--uid=` argv (declared `standalone`) | `ACP_MUX_PAR` pointing at the versioned binary; declaration unset/empty or `cli` |
 
 Both runtimes can be installed side by side under the same prefix/bin dir;
 each uninstall removes only its own artifacts.
@@ -31,15 +35,19 @@ each uninstall removes only its own artifacts.
 ## Install, verify, remove
 
 ```sh
-# opt-in install (default prefixes; fail-closed SHA-256 before extraction)
-python3 scripts/install_official.py --runtime cli
+# default install (unified CLI 1.5.29; fail-closed SHA-256 before extraction)
+python3 scripts/install_official.py
 
-# status / integrity verification (no authentication attempted)
-python3 scripts/install_official.py --status --runtime cli
-python3 scripts/install_official.py --verify --runtime cli
+# explicit opt-out install (pinned standalone server 1.5.2, historical launcher name)
+python3 scripts/install_official.py --runtime standalone
 
-# rollback: removes only the CLI version directory + managed launcher
+# status / integrity verification of the selected runtime (no authentication attempted)
+python3 scripts/install_official.py --status
+python3 scripts/install_official.py --verify
+
+# remove only one runtime's artifacts (each uninstall touches only its own side)
 python3 scripts/install_official.py --uninstall --runtime cli
+python3 scripts/install_official.py --uninstall --runtime standalone
 ```
 
 Integrity contract is identical to the standalone path: the downloaded archive
@@ -62,9 +70,11 @@ commit against a first-party feed; never promote a locally computed hash.
 ## Login (paste-code flow)
 
 ```sh
-python3 scripts/acp_login.py --runtime cli        # repo-side entry point
+python3 scripts/acp_login.py                    # default runtime: unified CLI paste-code sign-in
+# explicit opt-out lane instead (historical JSON-RPC browser flow of the pinned server):
+python3 scripts/acp_login.py --runtime standalone
 # or, from an installed plugin tree:
-python /path/to/plugins/model-providers/antigravity-acp/login.py --runtime cli
+python /path/to/plugins/model-providers/antigravity-acp/login.py
 ```
 
 Why a different flow: on `1.5.29`, headless JSON-RPC `authenticate` fails with
@@ -121,7 +131,9 @@ for the CLI login instead of exporting the override first.
 
 ```sh
 export ACP_MUX_PAR="$HOME/.local/opt/antigravity-acp/1.5.29/antigravity"
-export ACP_MUX_RUNTIME=cli
+# declaration left unset or empty resolves to the cli DEFAULT since issue #211;
+# declare standalone only for the explicit opt-out lane:
+# export ACP_MUX_RUNTIME=standalone
 ```
 
 The same two knobs can be declared per install instead of exported per shell:
@@ -135,10 +147,11 @@ removing the block.
 - `ACP_MUX_PAR` must name the **versioned binary** (like today's standalone
   `.par`), not the arg-embedding managed launcher wrapper — the mux appends the
   runtime's spawn args itself.
-- `ACP_MUX_RUNTIME` accepts `standalone` (default; historical `--uid=` argv,
-  byte-identical behavior) and `cli` (`acp --process-per-session`). Any other
-  value fails closed at bind/probe time instead of guessing an argv shape.
-  Empty means unset, like every other mux knob.
+- `ACP_MUX_RUNTIME` accepts `standalone` (explicit opt-out; historical `--uid=`
+  argv, byte-identical behavior) and `cli` (`acp --process-per-session`). Since
+  issue #211 an unset or empty declaration resolves to the **cli default**, like
+  every other mux knob. Any other value fails closed at bind/probe time instead
+  of guessing an argv shape.
 - Per-lane isolation is unchanged: each account lane keeps its own child
   `HOME`, with `GEMINI_HOME` pinned to `<child HOME>/.gemini`. Note that the
   CLI runtime **ignores** `GEMINI_HOME` in `acp` mode and always resolves state
@@ -160,7 +173,10 @@ turn in a 60s `initialize` timeout loop. Both engines now enforce the absolute
 pin over same-basename duplicates (warning logged), and
 `scripts/install_acp.py status` / `verify` surface stale copies and pre-CLI
 bodies before runtime — detection, cleanup, and guard details live in
-`docs/mux-packaging.md` ("Stale duplicate bundles on upgrade").
+`docs/mux-packaging.md` ("Stale duplicate bundles on upgrade"). Under a
+split-service `HOME`/`PATH` layout, never delete a same-basename duplicate
+blindly: replace it with a symlink to the pinned target and re-check the
+service's effective environment first (the cleanup procedure there covers this).
 
 ## Behavioral differences to know before switching a lane
 
@@ -192,10 +208,12 @@ failure path, so bounded ``max_failovers`` and mux lane failover engage instead 
 in-turn replay — #81-class invariant), and every other refusal maps unchanged. The Replay engine's classification
 is untouched — it shares the same signature module through its historical seam names.
 
-## Canary gates before any default-pin decision (all NOT RUN)
+## Canary gate evidence log (issue #204 pre-flip checklist)
 
-These require an authenticated session and human browser logins; they are the
-gate between "opt-in machinery merged" and "default pin moves":
+Issue #211 recorded the v0.13.0 default decision (Plan B), so this checklist now
+serves as the historical evidence log for that transition rather than a merge
+blocker; per-item sign-off still requires an authenticated session and human
+browser logins, and anything not yet closed by a tracked issue stays unchecked:
 
 - [ ] #81 zero-escape native tool matrix re-run on `1.5.29` (`fs`/`terminal`
       capabilities false + `_meta.antigravity.disabledTools` + deny-all):
@@ -213,10 +231,13 @@ gate between "opt-in machinery merged" and "default pin moves":
 
 ## Rollback to standalone 1.5.2
 
-The default path never changed, so rollback is only about removing opt-in
-artifacts: `python3 scripts/install_official.py --uninstall --runtime cli`,
-clear `ACP_MUX_RUNTIME`/`HERMES_ANTIGRAVITY_ACP_COMMAND` overrides (or remove
-the declared `"env"` block from `launch_config.json`), and point lanes back at
-the standalone launcher. The pinned `1.5.2` version directory and launcher are
-untouched by every CLI-runtime operation above; keep them installed during any
-transition so a fallback needs no re-download.
+Since v0.13.0 the CLI runtime IS the default, so rollback means declaring the
+explicit opt-out rather than removing anything: re-install (or pin) the lanes
+with `--runtime standalone` / `ACP_MUX_RUNTIME=standalone`, clear any
+`HERMES_ANTIGRAVITY_ACP_COMMAND` override pointing at the CLI launcher, and let
+the pinned standalone artifacts serve again — the historical JSON-RPC browser
+login flow returns with it. The `1.5.2` version directory, its credentials
+layout, and the launcher are untouched by every default-runtime operation above;
+keep them installed during any transition so a fallback needs no re-download.
+Removing one runtime's artifacts entirely is per-side:
+`--uninstall --runtime cli` / `--uninstall --runtime standalone`.
