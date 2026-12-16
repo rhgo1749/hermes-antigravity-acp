@@ -17,18 +17,18 @@ except ImportError:
     from scripts import install_acp
 
 
-def verify_and_remove(hermes_home: Path, prefix: Path, bin_dir: Path, timeout: float = 60.0) -> dict:
+def verify_and_remove(hermes_home: Path, prefix: Path, bin_dir: Path, timeout: float = 60.0, *, runtime: str = "cli") -> dict:
     phase = "status_before"
     try:
-        before = install_acp.status(hermes_home, prefix, bin_dir)
+        before = install_acp.status(hermes_home, prefix, bin_dir, runtime=runtime)
         if not before or not all(before.values()):
             raise RuntimeError("installed provider/server status is incomplete")
         phase = "verify"
-        install_acp.verify(hermes_home, prefix, bin_dir, timeout=timeout)
+        install_acp.verify(hermes_home, prefix, bin_dir, timeout=timeout, runtime=runtime)
         phase = "delete"
-        install_acp.delete(hermes_home, prefix, bin_dir)
+        install_acp.delete(hermes_home, prefix, bin_dir, runtime=runtime)
         phase = "status_after"
-        after = install_acp.status(hermes_home, prefix, bin_dir)
+        after = install_acp.status(hermes_home, prefix, bin_dir, runtime=runtime)
         if set(after) != set(before) or any(after.values()):
             raise RuntimeError("managed provider/server state survived removal")
     except (OSError, RuntimeError, ValueError) as exc:
@@ -38,6 +38,11 @@ def verify_and_remove(hermes_home: Path, prefix: Path, bin_dir: Path, timeout: f
         raise
     return {"stage": "install_status_verify_uninstall", "status": "PASS",
             "before": before, "after": after, "authenticated": False, "prompts": 0}
+
+
+# Owned server executable vocabulary across both official runtimes: the pinned
+# standalone Windows server name and the unified CLI binary name (issue #211).
+_OWNED_EXECUTABLE_NAMES = frozenset({"agy_acp_server.exe", "antigravity.exe"})
 
 
 def failure_record(exc: Exception, hermes_home: Path, prefix: Path, bin_dir: Path) -> dict:
@@ -54,7 +59,7 @@ def failure_record(exc: Exception, hermes_home: Path, prefix: Path, bin_dir: Pat
         for root, kind in roots:
             if path.is_relative_to(root):
                 path_type = kind
-                if kind == "official_install_tree" and path.name == "agy_acp_server.exe":
+                if kind == "official_install_tree" and path.name in _OWNED_EXECUTABLE_NAMES:
                     path_type = "official_executable"
                 break
         else:
@@ -85,9 +90,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prefix", type=Path, default=install_acp.DEFAULT_PREFIX)
     parser.add_argument("--bin-dir", type=Path, default=install_acp.DEFAULT_BIN_DIR)
     parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument(
+        "--runtime",
+        choices=("cli", "standalone"),
+        default="cli",
+        help="Installed official runtime lane whose artifacts this lifecycle observes (issue #211). "
+             "'cli' (default) matches the bare installer default; lanes that declared '--runtime "
+             "standalone' at install time must pass it here too.",
+    )
     args = parser.parse_args(argv)
     try:
-        result = verify_and_remove(args.hermes_home, args.prefix, args.bin_dir, args.timeout)
+        result = verify_and_remove(args.hermes_home, args.prefix, args.bin_dir, args.timeout,
+                                   runtime=args.runtime)
     except (OSError, RuntimeError, ValueError) as exc:
         print(json.dumps(failure_record(exc, args.hermes_home, args.prefix, args.bin_dir)))
         return 1

@@ -18,12 +18,13 @@ Run as ``python /path/to/plugins/model-providers/antigravity-acp/login.py``
 from an interactive terminal, or let ``hermes model`` start it inline when
 the server reports it is not logged in.
 
-Since issue #204 the driver also supports the opt-in unified-CLI runtime
-(``--runtime cli``): the managed CLI launcher is byte-verified against the
-registry's CLI pins exactly like the standalone one, and sign-in uses the
-vendor's TTY-free paste-code flow (``acp --login``) because headless JSON-RPC
-``authenticate`` no longer prints a URL. The default standalone path above is
-unchanged; nothing selects the CLI runtime unless asked explicitly.
+Since issue #204 the driver supports both official runtimes, and since issue
+#211 (v0.13.0 Plan B) the unified-CLI runtime is the DEFAULT: the managed CLI
+launcher is byte-verified against the registry's CLI pins exactly like the
+standalone one, and sign-in uses the vendor's TTY-free paste-code flow
+(``acp --login``) because headless JSON-RPC ``authenticate`` no longer prints a
+URL. The historical standalone path above survives as the explicit opt-out
+(``--runtime standalone``), unchanged.
 """
 from __future__ import annotations
 
@@ -1156,21 +1157,25 @@ def _cli_candidate_launch_args(target: Path) -> tuple[tuple[str, ...], ...]:
 
 
 def _resolve_cli_login_command() -> list[str]:
-    """Verified opt-in CLI binary plus its fixed ``acp --login`` argv (issue #204).
+    """Verified unified-CLI binary plus its fixed ``acp --login`` argv (#204/#211).
 
-    The managed ``antigravity-acp-cli`` launcher is byte-verified against the
-    CLI publisher pins exactly like the standalone launcher. The spawn then
-    targets the verified versioned binary directly, because the paste-code
-    login replaces the launcher's own ACP args with ``acp --login`` (the
-    ``--process-per-session`` serving contract applies to sessions, not to
-    this one-shot terminal login).
+    The managed ``antigravity-acp-cli`` launcher (the default runtime since
+    issue #211) is byte-verified against the CLI publisher pins exactly like
+    the standalone launcher. The spawn then targets the verified versioned
+    binary directly, because the paste-code login replaces the launcher's own
+    ACP args with ``acp --login`` (the ``--process-per-session`` serving
+    contract applies to sessions, not to this one-shot terminal login).
     """
     command = str(Path.home() / ".local" / "bin" / _cli_launcher_name())
     launcher = Path(command)
     if not launcher.is_file() or launcher.is_symlink():
         raise LoginError(
-            "Opt-in CLI ACP launcher is missing; run the project installer with "
-            "'--runtime cli' first."
+            "Unified CLI ACP launcher is missing (the unified CLI 1.5.29 runtime is "
+            "the default since v0.13.0, issue #211): run the project installer once "
+            "('scripts/install_acp.py install'), then sign in a single time with this "
+            "same command using the paste-code flow. To roll back to the pinned "
+            "standalone server instead, re-install with '--runtime standalone' and "
+            "authenticate with '--runtime standalone'."
         )
     try:
         raw = launcher.read_bytes().decode("utf-8")
@@ -1187,10 +1192,12 @@ def _resolve_cli_login_command() -> list[str]:
     if matched is None:
         if missing_archive and not verified_archive:
             raise LoginError(
-                "Verified opt-in CLI ACP archive is missing or invalid; run the "
-                "project installer with '--runtime cli' again."
+                "Verified unified CLI ACP archive is missing or invalid (the unified "
+                "CLI runtime is the default since v0.13.0, issue #211); run the "
+                "project installer again to restore it. To roll back to the pinned "
+                "standalone server instead, re-install with '--runtime standalone'."
             )
-        raise LoginError("Opt-in CLI ACP launcher is not managed; login refused.")
+        raise LoginError("Unified CLI ACP launcher is not managed; login refused.")
     target, _args = matched
     return [target, "acp", "--login"]
 
@@ -1210,11 +1217,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--method", default=None,
                         help="ACP authentication method id; defaults to oauth-personal "
                              "and is always re-validated against the server's advertised methods.")
-    parser.add_argument("--runtime", choices=("standalone", "cli"), default="standalone",
-                        help="Official ACP runtime to authenticate into (issue #204 opt-in). "
-                             "'standalone' (default) is the unchanged JSON-RPC browser flow of "
-                             "the pinned official server; 'cli' uses the unified CLI paste-code "
-                             "sign-in of an installer-managed '--runtime cli' deployment.")
+    parser.add_argument("--runtime", choices=("standalone", "cli"), default="cli",
+                        help="Official ACP runtime to authenticate into (issue #204 machinery; "
+                             "issue #211 v0.13.0 default flip). 'cli' (default) uses the unified "
+                             "CLI paste-code sign-in of an installer-managed deployment; "
+                             "'standalone' is the explicit opt-out keeping the unchanged "
+                             "JSON-RPC browser flow of the pinned official server.")
     parser.add_argument("--timeout", type=float, default=330.0)
     parser.add_argument("--isolated-home", default=None,
                         help="Absolute directory to authenticate into (the isolated home); "
@@ -1237,7 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
     method = args.method or "oauth-personal"
     runtime = args.runtime
     if runtime == "cli" and method != "oauth-personal":
-        print("The opt-in CLI paste-code login signs in with a personal Google account; "
+        print("The unified CLI paste-code login signs in with a personal Google account; "
               "--method must be oauth-personal (or unset).", file=sys.stderr)
         return 2
     try:
@@ -1254,7 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Existing vendor credentials are never copied into it; after the "
               "default-isolation upgrade this is a one-time attended re-login.")
         if runtime == "cli":
-            print("The opt-in CLI runtime keeps its state under .gemini/antigravity-cli "
+            print("The unified CLI runtime keeps its state under .gemini/antigravity-cli "
                   "inside that home (the standalone server uses .gemini/antigravity-acp).")
     else:
         print("Isolation is opted out for this login "

@@ -416,20 +416,20 @@ class CleanRoom:
         provider = str(SCRIPTS / "install_acp.py")
         probe = str(SCRIPTS / "acp_probe.py")
         self.preflight()
-        self.run_step("h01-official-status-preinstall", [sys.executable, official, "--status"])
-        self.run_step("h02-official-verify-preinstall", [sys.executable, official, "--verify"])
-        self.run_step("h03-provider-status-preinstall", [sys.executable, provider, "status"])
+        self.run_step("h01-official-status-preinstall", [sys.executable, official, "--runtime", "standalone", "--status"])
+        self.run_step("h02-official-verify-preinstall", [sys.executable, official, "--runtime", "standalone", "--verify"])
+        self.run_step("h03-provider-status-preinstall", [sys.executable, provider, "--runtime", "standalone", "status"])
         self.run_step(
             "h04-official-install-download-1",
-            [sys.executable, official],
+            [sys.executable, official, "--runtime", "standalone"],
             timeout=900,
         )
-        self.run_step("h05-official-status-postinstall", [sys.executable, official, "--status"])
-        self.run_step("h06-provider-install-register", [sys.executable, provider, "install"])
-        self.run_step("h07-provider-status-registered", [sys.executable, provider, "status"])
+        self.run_step("h05-official-status-postinstall", [sys.executable, official, "--runtime", "standalone", "--status"])
+        self.run_step("h06-provider-install-register", [sys.executable, provider, "--runtime", "standalone", "install"])
+        self.run_step("h07-provider-status-registered", [sys.executable, provider, "--runtime", "standalone", "status"])
         self.run_step(
             "h08-provider-verify-initialize-1",
-            [sys.executable, provider, "verify", "--timeout", "90"],
+            [sys.executable, provider, "--runtime", "standalone", "verify", "--timeout", "90"],
             timeout=360,
         )
         probe_proc = self.run_step(
@@ -439,50 +439,50 @@ class CleanRoom:
             mode="fingerprint",
         )
         self.check_initialize_stdout("h09-acp-probe-initialize-2", probe_proc.stdout)
-        self.run_step("h10-official-uninstall", [sys.executable, official, "--uninstall"])
+        self.run_step("h10-official-uninstall", [sys.executable, official, "--runtime", "standalone", "--uninstall"])
         self.run_step(
-            "h11-official-status-post-uninstall", [sys.executable, official, "--status"]
+            "h11-official-status-post-uninstall", [sys.executable, official, "--runtime", "standalone", "--status"]
         )
         self.run_step(
             "h12-official-verify-post-uninstall",
-            [sys.executable, official, "--verify"],
+            [sys.executable, official, "--runtime", "standalone", "--verify"],
             expect_stderr_contains=["Official ACP server binary is missing"],
         )
         self.run_step(
             "h13-official-reinstall-download-2",
-            [sys.executable, official],
+            [sys.executable, official, "--runtime", "standalone"],
             timeout=900,
         )
-        self.run_step("h14-official-status-post-reinstall", [sys.executable, official, "--status"])
-        self.run_step("h15-official-verify-post-reinstall", [sys.executable, official, "--verify"])
+        self.run_step("h14-official-status-post-reinstall", [sys.executable, official, "--runtime", "standalone", "--status"])
+        self.run_step("h15-official-verify-post-reinstall", [sys.executable, official, "--runtime", "standalone", "--verify"])
         self._plant_foreign_launcher()
         self.run_step(
             "h16-foreign-launcher-uninstall-refused",
-            [sys.executable, official, "--uninstall"],
+            [sys.executable, official, "--runtime", "standalone", "--uninstall"],
             expect_stderr_contains=["Refusing to remove an unmanaged official ACP launcher"],
         )
         self.run_step(
             "h17-foreign-launcher-install-refused",
-            [sys.executable, official],
+            [sys.executable, official, "--runtime", "standalone"],
             timeout=300,
             expect_stderr_contains=["Refusing to replace an unmanaged official ACP launcher"],
         )
         self._remove_foreign_launcher()
         self.run_step(
             "h18-foreign-launcher-recovery",
-            [sys.executable, official],
+            [sys.executable, official, "--runtime", "standalone"],
             timeout=300,
         )
-        self.run_step("h19-provider-delete", [sys.executable, provider, "delete"])
-        self.run_step("h20-provider-status-after-delete", [sys.executable, provider, "status"])
+        self.run_step("h19-provider-delete", [sys.executable, provider, "--runtime", "standalone", "delete"])
+        self.run_step("h20-provider-status-after-delete", [sys.executable, provider, "--runtime", "standalone", "status"])
         self.run_step(
             "h21-provider-reinstall-download-3",
-            [sys.executable, provider, "install"],
+            [sys.executable, provider, "--runtime", "standalone", "install"],
             timeout=900,
         )
         self.run_step(
             "h22-provider-verify-initialize-3",
-            [sys.executable, provider, "verify", "--timeout", "90"],
+            [sys.executable, provider, "--runtime", "standalone", "verify", "--timeout", "90"],
             timeout=360,
         )
         self._hermes_steps()

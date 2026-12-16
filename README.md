@@ -100,6 +100,12 @@ would attempt to manage catalog-owned provider files. Use Hermes plugin
 update/remove for those files. The catalog 0.12.0 and standalone 0.12.3 pins
 both use ACP server 1.5.2; always follow the catalog SHA rather than guessing.
 
+Since v0.13.0 (issue #211) the **default official runtime for both routes is the
+unified CLI (`1.5.29`)** — fresh installs, login, and the mux spawn contract
+select it by default; the pinned standalone server `1.5.2` survives as an
+explicit opt-out (`--runtime standalone`, `ACP_MUX_RUNTIME=standalone`). Full
+selection and rollback contract: [docs/opt-in-cli-runtime.md](docs/opt-in-cli-runtime.md).
+
 The server-only installer supports `--status`, `--verify`, and `--uninstall`.
 It leaves provider files untouched. All downloads verify Google's publisher
 SHA-256 before opening or extracting the archive. See the

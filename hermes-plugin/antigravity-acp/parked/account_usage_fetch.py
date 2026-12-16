@@ -11,13 +11,14 @@ loads unchanged.
 
 Contract summary (issue #220, measured on unified CLI 1.5.29):
 
-* **Active-backend gate** — positive gate on the declared runtime: only an explicit
-  ``ACP_MUX_RUNTIME=cli`` passes, mirroring the mux spawn contract (empty means unset →
-  standalone; unknown values fail closed there too).  The bundled ``antigravity``
-  executable must additionally resolve from a versioned install sibling directory of the
-  pinned PAR (three-segment semver included, compared as ``(major, minor, patch)`` tuples).
-  Default 1.5.2 lanes therefore return ``None`` with ZERO subprocesses — byte-for-byte
-  today's behaviour on that lane type.
+* **Active-backend gate** — runtime-consistency gate on the declared ``ACP_MUX_RUNTIME``:
+  since issue #211 (v0.13.0 Plan B) the mux default IS the unified CLI, so an unset or
+  empty declaration matches that default and passes; only an explicit ``standalone``
+  opt-out — and unknown values, which fail closed exactly as at the mux spawn contract —
+  close the gate with ZERO subprocesses (the historical 1.5.2 lane shape).  The bundled
+  ``antigravity`` executable must additionally resolve from a versioned install sibling
+  directory of the pinned PAR (three-segment semver included, compared as
+  ``(major, minor, patch)`` tuples).
 * **Env replica** — per lane: parent environment minus every ``ACP_MUX_*`` key plus
   ``HOME=<lane home>`` and ``GEMINI_HOME=<lane home>/.gemini``, exactly the mux worker
   spawn contract (the two pins are what make the quota query authenticated; nothing is
@@ -304,10 +305,11 @@ def prepare_usage_payload(
     """
     merged = _merged_env(declared_launch_env)
     runtime = str(merged.get("ACP_MUX_RUNTIME") or "").strip().lower()
-    if runtime != "cli":
-        # Positive gate, same rule the mux spawn contract applies: only an explicitly
-        # declared ``cli`` runtime queries; empty means unset (standalone) and unknown
-        # values fail closed there too.  Default 1.5.2 lanes: zero subprocesses.
+    if runtime not in ("", "cli"):
+        # Runtime-consistency gate (#211 Plan B sync): unset/empty matches the mux's
+        # new cli DEFAULT and passes; only an explicit ``standalone`` opt-out — and
+        # unknown values, which fail closed exactly as at the mux spawn contract —
+        # keep zero subprocesses.  Standalone-declared lanes: byte-for-byte historical.
         return None
     cli = resolve_usage_cli(merged)
     if cli is None:

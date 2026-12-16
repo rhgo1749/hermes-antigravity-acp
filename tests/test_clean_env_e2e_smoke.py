@@ -305,10 +305,14 @@ class _CleanEnv:
             lambda *_args, **_kwargs: dataclasses.replace(pinned, sha256=self.sha256),
         )
 
-    # CLI-shaped paths mirror the README quick start exactly.
+    # CLI-shaped paths mirror the README quick start exactly. The fixtures here
+    # are standalone-shaped (fake zip archive + pinned 1.5.2 distribution), so
+    # they declare the explicit runtime opt-out instead of riding the cli default.
     def args(self, action: str, *extra: str) -> list[str]:
         return [
             action,
+            "--runtime",
+            "standalone",
             "--hermes-home", str(self.home),
             "--prefix", str(self.prefix),
             "--bin-dir", str(self.bin_dir),
@@ -561,7 +565,7 @@ def test_catalog_provider_path_a_composes_with_official_server_path_b(
 
     # Documented Path B recovery: server-only uninstall leaves plugin state
     # entirely alone.
-    removed = env.installer.official_installer.uninstall(env.prefix, env.bin_dir)
+    removed = env.installer.official_installer.uninstall(env.prefix, env.bin_dir, runtime="standalone")
     assert removed
     assert not (env.prefix / env.installer.official_installer.VERSION).exists()
     assert not env.launcher.exists()
@@ -996,14 +1000,14 @@ def test_offline_install_flow_smoke_for_registry_pinned_unverified_platforms(
     prefix = tmp_path / "opt"
     bin_dir = tmp_path / "bin"
 
-    result = official.install(prefix, bin_dir)
+    result = official.install(prefix, bin_dir, runtime="standalone")
     assert result["executable"].name == dist.executable
     assert (result["version_dir"] / dist.executable).is_file()
     launcher_text = result["launcher"].read_text(encoding="utf-8")
     assert str(result["executable"]) in launcher_text
     for arg in dist.args:
         assert arg in launcher_text
-    verified = official.verify(prefix, bin_dir)
+    verified = official.verify(prefix, bin_dir, runtime="standalone")
     assert verified["version_dir"] == prefix / VERSION
 
 

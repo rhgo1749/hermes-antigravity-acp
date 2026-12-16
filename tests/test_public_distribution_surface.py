@@ -552,7 +552,7 @@ def test_clean_single_account_install_ships_no_personal_ops_surface(monkeypatch,
     monkeypatch.setenv("HOME", str(tmp_path))
     if os.name == "nt":
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    launcher = tmp_path / ".local" / "bin" / installer._launcher_name()
+    launcher = tmp_path / ".local" / "bin" / installer._launcher_name("standalone")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", str(launcher))
 
     def fake_download(_url: str, filename: str):
@@ -573,7 +573,8 @@ def test_clean_single_account_install_ships_no_personal_ops_surface(monkeypatch,
     prefix = tmp_path / ".local" / "opt" / "antigravity-acp"
     bin_dir = tmp_path / ".local" / "bin"
     assert installer.main(
-        ["install", "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)]
+        ["install", "--runtime", "standalone",
+         "--hermes-home", str(home), "--prefix", str(prefix), "--bin-dir", str(bin_dir)]
     ) == 0
 
     provider = home / "plugins" / "model-providers" / "antigravity-acp"

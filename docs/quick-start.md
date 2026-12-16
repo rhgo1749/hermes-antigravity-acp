@@ -41,8 +41,10 @@ python3 scripts/install_acp.py install
 What this does, in order:
 
 1. Resolves the pinned distribution for your platform from
-   `antigravity_acp/registry.py` (currently server `1.5.2`) and downloads the
-   archive over HTTPS from `dl.google.com`.
+   `antigravity_acp/registry.py` — since v0.13.0 (issue #211) the default is the
+   **unified CLI runtime (`1.5.29`)**; the explicit standalone opt-out
+   (`--runtime standalone`) keeps the pinned server `1.5.2` — and downloads the
+   archive over HTTPS from Google's first-party feed.
 2. Verifies the archive against the first-party publisher SHA-256 pin **before
    the archive is opened, extracted, or installed**, and before any existing
    installation or launcher can be replaced. A tampered, truncated,
@@ -50,7 +52,8 @@ What this does, in order:
    installation and launcher untouched.
 3. Installs the versioned server under
    `~/.local/opt/antigravity-acp/<version>/` and the managed launcher
-   `~/.local/bin/antigravity-acp-official`.
+   `~/.local/bin/antigravity-acp-cli` by default (`antigravity-acp-official` on
+   the standalone opt-out lane).
 4. Projects the provider code into
    `$HERMES_HOME/plugins/model-providers/antigravity-acp/` (default
    `~/.hermes/plugins/model-providers/antigravity-acp/`) with an

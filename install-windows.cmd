@@ -5,9 +5,11 @@ if not defined HERMES_ROOT set "HERMES_ROOT=%LOCALAPPDATA%\hermes"
 set "PYTHON_EXE="
 for /d %%D in ("%HERMES_ROOT%\tools\python-*") do if exist "%%~fD\python.exe" set "PYTHON_EXE=%%~fD\python.exe"
 if defined PYTHON_EXE (
-    "%PYTHON_EXE%" "%~dp0scripts\install_acp.py" install
+    rem Optional arguments (e.g. --runtime standalone) pass through to the installer;
+    rem a bare invocation uses the default runtime lane (issue #211).
+    "%PYTHON_EXE%" "%~dp0scripts\install_acp.py" install %*
 ) else (
-    py -3 "%~dp0scripts\install_acp.py" install
+    py -3 "%~dp0scripts\install_acp.py" install %*
 )
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" (

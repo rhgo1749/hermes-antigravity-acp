@@ -87,11 +87,14 @@ def _server_stderr_summary(text: str) -> str:
     )
 
 
-def _launcher_name() -> str:
-    return "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
+def _launcher_name(runtime: str = "cli") -> str:
+    # Issue #211 (v0.13.0 Plan B): the default name follows the new cli default;
+    # the explicit standalone opt-out keeps its historical launcher name.
+    stem = "antigravity-acp-official" if runtime == "standalone" else "antigravity-acp-cli"
+    return stem + ".cmd" if os.name == "nt" else stem
 
 
-def _provider_command(bin_dir: Path, *, require_existing: bool) -> str:
+def _provider_command(bin_dir: Path, *, require_existing: bool, runtime: str = "cli") -> str:
     override = os.environ.get("HERMES_ANTIGRAVITY_ACP_COMMAND", "").strip()
     override_has_path = False
     if override:
@@ -105,23 +108,25 @@ def _provider_command(bin_dir: Path, *, require_existing: bool) -> str:
         else:
             executable = shutil.which(command)
     else:
-        launcher = bin_dir.expanduser().resolve() / _launcher_name()
-        default_launcher = (Path.home() / ".local" / "bin" / _launcher_name()).resolve()
+        launcher = bin_dir.expanduser().resolve() / _launcher_name(runtime)
+        default_launcher = (Path.home() / ".local" / "bin" / _launcher_name(runtime)).resolve()
         if launcher == default_launcher:
             command = str(launcher)
             executable = command if launcher.is_file() else command
         else:
-            command = _launcher_name().removesuffix(".cmd")
+            command = _launcher_name(runtime).removesuffix(".cmd")
             executable = shutil.which(command)
     if require_existing:
         if not executable or not Path(executable).is_file():
             raise RuntimeError(
                 "provider launcher is not executable from Hermes (failure "
-                "class: PATH misconfiguration or missing launcher); add "
+                f"class: PATH misconfiguration or missing {runtime}-runtime launcher); add "
                 "~/.local/bin to the Hermes process PATH or set "
                 "HERMES_ANTIGRAVITY_ACP_COMMAND to the installed launcher "
                 "path; run 'python3 scripts/install_acp.py install' if the "
-                "launcher was never installed"
+                "launcher was never installed (the unified CLI 1.5.29 runtime is "
+                "the default since v0.13.0; pass --runtime standalone only for "
+                "the pinned-standalone opt-out lane)"
             )
         if os.name != "nt" and not os.access(executable, os.X_OK):
             raise RuntimeError(
@@ -222,7 +227,12 @@ def stale_launcher_report(hermes_home: Path, *, all_profiles: bool = True) -> di
                 continue  # the pinned target itself (or an alias resolving to it)
             line = (
                 f"{label}: PATH copy {candidate} shares the pinned launcher's basename "
-                f"({pin_name}) but resolves to a different file than {pin}"
+                f"({pin_name}) but resolves to a different file than {pin}. Under split-service "
+                f"HOME/PATH layouts this is usually an old symlink or stale bundle copy — do not "
+                f"delete it blindly: first confirm which copy PATH actually resolves first, then "
+                f"replace the duplicate with a symlink to the pinned target (or remove it once "
+                f"nothing needs it), and re-check the service's effective HOME/PATH before any "
+                f"cleanup (full procedure in docs/mux-packaging.md)"
             )
             if line not in seen_warnings:
                 seen_warnings.add(line)
@@ -254,15 +264,16 @@ def install(
     runtime_prefix: Path | None = None,
     *,
     all_profiles: bool = False,
+    runtime: str = "cli",
 ) -> None:
     """Install/update the pinned server and provider idempotently."""
-    _provider_command(bin_dir, require_existing=False)
+    _provider_command(bin_dir, require_existing=False, runtime=runtime)
     hermes_home = hermes_home.expanduser()
     if hermes_home.is_symlink():
         raise ValueError("Refusing a symlinked Hermes home")
     hermes_home = hermes_home.resolve()
     hermes_home.mkdir(parents=True, exist_ok=True)
-    official_installer.install(prefix, bin_dir, runtime_prefix)
+    official_installer.install(prefix, bin_dir, runtime_prefix, runtime=runtime)
     provider_installer.install(
         provider_installer.SOURCE,
         hermes_home,
@@ -279,7 +290,7 @@ def install(
             "inspect the provider tree under the selected Hermes home's "
             "plugins/model-providers directory"
         )
-    _provider_command(bin_dir, require_existing=True)
+    _provider_command(bin_dir, require_existing=True, runtime=runtime)
 
 
 def delete(
@@ -288,6 +299,7 @@ def delete(
     bin_dir: Path,
     *,
     all_profiles: bool = False,
+    runtime: str = "cli",
 ) -> list[str]:
     """Delete the standalone provider projections and the pinned server.
 
@@ -307,7 +319,7 @@ def delete(
         )
     else:
         reports.append(f"nothing to delete (hermes home absent): {hermes_home}")
-    for path in official_installer.uninstall(prefix, bin_dir):
+    for path in official_installer.uninstall(prefix, bin_dir, runtime=runtime):
         reports.append(f"removed: {path}")
     return reports
 
@@ -318,13 +330,14 @@ def status(
     bin_dir: Path,
     *,
     all_profiles: bool = False,
+    runtime: str = "cli",
 ) -> dict[str, bool]:
-    server = official_installer.status(prefix, bin_dir)
+    server = official_installer.status(prefix, bin_dir, runtime=runtime)
     provider_registered, _ = _provider_status(
         hermes_home.expanduser(), all_profiles=all_profiles
     )
     try:
-        _provider_command(bin_dir, require_existing=True)
+        _provider_command(bin_dir, require_existing=True, runtime=runtime)
         executable_available = True
     except (OSError, RuntimeError):
         executable_available = False
@@ -344,9 +357,10 @@ def verify(
     timeout: float = 30.0,
     *,
     all_profiles: bool = False,
+    runtime: str = "cli",
 ) -> None:
     """Read-only verification of registration and an unauthenticated ACP handshake."""
-    official = official_installer.verify(prefix, bin_dir, runtime_prefix)
+    official = official_installer.verify(prefix, bin_dir, runtime_prefix, runtime=runtime)
     problems = provider_installer.verify(
         hermes_home.expanduser(), all_profiles=all_profiles
     )
@@ -357,7 +371,7 @@ def verify(
             "'python3 scripts/install_acp.py install' to redeploy the managed "
             "provider files (catalog-managed installs are never overwritten here)"
         )
-    _provider_command(bin_dir, require_existing=True)
+    _provider_command(bin_dir, require_existing=True, runtime=runtime)
     report = stale_launcher_report(hermes_home, all_profiles=all_profiles)
     for line in report["duplicates"]:
         print(f"stale-duplicate warning: {line}")
@@ -414,6 +428,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bin-dir", type=Path, default=DEFAULT_BIN_DIR)
     parser.add_argument("--runtime-prefix", type=Path, default=None)
     parser.add_argument(
+        "--runtime",
+        choices=("standalone", "cli"),
+        default="cli",
+        help="Official ACP runtime lane (issue #211 v0.13.0 Plan B). 'cli' (default) is the "
+             "unified antigravity CLI 1.5.29 runtime and launcher; 'standalone' is the "
+             "explicit opt-out keeping the pinned historical server and its own launcher.",
+    )
+    parser.add_argument(
         "--all-profiles",
         action="store_true",
         help="Also install or verify the provider in every named profile under the selected Hermes home",
@@ -428,6 +450,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.bin_dir,
                 args.runtime_prefix,
                 all_profiles=args.all_profiles,
+                runtime=args.runtime,
             )
             print("official ACP server and Hermes provider installed; no authentication was attempted")
             return 0
@@ -437,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.prefix,
                 args.bin_dir,
                 all_profiles=args.all_profiles,
+                runtime=args.runtime,
             )
             for name, available in result.items():
                 print(f"{name}={'available' if available else 'missing'}")
@@ -452,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.prefix,
                 args.bin_dir,
                 all_profiles=args.all_profiles,
+                runtime=args.runtime,
             ):
                 print(line)
             print(
@@ -467,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
             args.runtime_prefix,
             args.timeout,
             all_profiles=args.all_profiles,
+            runtime=args.runtime,
         )
         print("provider registration and unauthenticated ACP initialize verified")
         return 0
