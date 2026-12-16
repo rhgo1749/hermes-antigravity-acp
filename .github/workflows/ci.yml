@@ -704,7 +704,7 @@ jobs:
           git -C upstream-hermes diff --cached --exit-code
           test -z "$(git -C upstream-hermes status --porcelain --untracked-files=no)"
       - name: Verify installed lifecycle, delete and confirm absence
-        run: python scripts/ci_provider_lifecycle.py --hermes-home "$RUNNER_TEMP/acp-provider-home"
+        run: python scripts/ci_provider_lifecycle.py --hermes-home "$RUNNER_TEMP/acp-provider-home" --runtime standalone
       - name: Verify Parked-ACP process-tree teardown regressions (macOS arm64)
         run: |
           python -m unittest discover -s tests -p test_parked_process_tree_native.py -v
@@ -805,7 +805,7 @@ jobs:
           git -C upstream-hermes diff --cached --exit-code
           test -z "$(git -C upstream-hermes status --porcelain --untracked-files=no)"
       - name: Verify installed lifecycle, delete and confirm absence
-        run: python scripts/ci_provider_lifecycle.py --hermes-home "$RUNNER_TEMP/acp-provider-home"
+        run: python scripts/ci_provider_lifecycle.py --hermes-home "$RUNNER_TEMP/acp-provider-home" --runtime standalone
       - name: Verify Parked-ACP process-tree teardown regressions (Linux aarch64)
         run: |
           python -m unittest discover -s tests -p test_parked_process_tree_native.py -v

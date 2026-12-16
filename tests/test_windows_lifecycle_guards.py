@@ -109,7 +109,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
             dll.CloseHandle(ctypes.c_void_p(handle))
         # Release ONLY the fixture-owned handle, then the owning public
         # remover works; no chmod, PID kill, broad grant or retry policy.
-        official.uninstall(self.prefix, self.bin_dir)
+        official.uninstall(self.prefix, self.bin_dir, runtime="standalone")
         self.assertFalse(self.version_dir.exists())
 
 

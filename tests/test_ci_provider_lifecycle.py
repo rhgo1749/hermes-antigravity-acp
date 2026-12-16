@@ -25,11 +25,34 @@ def test_common_lifecycle_reuses_installer_and_confirms_absence(tmp_path, instal
     before, after, status, verify, delete = installed
     home, prefix, bin_dir = (tmp_path / name for name in ("home", "prefix", "bin"))
     result = driver.verify_and_remove(home, prefix, bin_dir)
-    verify.assert_called_once_with(home, prefix, bin_dir, timeout=60.0)
-    delete.assert_called_once_with(home, prefix, bin_dir)
+    # The bare default lane is the post-#211 cli runtime; every installer
+    # action receives that selection explicitly.
+    verify.assert_called_once_with(home, prefix, bin_dir, timeout=60.0, runtime="cli")
+    delete.assert_called_once_with(home, prefix, bin_dir, runtime="cli")
     assert status.call_count == 2
+    for call in status.call_args_list:
+        assert call.kwargs["runtime"] == "cli"
     assert result["status"] == "PASS" and result["before"] == before and result["after"] == after
     assert result["authenticated"] is False and result["prompts"] == 0
+
+
+def test_explicit_runtime_reaches_every_installer_action(tmp_path, installed):
+    """Lanes that declared the standalone opt-out at install time thread it here."""
+    before, _, status, verify, delete = installed
+    home, prefix, bin_dir = (tmp_path / name for name in ("home", "prefix", "bin"))
+    driver.verify_and_remove(home, prefix, bin_dir, runtime="standalone")
+    verify.assert_called_once_with(home, prefix, bin_dir, timeout=60.0, runtime="standalone")
+    delete.assert_called_once_with(home, prefix, bin_dir, runtime="standalone")
+    for call in status.call_args_list:
+        assert call.kwargs["runtime"] == "standalone"
+
+
+def test_main_threads_runtime_choice(tmp_path, installed, capsys):
+    _, _, _, verify, _ = installed
+    assert driver.main(["--hermes-home", str(tmp_path), "--runtime", "standalone"]) == 0
+    verify.assert_called_once_with(Path(str(tmp_path)), driver.install_acp.DEFAULT_PREFIX,
+                                   driver.install_acp.DEFAULT_BIN_DIR, timeout=60.0,
+                                   runtime="standalone")
 
 
 @pytest.mark.parametrize("field", ("official_server", "official_launcher", "provider_registered", "provider_executable"))
@@ -99,8 +122,9 @@ def test_both_windows_lanes_execute_native_regressions(name):
         assert block.group(0).index(name) < block.group(0).index("id: attest")
 
 
-def test_filename_is_reduced_to_official_executable_type(tmp_path):
+@pytest.mark.parametrize("owned_name", ("agy_acp_server.exe", "antigravity.exe"))
+def test_filename_is_reduced_to_official_executable_type(tmp_path, owned_name):
     import errno
-    exc = PermissionError(errno.EACCES, "not logged", str(tmp_path / "official/1.4.4/agy_acp_server.exe"))
+    exc = PermissionError(errno.EACCES, "not logged", str(tmp_path / f"official/1.4.4/{owned_name}"))
     result = driver.failure_record(exc, tmp_path / "home", tmp_path / "official", tmp_path / "bin")
     assert result["path_type"] == "official_executable"
