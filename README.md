@@ -150,6 +150,10 @@ loopback Streamable-HTTP MCP endpoint that parks requests for Hermes to execute.
 The Replay engine is not deprecated. Existing `antigravity-acp-mcp` and
 `agy-mcp` IDs resolve as aliases of the default provider.
 
+Multimodal input support across server declaration, core send path, and plugin
+wiring (image / audio / video), including the two-sided contract required before
+native audio can work: [docs/multimodal-media-contract.md](docs/multimodal-media-contract.md).
+
 To enable Replay, set the following in the installed provider's
 `launch_config.json` under the selected Hermes home's
 `plugins/model-providers/antigravity-acp/`, retaining existing settings:
