@@ -72,6 +72,39 @@ def test_signatures_are_position_anchored_against_false_positives() -> None:
     assert acp_mux_guard._classify_inband_turn_head("Usage") is None  # partial prefix
 
 
+UNIFIED_QUOTA_WIRED = (
+    "\u26a0 Individual quota reached. Please upgrade your subscription"
+    " to increase your limits. Resets in 44m55s."
+)
+UNIFIED_QUOTA_VS16 = "\u26a0\ufe0f Individual quota reached. Resets in 2h."
+
+
+def test_unified_cli_variants_classify_at_turn_head() -> None:
+    # Issue #241: warning glyph (with/without VS16) and the bare sentence at head.
+    assert acp_mux_guard._classify_inband_turn_head(UNIFIED_QUOTA_WIRED)[0] == "quota"
+    assert acp_mux_guard._classify_inband_turn_head(UNIFIED_QUOTA_VS16)[0] == "quota"
+    assert (
+        acp_mux_guard._classify_inband_turn_head("Individual quota reached.")[0]
+        == "quota"
+    )
+
+
+def test_unified_variants_are_position_anchored() -> None:
+    assert acp_mux_guard._classify_inband_turn_head(
+        "Here is why:\n\n" + UNIFIED_QUOTA_WIRED
+    ) is None
+    assert acp_mux_guard._classify_inband_turn_head(
+        "```text\n" + UNIFIED_QUOTA_VS16 + "\n```"
+    ) is None
+    assert acp_mux_guard._classify_inband_turn_head("\u26a0\ufe0f Individual Quota Reached.") is None
+    assert acp_mux_guard._classify_inband_turn_head("individual quota reached.") is None
+    assert acp_mux_guard._classify_inband_turn_head("Individual quotas reached.") is None
+    # Multi-chunk streaming: a truncated glyph head holds; a diverged head releases.
+    assert acp_mux_guard._could_extend_into_digest("\u26a0") is True
+    assert acp_mux_guard._could_extend_into_digest("\u26a0 Individual quota reache") is True
+    assert acp_mux_guard._could_extend_into_digest("Heads up:") is False
+
+
 def test_mcp_config_guard_reasons() -> None:
     home = str(Path(base.pinned_gemini_home("/tmp/unused")))
     assert base.mcp_config_violation(home) is None
@@ -155,6 +188,28 @@ for line in sys.stdin:
             emit(_u("Debug note: "))
             emit(_u("Usage Limit Reached\n\nYou have reached your current"
                     " quota for this period."))
+        elif mode == "unified-quota-single":
+            emit(_u("\u26a0 Individual quota reached. Please upgrade your subscription"
+                    " to increase your limits. Resets in 44m55s."))
+        elif mode == "unified-quota-split":
+            emit(_u("\u26a0"))
+            emit(_u(" Individual quota reached."))
+            emit(_u(" Please upgrade your subscription to increase your limits."
+                    " Resets in 44m55s."))
+        elif mode == "unified-after-tool":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1"}},
+            })
+            emit(_u("\u26a0\ufe0f Individual quota reached. Please upgrade your subscription"
+                    " to increase your limits. Resets in 44m55s."))
+        elif mode == "warning-emoji-answer":
+            emit(_u("\u26a0 "))
+            emit(_u("Heads up: results may vary between runs."))
+        elif mode == "individual-near-miss-answer":
+            emit(_u("Individual "))
+            emit(_u("results may vary with usage."))
         emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 '''
 
@@ -304,6 +359,81 @@ def test_base_mux_passes_through_inband_quota_digest_unchanged(tmp_path) -> None
     )
     assert proc.returncode == 0, proc.stderr
     messages = [json.loads(raw) for raw in proc.stdout.splitlines() if raw.strip()]
+    updates = [m for m in messages if m.get("method") == "session/update"]
+    assert len(updates) == 2
+    replies = [m for m in messages if m.get("id") == 3]
+    assert len(replies) == 1 and "result" in replies[0]
+    assert not (tmp_path / "state.json").exists() or json.loads(
+        (tmp_path / "state.json").read_text()
+    )["accounts"] == {}
+
+
+def _run_unified_mode(tmp_path, mode: str):
+    account_home = tmp_path / "account-a"
+    account_home.mkdir()
+    proc = _run_wrapper(tmp_path, _write_fake(tmp_path, mode), account_home, mode)
+    assert proc.returncode == 0, proc.stderr
+    messages = [json.loads(raw) for raw in proc.stdout.splitlines() if raw.strip()]
+    return messages, account_home
+
+
+def test_unified_quota_single_chunk_becomes_retryable_error(tmp_path) -> None:
+    # Issue #241: the unified-CLI in-band digest fails the turn like the historical wall.
+    messages, account_home = _run_unified_mode(tmp_path, "unified-quota-single")
+    updates = [m for m in messages if m.get("method") == "session/update"]
+    assert updates == []  # digest chunks must never surface as model output
+    replies = [m for m in messages if m.get("id") == 3]
+    assert len(replies) == 1 and "error" in replies[0]
+    message = replies[0]["error"]["message"]
+    assert "resource_exhausted" in message and "Individual quota reached." in message
+    health = json.loads((tmp_path / "state.json").read_text())["accounts"]
+    assert health[f"a\t{account_home}"]["reason"] == "quota"
+
+
+def test_unified_quota_split_chunks_hold_then_classify(tmp_path) -> None:
+    # Multi-chunk streaming ("⚠" + " Individual quota reached. ...") must hold the
+    # turn head, classify once complete, and quarantine exactly like one chunk would.
+    messages, account_home = _run_unified_mode(tmp_path, "unified-quota-split")
+    updates = [m for m in messages if m.get("method") == "session/update"]
+    assert updates == []
+    replies = [m for m in messages if m.get("id") == 3]
+    assert len(replies) == 1 and "error" in replies[0]
+    message = replies[0]["error"]["message"]
+    assert "resource_exhausted" in message
+    health = json.loads((tmp_path / "state.json").read_text())["accounts"]
+    assert health[f"a\t{account_home}"]["reason"] == "quota"
+
+
+def test_unified_quota_after_tool_call_suppresses_replay(tmp_path) -> None:
+    # Issue #81 invariant: cooldown is still recorded, but no retryable marker once
+    # native tool activity already happened in the turn.
+    messages, account_home = _run_unified_mode(tmp_path, "unified-after-tool")
+    updates = [m for m in messages if m.get("method") == "session/update"]
+    assert [u["params"]["update"]["sessionUpdate"] for u in updates] == ["tool_call"]
+    replies = [m for m in messages if m.get("id") == 3]
+    assert len(replies) == 1 and "error" in replies[0]
+    message = replies[0]["error"]["message"]
+    assert "native tool calls; automatic replay is suppressed." in message
+    assert "resource_exhausted" not in message
+    health = json.loads((tmp_path / "state.json").read_text())["accounts"]
+    assert health[f"a\t{account_home}"]["reason"] == "quota"
+
+
+def test_warning_emoji_answer_streams_normally(tmp_path) -> None:
+    # An ordinary answer whose first chunk is only the glyph must release once the
+    # following chunk diverges from every signature.
+    messages, _home = _run_unified_mode(tmp_path, "warning-emoji-answer")
+    updates = [m for m in messages if m.get("method") == "session/update"]
+    assert len(updates) == 2
+    replies = [m for m in messages if m.get("id") == 3]
+    assert len(replies) == 1 and "result" in replies[0]
+    assert not (tmp_path / "state.json").exists() or json.loads(
+        (tmp_path / "state.json").read_text()
+    )["accounts"] == {}
+
+
+def test_individual_near_miss_answer_streams_normally(tmp_path) -> None:
+    messages, _home = _run_unified_mode(tmp_path, "individual-near-miss-answer")
     updates = [m for m in messages if m.get("method") == "session/update"]
     assert len(updates) == 2
     replies = [m for m in messages if m.get("id") == 3]
