@@ -26,17 +26,17 @@ ROOT = Path(__file__).resolve().parents[1]
 LOGIN_SCRIPT = ROOT / "hermes-plugin" / "antigravity-acp" / "login.py"
 MUX_SCRIPT = ROOT / "scripts" / "acp_mux.py"
 
-# Publisher digests from Google's first-party ACP update feed channel that
-# advertises the opt-in CLI version (next/1.5.2/acp_next.json, fetched
-# 2026-12-12; parity with agentclientprotocol/registry@3947e4d0...). These
+# Publisher digests from the upstream ACP registry entry for antigravity-acp
+# 1.5.32 (agentclientprotocol/registry@e4ac9cc3...; next/1.5.2/acp_next.json
+# still served 1.5.29 on 2026-12-17). These
 # mirror antigravity_acp/registry.py ``_CLI_DISTRIBUTIONS`` and the login
 # driver's embedded pins; the parity tests below enforce all three agree.
 CLI_FEED_PINS = {
-    ("linux", "x86_64"): "617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555",
-    ("linux", "aarch64"): "b9669b72775e0fe604ae71389b2b4fd34bf4a0dc8ed4edae7806349a677a6a20",
-    ("darwin", "arm64"): "66fd36a9d337ab7328d1c5fc617724c2bc1e4cd42918c4cb59dcaa8e4c26e664",
-    ("windows", "amd64"): "1e6bc614f11310a6c6e9c6d643d3309f071d7d9f099e7e24c9007f0fea59e88c",
-    ("windows", "arm64"): "be5ea15ffb58c82f7f59ee028b0d59bde28e9ef18287671c6325810d4573fb59",
+    ("linux", "x86_64"): "e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
+    ("linux", "aarch64"): "81645d3773b58e47a172b714110cc86ac98ff3533d60bd6169b736234817fa32",
+    ("darwin", "arm64"): "635d63a0ef40890a9f5ed2079278925e3de568ae543e777309ead23b33699c82",
+    ("windows", "amd64"): "bf14c83056131bbb96e0c33ce2596483664cfe94cd3702744f1644f41280902a",
+    ("windows", "arm64"): "04dcd41f2356e2ce9f63b1735ea1f2c325dace717b5c1bbaa5666030db88baa0",
 }
 
 FAKE_RELAY_URL = (
@@ -86,7 +86,7 @@ def test_default_and_optin_cli_tables_are_separate():
     )
 
     assert VERSION == "1.5.2"
-    assert CLI_VERSION == "1.5.29"
+    assert CLI_VERSION == "1.5.32"
     # Same five supported targets; the opt-in table is additive only.
     assert set(_CLI_DISTRIBUTIONS) == set(_DISTRIBUTIONS)
     default = resolve_distribution("Linux", "x86_64")

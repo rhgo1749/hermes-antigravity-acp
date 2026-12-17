@@ -830,42 +830,42 @@ _PUBLISHER_PINS: dict[tuple[str, str], _DistributionPin] = {
 
 # Opt-in unified-CLI runtime pins (issue #204), mirroring the registry's
 # ``_CLI_DISTRIBUTIONS`` table byte-for-byte (a parity test enforces it).
-# Same first-party provenance rules: Google's ACP update feed channel that
-# advertises this CLI version, fetched 2026-12-12 and cross-checked against
-# agentclientprotocol/registry@3947e4d039bd5bcd1f250516161bdf7d98dff1a2.
-_CLI_PUBLISHER_VERSION = "1.5.29"
-_CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592"
+# Sourced from the upstream ACP registry entry for antigravity-acp 1.5.32,
+# agentclientprotocol/registry@e4ac9cc3820abd999768de9a814d40b8ea8c9aae
+# (next/1.5.2/acp_next.json still served 1.5.29 on 2026-12-17).
+_CLI_PUBLISHER_VERSION = "1.5.32"
+_CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544"
 _CLI_ARGS = ("acp", "--process-per-session")
 
 _CLI_PUBLISHER_PINS: dict[tuple[str, str], _DistributionPin] = {
     ("linux", "x86_64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/linux-x64/cli_linux_x64.tar.gz",
         executable="antigravity",
-        sha256="617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555",
+        sha256="e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
         args=_CLI_ARGS,
     ),
     ("linux", "aarch64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/linux-arm/cli_linux_arm64.tar.gz",
         executable="antigravity",
-        sha256="b9669b72775e0fe604ae71389b2b4fd34bf4a0dc8ed4edae7806349a677a6a20",
+        sha256="81645d3773b58e47a172b714110cc86ac98ff3533d60bd6169b736234817fa32",
         args=_CLI_ARGS,
     ),
     ("darwin", "arm64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/darwin-arm/cli_mac_arm64.tar.gz",
         executable="antigravity",
-        sha256="66fd36a9d337ab7328d1c5fc617724c2bc1e4cd42918c4cb59dcaa8e4c26e664",
+        sha256="635d63a0ef40890a9f5ed2079278925e3de568ae543e777309ead23b33699c82",
         args=_CLI_ARGS,
     ),
     ("windows", "amd64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/windows-x64/cli_windows_x64.exe",
         executable="cli_windows_x64.exe",
-        sha256="1e6bc614f11310a6c6e9c6d643d3309f071d7d9f099e7e24c9007f0fea59e88c",
+        sha256="bf14c83056131bbb96e0c33ce2596483664cfe94cd3702744f1644f41280902a",
         args=_CLI_ARGS,
     ),
     ("windows", "arm64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/windows-arm/cli_windows_arm64.exe",
         executable="cli_windows_arm64.exe",
-        sha256="be5ea15ffb58c82f7f59ee028b0d59bde28e9ef18287671c6325810d4573fb59",
+        sha256="04dcd41f2356e2ce9f63b1735ea1f2c325dace717b5c1bbaa5666030db88baa0",
         args=_CLI_ARGS,
     ),
 }
@@ -1170,7 +1170,7 @@ def _resolve_cli_login_command() -> list[str]:
     launcher = Path(command)
     if not launcher.is_file() or launcher.is_symlink():
         raise LoginError(
-            "Unified CLI ACP launcher is missing (the unified CLI 1.5.29 runtime is "
+            f"Unified CLI ACP launcher is missing (the unified CLI {_CLI_PUBLISHER_VERSION} runtime is "
             "the default since v0.13.0, issue #211): run the project installer once "
             "('scripts/install_acp.py install'), then sign in a single time with this "
             "same command using the paste-code flow. To roll back to the pinned "
