@@ -30,6 +30,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import deploy_hermes_profiles as provider_installer  # noqa: E402
 import install_official as official_installer  # noqa: E402
+from antigravity_acp.registry import CLI_VERSION  # noqa: E402
 
 
 DEFAULT_PREFIX = Path.home() / ".local" / "opt" / "antigravity-acp"
@@ -124,7 +125,7 @@ def _provider_command(bin_dir: Path, *, require_existing: bool, runtime: str = "
                 "~/.local/bin to the Hermes process PATH or set "
                 "HERMES_ANTIGRAVITY_ACP_COMMAND to the installed launcher "
                 "path; run 'python3 scripts/install_acp.py install' if the "
-                "launcher was never installed (the unified CLI 1.5.29 runtime is "
+                f"launcher was never installed (the unified CLI {CLI_VERSION} runtime is "
                 "the default since v0.13.0; pass --runtime standalone only for "
                 "the pinned-standalone opt-out lane)"
             )
@@ -432,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=("standalone", "cli"),
         default="cli",
         help="Official ACP runtime lane (issue #211 v0.13.0 Plan B). 'cli' (default) is the "
-             "unified antigravity CLI 1.5.29 runtime and launcher; 'standalone' is the "
+             f"unified antigravity CLI {CLI_VERSION} runtime and launcher; 'standalone' is the "
              "explicit opt-out keeping the pinned historical server and its own launcher.",
     )
     parser.add_argument(

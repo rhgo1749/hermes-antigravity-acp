@@ -27,7 +27,7 @@ from antigravity_acp.registry import (
 )
 
 # Runtimes (issue #204 machinery; issue #211 v0.13.0 Plan B default flip).
-# ``cli`` is the DEFAULT: the registry's unified-CLI table (1.5.29) and the
+# ``cli`` is the DEFAULT: the registry's unified-CLI table (``CLI_VERSION``) and the
 # separate ``antigravity-acp-cli`` launcher under its own version directory.
 # ``standalone`` survives as the explicit opt-out — the pinned 1.5.2 standalone
 # server archive and the ``antigravity-acp-official`` launcher — so a legacy

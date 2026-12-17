@@ -1170,7 +1170,7 @@ def _resolve_cli_login_command() -> list[str]:
     launcher = Path(command)
     if not launcher.is_file() or launcher.is_symlink():
         raise LoginError(
-            "Unified CLI ACP launcher is missing (the unified CLI 1.5.29 runtime is "
+            f"Unified CLI ACP launcher is missing (the unified CLI {_CLI_PUBLISHER_VERSION} runtime is "
             "the default since v0.13.0, issue #211): run the project installer once "
             "('scripts/install_acp.py install'), then sign in a single time with this "
             "same command using the paste-code flow. To roll back to the pinned "
