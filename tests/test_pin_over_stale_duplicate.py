@@ -432,3 +432,80 @@ def test_status_branch_prints_duplicate_warnings(tmp_path, monkeypatch, capsys) 
     assert rc == 0
     assert "stale-duplicate warning:" in out
     assert str(legacy / "antigravity-acp-mux") in out
+
+
+def test_stale_par_pins_report_flags_stale_version_and_accepts_versionless(tmp_path, monkeypatch, capsys) -> None:
+    module = _load_install_acp()
+    bundle = tmp_path / "bundle-bin"
+    bundle.mkdir()
+    pin = bundle / "antigravity-acp-mux"
+    pin.write_text("#!/bin/sh\n", encoding="utf-8")
+    (bundle / "acp_mux.py").write_text("RUNTIME_ENV = 'ACP_MUX_RUNTIME'\n", encoding="utf-8")
+
+    # 1. Stale hardcoded version directory (even if file exists on disk from old install)
+    old_par = tmp_path / "opt" / "0.0.1" / "antigravity"
+    old_par.parent.mkdir(parents=True)
+    old_par.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    home, _ = _fake_home(
+        tmp_path,
+        str(pin),
+        {"ACP_MUX_RUNTIME": "cli", "ACP_MUX_PAR": str(old_par)},
+    )
+    monkeypatch.setenv("PATH", str(bundle))
+    assert module.stale_launcher_report(home) == {"duplicates": [], "stale_bodies": []}
+    stale_pars = module.stale_par_pins_report(home, bin_dir=bundle)
+    assert len(stale_pars) == 1
+    assert "0.0.1" in stale_pars[0]
+
+    monkeypatch.setattr(
+        module,
+        "status",
+        lambda *a, **kw: {
+            "official_server": True,
+            "official_launcher": True,
+            "provider_registered": True,
+            "provider_executable": True,
+        },
+    )
+    rc = module.main(["status", "--hermes-home", str(home), "--bin-dir", str(bundle), "--all-profiles"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "stale-par-pin warning:" in out
+
+    monkeypatch.setattr(
+        module.official_installer,
+        "verify",
+        lambda prefix, bin_dir, runtime_prefix=None, *, runtime="cli": {"launcher": "/unused"},
+    )
+    monkeypatch.setattr(module.provider_installer, "verify", lambda home_, **kw: [])
+    monkeypatch.setattr(
+        module,
+        "_provider_command",
+        lambda bin_dir, *, require_existing, runtime="cli": str(pin),
+    )
+    with pytest.raises(RuntimeError, match=r"pinned ACP_MUX_PAR verification failed"):
+        module.verify(home, tmp_path / "prefix", bundle, all_profiles=True)
+
+    # 2. Versionless managed launcher pointing to current CLI_VERSION is clean
+    cur_bin = tmp_path / "opt" / module.CLI_VERSION / "antigravity"
+    cur_bin.parent.mkdir(parents=True)
+    cur_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    managed = bundle / "antigravity-acp-cli"
+    managed.write_text(
+        f"#!/bin/sh\n# managed by hermes-antigravity-acp\nexec '{cur_bin}' 'acp' '--process-per-session' \"$@\"\n",
+        encoding="utf-8",
+    )
+    home_managed, _ = _fake_home(
+        tmp_path / "managed-home",
+        str(pin),
+        {"ACP_MUX_RUNTIME": "cli", "ACP_MUX_PAR": str(managed)},
+    )
+    assert module.stale_par_pins_report(home_managed, bin_dir=bundle) == []
+
+    # 3. Omitting ACP_MUX_PAR is clean
+    home_omitted, _ = _fake_home(
+        tmp_path / "omitted-home",
+        str(pin),
+        {"ACP_MUX_RUNTIME": "cli"},
+    )
+    assert module.stale_par_pins_report(home_omitted, bin_dir=bundle) == []

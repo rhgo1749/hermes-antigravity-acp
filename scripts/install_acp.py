@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import deploy_hermes_profiles as provider_installer  # noqa: E402
 import install_official as official_installer  # noqa: E402
-from antigravity_acp.registry import CLI_VERSION  # noqa: E402
+from antigravity_acp.registry import CLI_VERSION, VERSION  # noqa: E402
 
 
 DEFAULT_PREFIX = Path.home() / ".local" / "opt" / "antigravity-acp"
@@ -258,6 +259,111 @@ def stale_launcher_report(hermes_home: Path, *, all_profiles: bool = True) -> di
     return {"duplicates": duplicates, "stale_bodies": stale_bodies}
 
 
+_VERSION_DIR_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+def _managed_launcher_target(path: Path) -> str | None:
+    """Return the wrapped binary path when *path* is an installer-managed launcher."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()[:4096]
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        lines = raw.decode("utf-8").replace("\r\n", "\n").splitlines()
+    except UnicodeDecodeError:
+        return None
+    if len(lines) != 3:
+        return None
+    if lines[0] == "#!/bin/sh" and lines[1] == "# managed by hermes-antigravity-acp":
+        try:
+            tokens = shlex.split(lines[2])
+        except ValueError:
+            return None
+        if len(tokens) >= 3 and tokens[0] == "exec" and tokens[-1] == "$@" and tokens[1]:
+            return tokens[1]
+    elif lines[0].lower() == "@echo off" and lines[1] == "REM managed by hermes-antigravity-acp":
+        try:
+            tokens = shlex.split(lines[2], posix=False)
+        except ValueError:
+            return None
+        if len(tokens) >= 2 and tokens[-1] == "%*":
+            target = tokens[0]
+            if len(target) >= 2 and target[0] == '"' and target[-1] == '"':
+                target = target[1:-1]
+            if target:
+                return target
+    return None
+
+
+def stale_par_pins_report(
+    hermes_home: Path,
+    *,
+    bin_dir: Path = DEFAULT_BIN_DIR,
+    all_profiles: bool = True,
+) -> list[str]:
+    """Detect missing or stale version-pinned ``env.ACP_MUX_PAR`` entries."""
+    findings: list[str] = []
+    seen: set[str] = set()
+    for label, declared in _iter_launch_config_pins(hermes_home, all_profiles=all_profiles):
+        env = declared.get("env")
+        if not isinstance(env, dict):
+            continue
+        par = str(env.get("ACP_MUX_PAR") or "").strip()
+        if not par:
+            continue
+        declared_runtime = str(env.get("ACP_MUX_RUNTIME") or "").strip().lower() or "cli"
+        if declared_runtime not in ("cli", "standalone"):
+            continue
+        expected_version = VERSION if declared_runtime == "standalone" else CLI_VERSION
+        recommended_launcher = bin_dir.expanduser() / _launcher_name(declared_runtime)
+        par_path = Path(par).expanduser()
+        target = _managed_launcher_target(par_path)
+        if target is not None:
+            target_path = Path(target).expanduser()
+            if not target_path.exists():
+                line = (
+                    f"{label}: env.ACP_MUX_PAR managed launcher {par} points to missing binary "
+                    f"{target}; re-run 'python3 scripts/install_acp.py install' or remove "
+                    "env.ACP_MUX_PAR"
+                )
+            elif (
+                _VERSION_DIR_RE.match(target_path.parent.name)
+                and target_path.parent.name != expected_version
+            ):
+                line = (
+                    f"{label}: env.ACP_MUX_PAR managed launcher {par} points to stale version "
+                    f"{target_path.parent.name} (expected {expected_version} for runtime "
+                    f"{declared_runtime}); re-run 'python3 scripts/install_official.py install "
+                    f"--runtime {declared_runtime}'"
+                )
+            else:
+                continue
+        elif not par_path.exists():
+            line = (
+                f"{label}: env.ACP_MUX_PAR points to missing path {par}; remove env.ACP_MUX_PAR "
+                f"or point it to versionless launcher {recommended_launcher}"
+            )
+        elif (
+            _VERSION_DIR_RE.match(par_path.parent.name)
+            and par_path.parent.name != expected_version
+        ):
+            line = (
+                f"{label}: env.ACP_MUX_PAR pins stale version {par_path.parent.name} ({par}) "
+                f"while current {declared_runtime} version is {expected_version}; remove "
+                f"env.ACP_MUX_PAR or point it to versionless launcher {recommended_launcher}"
+            )
+        else:
+            continue
+        if line not in seen:
+            seen.add(line)
+            findings.append(line)
+    return findings
+
+
 def install(
     hermes_home: Path,
     prefix: Path,
@@ -384,6 +490,13 @@ def verify(
             "timeout loop; re-run the installer to redeploy the pinned bundle or remove/"
             "replace the stale copy (see docs/mux-packaging.md)"
         )
+    stale_pars = stale_par_pins_report(
+        hermes_home, bin_dir=bin_dir, all_profiles=all_profiles
+    )
+    if stale_pars:
+        raise RuntimeError(
+            "pinned ACP_MUX_PAR verification failed: " + "; ".join(stale_pars[:5])
+        )
     manual_probe = f"python3 {PROBE} --timeout {timeout} -- {official['launcher']}"
     try:
         result = subprocess.run(
@@ -470,6 +583,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"stale-duplicate warning: {line}")
             for line in report["stale_bodies"]:
                 print(f"stale-mux-body warning: {line}")
+            for line in stale_par_pins_report(
+                args.hermes_home,
+                bin_dir=args.bin_dir,
+                all_profiles=args.all_profiles,
+            ):
+                print(f"stale-par-pin warning: {line}")
             return 0 if all(result.values()) else 1
         if args.action == "delete":
             for line in delete(
