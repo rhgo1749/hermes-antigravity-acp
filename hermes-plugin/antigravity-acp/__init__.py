@@ -203,7 +203,10 @@ class AntigravityACPProfile(ProviderProfile):
         from .parked.account_usage_fetch import plugin_usage_snapshot
 
         return plugin_usage_snapshot(
-            getattr(self, "_declared_launch_env", None) or _STORED_LAUNCH_ENV, provider_slug=self.name)
+            getattr(self, "_declared_launch_env", None) or _STORED_LAUNCH_ENV,
+            provider_slug=self.name,
+            process_command=self.process_command,
+        )
 
     def account_usage_policy(self) -> dict[str, str] | None:
         """On-demand reads only — never background polling that spawns the vendor CLI."""

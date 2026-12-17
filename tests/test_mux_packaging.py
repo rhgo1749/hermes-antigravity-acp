@@ -255,3 +255,34 @@ def test_status_without_manifest_flags_foreign_bundle(tmp_path: Path) -> None:
     report = json.loads(result.stdout)
     assert report["mux_installed"] is True
     assert report["mux_bundle_ok"] is False
+
+
+def test_status_resolves_cli_launcher_by_default_and_standalone_on_optout(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cli_launcher = bin_dir / "antigravity-acp-cli"
+    cli_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    standalone_launcher = bin_dir / "antigravity-acp-official"
+    standalone_launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+
+    res_cli = _run(
+        ["--bin-dir", str(bin_dir), "status"],
+        env={"PATH": str(empty_path)},
+    )
+    assert res_cli.returncode == 0, res_cli.stderr
+    report_cli = json.loads(res_cli.stdout)
+    assert report_cli["par_resolved"] is True
+    assert report_cli["par_path"] == str(cli_launcher)
+    assert report_cli["par_source"] == "bin-dir"
+
+    res_standalone = _run(
+        ["--bin-dir", str(bin_dir), "status"],
+        env={"PATH": str(empty_path), "ACP_MUX_RUNTIME": "standalone"},
+    )
+    assert res_standalone.returncode == 0, res_standalone.stderr
+    report_standalone = json.loads(res_standalone.stdout)
+    assert report_standalone["par_resolved"] is True
+    assert report_standalone["par_path"] == str(standalone_launcher)
+    assert report_standalone["par_source"] == "bin-dir"

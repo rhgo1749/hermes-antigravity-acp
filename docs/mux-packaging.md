@@ -58,12 +58,19 @@ merge them into the mux child environment after narrowing:
   "process_command": "/home/user/.local/bin/antigravity-acp-mux",
   "env": {
     "ACP_MUX_RUNTIME": "cli",
-    "ACP_MUX_PAR": "/home/user/.local/opt/antigravity-acp/1.5.29/antigravity",
     "ACP_MUX_ACCOUNTS": "/home/user/.config/hermes-antigravity-acp/accounts.json"
   }
 }
 ```
 
+- When `ACP_MUX_PAR` is omitted from `env`, `antigravity-acp-mux` resolves the
+  versionless managed launcher (`antigravity-acp-cli` for `cli` or
+  `antigravity-acp-official` for `standalone`) from `PATH` or its own directory
+  and unwraps it automatically. If you pin `ACP_MUX_PAR` explicitly, point it
+  at that versionless managed launcher (e.g.
+  `/home/user/.local/bin/antigravity-acp-cli`) rather than a versioned binary
+  directory so `install_official.py` upgrades take effect without editing
+  `launch_config.json`.
 - Paths are literal absolute paths — neither `$HOME` nor `~` is expanded in this
   file; write the resolved path (e.g. `/home/user/...`).
 - Values fail closed at load time: unknown keys, non-string or empty values,

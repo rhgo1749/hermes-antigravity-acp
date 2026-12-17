@@ -17,12 +17,31 @@ if [ -z "${ACP_MUX_PAR:-}" ]; then
     if [ -n "${HERMES_ANTIGRAVITY_ACP_PAR:-}" ]; then
         ACP_MUX_PAR=$HERMES_ANTIGRAVITY_ACP_PAR
     else
-        ACP_MUX_PAR=$(command -v antigravity-acp-official || true)
+        _mux_rt=$(printf '%s' "${ACP_MUX_RUNTIME:-}" | tr '[:upper:]' '[:lower:]')
+        _mux_rt=${_mux_rt#"${_mux_rt%%[![:space:]]*}"}
+        _mux_rt=${_mux_rt%"${_mux_rt##*[![:space:]]}"}
+        case "$_mux_rt" in
+            standalone)
+                ACP_MUX_PAR=$(command -v antigravity-acp-official || true)
+                if [ -z "$ACP_MUX_PAR" ] && [ -x "$self_dir/antigravity-acp-official" ]; then
+                    ACP_MUX_PAR="$self_dir/antigravity-acp-official"
+                fi
+                ;;
+            ""|cli)
+                ACP_MUX_PAR=$(command -v antigravity-acp-cli || true)
+                if [ -z "$ACP_MUX_PAR" ] && [ -x "$self_dir/antigravity-acp-cli" ]; then
+                    ACP_MUX_PAR="$self_dir/antigravity-acp-cli"
+                fi
+                ;;
+            *)
+                ACP_MUX_PAR=""
+                ;;
+        esac
     fi
 fi
 
 if [ -z "${ACP_MUX_PAR:-}" ]; then
-    echo "antigravity-acp-mux: set ACP_MUX_PAR or install antigravity-acp-official on PATH" >&2
+    echo "antigravity-acp-mux: set ACP_MUX_PAR or install antigravity-acp-cli (or antigravity-acp-official for standalone) on PATH" >&2
     exit 2
 fi
 

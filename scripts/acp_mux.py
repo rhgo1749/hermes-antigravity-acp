@@ -144,6 +144,7 @@ import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -236,6 +237,73 @@ def _upstream_spawn_args(values: Mapping[str, str]) -> tuple[tuple[str, ...], st
     if runtime == "standalone":
         return _STANDALONE_SPAWN_ARGS, None
     return (), f"unsupported-runtime:{runtime}"
+
+
+_MANAGED_LAUNCHER_POSIX_MARKER = "# managed by hermes-antigravity-acp"
+_MANAGED_LAUNCHER_CMD_MARKER = "REM managed by hermes-antigravity-acp"
+
+
+def _unwrap_managed_launcher(path: str) -> tuple[str, tuple[str, ...]] | None:
+    """Extract ``(target, embedded_args)`` from an installer-managed launcher.
+
+    Managed wrappers written by ``install_official.py`` (``antigravity-acp-cli``
+    and ``antigravity-acp-official``) already embed the runtime's spawn args.
+    Unwrapping them lets ``ACP_MUX_PAR`` point at a versionless launcher
+    without duplicating ``acp --process-per-session`` or ``--uid=`` args, and
+    returns ``None`` untouched for binaries or custom/test wrappers.
+    """
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(4096)
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.replace("\r\n", "\n").splitlines()
+    if len(lines) != 3:
+        return None
+    if lines[0] == "#!/bin/sh" and lines[1] == _MANAGED_LAUNCHER_POSIX_MARKER:
+        try:
+            tokens = shlex.split(lines[2])
+        except ValueError:
+            return None
+        if len(tokens) >= 3 and tokens[0] == "exec" and tokens[-1] == "$@" and tokens[1]:
+            return tokens[1], tuple(tokens[2:-1])
+        return None
+    if lines[0].lower() == "@echo off" and lines[1] == _MANAGED_LAUNCHER_CMD_MARKER:
+        try:
+            tokens = shlex.split(lines[2], posix=False)
+        except ValueError:
+            return None
+        if len(tokens) >= 2 and tokens[-1] == "%*":
+            def _unquote(tok: str) -> str:
+                return tok[1:-1] if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"' else tok
+            target = _unquote(tokens[0])
+            if target:
+                return target, tuple(_unquote(tok) for tok in tokens[1:-1])
+    return None
+
+
+def _resolve_upstream_command(
+    launcher: str, values: Mapping[str, str]
+) -> tuple[list[str], str | None]:
+    """Build upstream ``argv`` from ``launcher`` and ``ACP_MUX_RUNTIME``."""
+    spawn_args, runtime_reason = _upstream_spawn_args(values)
+    if runtime_reason is not None:
+        return [], runtime_reason
+    unwrapped = _unwrap_managed_launcher(launcher)
+    if unwrapped is None:
+        return [launcher, *spawn_args], None
+    target, embedded_args = unwrapped
+    if embedded_args and embedded_args != spawn_args:
+        return [], "launcher-runtime-mismatch"
+    return [target, *spawn_args], None
 
 
 def _first_nonempty(values: Mapping[str, str], names: tuple) -> tuple:
@@ -3930,7 +3998,7 @@ def _probe_lane_model_surfaces(
     child_env["HOME"] = home
     child_env["GEMINI_HOME"] = pinned_gemini_home(home)
 
-    spawn_args, runtime_reason = _upstream_spawn_args(base_env)
+    upstream_cmd, runtime_reason = _resolve_upstream_command(launcher, base_env)
     if runtime_reason is not None:
         return None, runtime_reason
 
@@ -3957,7 +4025,7 @@ def _probe_lane_model_surfaces(
             if probe_lease is not None:
                 popen_kwargs["pass_fds"] = (probe_lease.fd,)
             try:
-                proc = subprocess.Popen([launcher, *spawn_args], **popen_kwargs)
+                proc = subprocess.Popen(upstream_cmd, **popen_kwargs)
             except OSError:
                 return None, "spawn-failed"
 
@@ -4321,6 +4389,20 @@ def run_doctor(
         lines.append(f"server-launcher-exists={exists}")
         if not exists:
             warnings.append("server launcher does not exist")
+        else:
+            unwrapped = _unwrap_managed_launcher(launcher)
+            if unwrapped is not None:
+                target, _embedded = unwrapped
+                target_exists = os.path.exists(target)
+                lines.append(f"server-launcher-target={target}")
+                lines.append(f"server-launcher-target-exists={target_exists}")
+                if not target_exists:
+                    warnings.append("server launcher target does not exist")
+            cmd, runtime_reason = _resolve_upstream_command(launcher, values)
+            if runtime_reason is not None:
+                warnings.append(f"upstream launcher conflict ({runtime_reason})")
+            elif cmd:
+                lines.append(f"server-upstream-argv0={cmd[0]}")
     else:
         warnings.append("server launcher is unset (ACP_MUX_PAR)")
 
@@ -4388,6 +4470,15 @@ def main(relay_guard: Any = None) -> int:
     if not PAR or not os.path.exists(PAR):
         sys.stderr.write("antigravity-acp-mux: set ACP_MUX_PAR to the official agy_acp_server.par\n")
         return 2
+    startup_cmd, startup_reason = _resolve_upstream_command(PAR, os.environ)
+    if startup_reason is not None:
+        sys.stderr.write(f"antigravity-acp-mux: {startup_reason}\n")
+        return 2
+    if startup_cmd and not os.path.exists(startup_cmd[0]):
+        sys.stderr.write(
+            f"antigravity-acp-mux: upstream binary does not exist: {startup_cmd[0]}\n"
+        )
+        return 2
 
     # Buffer stdin until the first request (normally initialize), then bind one
     # official ACP child for the lifetime of this client session.
@@ -4452,7 +4543,7 @@ def main(relay_guard: Any = None) -> int:
 
     def bind(home: str, label: str, reason: str) -> bool:
         nonlocal upstream, bound_home, bound_label, lease
-        spawn_args, runtime_reason = _upstream_spawn_args(os.environ)
+        upstream_cmd, runtime_reason = _resolve_upstream_command(PAR, os.environ)
         if runtime_reason is not None:
             _log(f"spawn-args {label}: {runtime_reason}")
             return False
@@ -4496,7 +4587,7 @@ def main(relay_guard: Any = None) -> int:
                 # descendants are NOT covered (review B5; issue #25 gates
                 # F4).
                 popen_kwargs["pass_fds"] = (new_lease.fd,)
-            upstream = subprocess.Popen([PAR, *spawn_args], **popen_kwargs)
+            upstream = subprocess.Popen(upstream_cmd, **popen_kwargs)
         except OSError as exc:
             _log(f"spawn-failed {label}: {exc}")
             if new_lease is not None:

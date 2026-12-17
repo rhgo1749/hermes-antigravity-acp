@@ -48,6 +48,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -86,18 +87,72 @@ def _merged_env(declared_launch_env: Mapping[str, str] | None) -> dict[str, str]
     return merged
 
 
-def resolve_usage_cli(merged: Mapping[str, str]) -> str | None:
+_MANAGED_POSIX_MARKER = "# managed by hermes-antigravity-acp"
+_MANAGED_CMD_MARKER = "REM managed by hermes-antigravity-acp"
+
+
+def _unwrap_managed_launcher_target(path: Path) -> Path:
+    """Resolve an installer-managed launcher script to its versioned target executable."""
+    if not path.is_file():
+        return path
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(4096)
+    except OSError:
+        return path
+    if b"\x00" in raw:
+        return path
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return path
+    lines = text.replace("\r\n", "\n").splitlines()
+    if len(lines) != 3:
+        return path
+    if lines[0] == "#!/bin/sh" and lines[1] == _MANAGED_POSIX_MARKER:
+        try:
+            tokens = shlex.split(lines[2])
+        except ValueError:
+            return path
+        if len(tokens) >= 3 and tokens[0] == "exec" and tokens[-1] == "$@" and tokens[1]:
+            return Path(tokens[1])
+        return path
+    if lines[0].lower() == "@echo off" and lines[1] == _MANAGED_CMD_MARKER:
+        try:
+            tokens = shlex.split(lines[2], posix=False)
+        except ValueError:
+            return path
+        if len(tokens) >= 2 and tokens[-1] == "%*":
+            tok = tokens[0]
+            target = tok[1:-1] if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"' else tok
+            if target:
+                return Path(target)
+    return path
+
+
+def resolve_usage_cli(
+    merged: Mapping[str, str], *, process_command: str | None = None
+) -> str | None:
     """The bundled unified-CLI executable beside the pinned PAR's version directory.
 
-    The pin's PAR value anchors a versioned install root (``<root>/<ver>/...``); the
-    quota subcommand lives in the highest-version sibling that owns an executable
-    ``antigravity``.  Returns None when nothing resolves — callers fail closed to no
-    query rather than guessing a binary path.
+    The pin's PAR value (or a managed ``antigravity-acp-cli`` launcher beside
+    ``process_command`` when ``ACP_MUX_PAR`` is omitted) anchors a versioned
+    install root (``<root>/<ver>/...``); the quota subcommand lives in the
+    highest-version sibling that owns an executable ``antigravity``.  Returns
+    None when nothing resolves — callers fail closed to no query rather than
+    guessing a binary path.
     """
-    par = str(merged.get("ACP_MUX_PAR") or "").strip()
+    par = str(merged.get("ACP_MUX_PAR") or merged.get("HERMES_ANTIGRAVITY_ACP_PAR") or "").strip()
+    if not par and process_command:
+        cmd_path = Path(process_command)
+        if cmd_path.is_absolute():
+            launcher_name = "antigravity-acp-cli.cmd" if os.name == "nt" else "antigravity-acp-cli"
+            candidate = cmd_path.parent / launcher_name
+            if candidate.is_file():
+                par = str(candidate)
     if not par:
         return None
-    par_path = Path(par)
+    par_path = _unwrap_managed_launcher_target(Path(par))
     candidates: list[Path] = []
     own = par_path.parent / "antigravity"
     if own.is_file():
@@ -295,7 +350,10 @@ def _fetch_lane(
 
 
 def prepare_usage_payload(
-    declared_launch_env: Mapping[str, str] | None = None, *, provider_slug: str = PROVIDER_SLUG,
+    declared_launch_env: Mapping[str, str] | None = None,
+    *,
+    provider_slug: str = PROVIDER_SLUG,
+    process_command: str | None = None,
 ) -> dict[str, Any] | None:
     """Gate → lanes → parallel fetch → prepared plain-dict payload (no Core types).
 
@@ -311,7 +369,7 @@ def prepare_usage_payload(
         # unknown values, which fail closed exactly as at the mux spawn contract —
         # keep zero subprocesses.  Standalone-declared lanes: byte-for-byte historical.
         return None
-    cli = resolve_usage_cli(merged)
+    cli = resolve_usage_cli(merged, process_command=process_command)
     if cli is None:
         return None
     lanes = enumerate_lanes(merged)
@@ -374,7 +432,10 @@ def prepare_usage_payload(
 
 
 def plugin_usage_snapshot(
-    declared_launch_env: Mapping[str, str] | None = None, *, provider_slug: str = PROVIDER_SLUG,
+    declared_launch_env: Mapping[str, str] | None = None,
+    *,
+    provider_slug: str = PROVIDER_SLUG,
+    process_command: str | None = None,
 ) -> Any:
     """Profile-hook entry: prepared payload → Core snapshot types behind the ImportError guard.
 
@@ -384,7 +445,11 @@ def plugin_usage_snapshot(
     guarded import returns None and the plugin loads unchanged.
     """
     try:
-        prepared = prepare_usage_payload(declared_launch_env, provider_slug=provider_slug)
+        prepared = prepare_usage_payload(
+            declared_launch_env,
+            provider_slug=provider_slug,
+            process_command=process_command,
+        )
         if not prepared or not prepared["windows"]:
             return None
         from datetime import datetime, timezone

@@ -488,7 +488,7 @@ def _client_mux_setup(agy, tmp_path: Path, tag: str, prompt_delay: float):
     tmpbin.mkdir()
     control = tmp_path / f"{tag}_control"
     (control / ".hermes").mkdir(parents=True)
-    shim = tmpbin / "antigravity-acp-official"
+    shim = tmpbin / "antigravity-acp-cli"
     shim.write_text(
         "#!/usr/bin/env python3\n"
         "import sys\n"

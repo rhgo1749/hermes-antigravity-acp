@@ -718,3 +718,60 @@ def test_combined_installer_forwards_selected_runtime(tmp_path, monkeypatch):
     assert combined.main(["install", "--runtime", "standalone", *base]) == 0
     assert seen == [{"action": "status", "runtime": "standalone"},
                     {"action": "install", "runtime": "standalone"}]
+
+
+def test_mux_unwraps_managed_launchers_and_rejects_runtime_mismatch(tmp_path, capsys):
+    mux = _load_script(ROOT / "scripts" / "acp_mux.py", "optin_unwrap_mux")
+    real_bin = tmp_path / "opt" / "antigravity"
+    real_bin.parent.mkdir(parents=True)
+    real_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    cli_launcher = tmp_path / "antigravity-acp-cli"
+    cli_launcher.write_text(
+        f"#!/bin/sh\n# managed by hermes-antigravity-acp\nexec '{real_bin}' 'acp' '--process-per-session' \"$@\"\n",
+        encoding="utf-8",
+    )
+    standalone_launcher = tmp_path / "antigravity-acp-official"
+    standalone_launcher.write_text(
+        f"#!/bin/sh\n# managed by hermes-antigravity-acp\nexec '{real_bin}' '--uid=' \"$@\"\n",
+        encoding="utf-8",
+    )
+    cmd_launcher = tmp_path / "antigravity-acp-cli.cmd"
+    cmd_launcher.write_text(
+        f'@echo off\r\nREM managed by hermes-antigravity-acp\r\n"{real_bin}" acp --process-per-session %*\r\n',
+        encoding="utf-8",
+    )
+    custom_wrapper = tmp_path / "custom-wrapper"
+    custom_wrapper.write_text("#!/bin/sh\nexec /bin/true \"$@\"\n", encoding="utf-8")
+
+    assert mux._resolve_upstream_command(str(cli_launcher), {}) == (
+        [str(real_bin), "acp", "--process-per-session"],
+        None,
+    )
+    assert mux._resolve_upstream_command(str(cmd_launcher), {"ACP_MUX_RUNTIME": "cli"}) == (
+        [str(real_bin), "acp", "--process-per-session"],
+        None,
+    )
+    assert mux._resolve_upstream_command(
+        str(standalone_launcher), {"ACP_MUX_RUNTIME": "standalone"}
+    ) == ([str(real_bin), "--uid="], None)
+    assert mux._resolve_upstream_command(str(standalone_launcher), {}) == (
+        [],
+        "launcher-runtime-mismatch",
+    )
+    assert mux._resolve_upstream_command(str(custom_wrapper), {}) == (
+        [str(custom_wrapper), "acp", "--process-per-session"],
+        None,
+    )
+
+    rc = mux.run_doctor({"ACP_MUX_PAR": str(cli_launcher), "HOME": str(tmp_path)})
+    out = capsys.readouterr().out
+    assert rc in (0, 1)  # accounts registry absent produces registry warning, no launcher warning
+    assert f"server-launcher-target={real_bin}" in out
+    assert f"server-upstream-argv0={real_bin}" in out
+    assert "launcher-runtime-mismatch" not in out
+
+    rc_bad = mux.run_doctor({"ACP_MUX_PAR": str(standalone_launcher), "HOME": str(tmp_path)})
+    out_bad = capsys.readouterr().out
+    assert rc_bad == 1
+    assert "launcher-runtime-mismatch" in out_bad

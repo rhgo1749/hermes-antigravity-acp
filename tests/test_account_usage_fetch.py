@@ -426,3 +426,27 @@ def test_fetch_lane_child_env_receives_merged_base(tmp_path, monkeypatch):
     for base in seen_bases:
         assert base.get("ACP_MUX_PAR") == declared["ACP_MUX_PAR"]   # declared pins ride the base…
         assert base.get("ACP_MUX_RUNTIME") == "cli"                 # …child env itself strips them (pinned above)
+
+
+def test_resolve_usage_cli_unwraps_managed_launcher_and_process_command_sibling(tmp_path):
+    ver = tmp_path / "opt" / "9.9.9"
+    ver.mkdir(parents=True)
+    cli = ver / "antigravity"
+    cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    managed = bin_dir / "antigravity-acp-cli"
+    managed.write_text(
+        f"#!/bin/sh\n# managed by hermes-antigravity-acp\nexec '{cli}' 'acp' '--process-per-session' \"$@\"\n",
+        encoding="utf-8",
+    )
+    managed.chmod(0o755)
+    mux = bin_dir / "antigravity-acp-mux"
+    mux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    mux.chmod(0o755)
+
+    assert AAF.resolve_usage_cli({"ACP_MUX_PAR": str(managed)}) == str(cli)
+    assert AAF.resolve_usage_cli({}, process_command=str(mux)) == str(cli)
+    assert AAF.prepare_usage_payload({"ACP_MUX_RUNTIME": "cli"}) is None

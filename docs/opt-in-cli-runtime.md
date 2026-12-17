@@ -130,7 +130,10 @@ for the CLI login instead of exporting the override first.
 ## Mux wiring
 
 ```sh
-export ACP_MUX_PAR="$HOME/.local/opt/antigravity-acp/1.5.29/antigravity"
+# Optional override: if ACP_MUX_PAR is omitted, antigravity-acp-mux resolves
+# antigravity-acp-cli (or antigravity-acp-official for standalone) on PATH or
+# beside itself. Avoid hardcoding a versioned directory here.
+export ACP_MUX_PAR="$HOME/.local/bin/antigravity-acp-cli"
 # declaration left unset or empty resolves to the cli DEFAULT since issue #211;
 # declare standalone only for the explicit opt-out lane:
 # export ACP_MUX_RUNTIME=standalone
@@ -144,9 +147,14 @@ engines on mux launches. Declared values lose to dynamic per-request keys, and
 a declaration paired with a non-mux launch target fails closed; rollback is
 removing the block.
 
-- `ACP_MUX_PAR` must name the **versioned binary** (like today's standalone
-  `.par`), not the arg-embedding managed launcher wrapper — the mux appends the
-  runtime's spawn args itself.
+- Omitting `ACP_MUX_PAR` or pointing it at the versionless managed launcher
+  (`antigravity-acp-cli` / `antigravity-acp-official`) lets future
+  `install_official.py` upgrades take effect without updating
+  `launch_config.json`. When pointed at an installer-managed launcher,
+  `antigravity-acp-mux` unwraps the underlying binary, checks that any embedded
+  args match `ACP_MUX_RUNTIME`, and spawns it without duplicating flags.
+  Pointing directly at a versioned binary remains supported for isolated
+  testing, though `install_acp.py status` / `verify` flag stale versioned pins.
 - `ACP_MUX_RUNTIME` accepts `standalone` (explicit opt-out; historical `--uid=`
   argv, byte-identical behavior) and `cli` (`acp --process-per-session`). Since
   issue #211 an unset or empty declaration resolves to the **cli default**, like

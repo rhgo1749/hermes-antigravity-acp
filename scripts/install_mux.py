@@ -45,6 +45,7 @@ MANIFEST_NAME = ".antigravity-acp-mux-packaging.json"
 BUNDLE_SERIES = "105.1"
 MUX_LAUNCHER_NAME = "antigravity-acp-mux"
 OFFICIAL_LAUNCHER_NAME = "antigravity-acp-official"
+CLI_LAUNCHER_NAME = "antigravity-acp-cli"
 
 DEFAULT_BIN_DIR = Path.home() / ".local" / "bin"
 
@@ -206,7 +207,7 @@ def _first_env(*names: str) -> tuple[str, str]:
     return "", ""
 
 
-def _resolve_par() -> dict:
+def _resolve_par(bin_dir: Path | None = None) -> dict:
     value, source = _first_env("ACP_MUX_PAR", "HERMES_ANTIGRAVITY_ACP_PAR")
     if value:
         return {
@@ -215,14 +216,32 @@ def _resolve_par() -> dict:
             "par_path": str(Path(value).expanduser()),
             "par_exists": Path(value).expanduser().is_file(),
         }
-    which = shutil.which(OFFICIAL_LAUNCHER_NAME)
-    if which:
-        return {
-            "par_resolved": True,
-            "par_source": "PATH",
-            "par_path": which,
-            "par_exists": True,
-        }
+    runtime, _ = _first_env("ACP_MUX_RUNTIME")
+    norm_runtime = runtime.strip().lower()
+    if norm_runtime == "standalone":
+        launcher_name = OFFICIAL_LAUNCHER_NAME
+    elif norm_runtime in ("", "cli"):
+        launcher_name = CLI_LAUNCHER_NAME
+    else:
+        launcher_name = ""
+    if launcher_name:
+        which = shutil.which(launcher_name)
+        if which:
+            return {
+                "par_resolved": True,
+                "par_source": "PATH",
+                "par_path": which,
+                "par_exists": True,
+            }
+        if bin_dir is not None:
+            sibling = bin_dir / launcher_name
+            if sibling.is_file():
+                return {
+                    "par_resolved": True,
+                    "par_source": "bin-dir",
+                    "par_path": str(sibling),
+                    "par_exists": True,
+                }
     return {
         "par_resolved": False,
         "par_source": "",
@@ -276,7 +295,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "mux_launcher": str(bin_dir / MUX_LAUNCHER_NAME),
         "single_default_untouched": not (bin_dir / OFFICIAL_LAUNCHER_NAME).exists()
         or (bin_dir / OFFICIAL_LAUNCHER_NAME).is_file(),
-        **_resolve_par(),
+        **_resolve_par(bin_dir),
         **_resolve_registry(),
     }
     try:
@@ -294,7 +313,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if not report["par_resolved"]:
         print(
             "install_mux: ACP_MUX_PAR / HERMES_ANTIGRAVITY_ACP_PAR / "
-            f"{OFFICIAL_LAUNCHER_NAME} unresolved — MUX would fail closed",
+            f"{CLI_LAUNCHER_NAME} / {OFFICIAL_LAUNCHER_NAME} unresolved — MUX would fail closed",
             file=sys.stderr,
         )
     print(json.dumps(report, indent=2, sort_keys=True))
