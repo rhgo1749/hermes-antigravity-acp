@@ -206,7 +206,9 @@ def test_no_secret_environment_reads_outside_declared_surface() -> None:
 # the audited refs v0.21.6, v0.23.0, v0.23.1, main@67664e23 on 2026-11-12,
 # plus the two newly reported root modules at main@422ad186 on 2026-11-14,
 # plus the two tools/ split packages at main@83345f8d on 2026-12-01 (#130),
-# plus the three tools/ split packages at main@c6a0c369 on 2026-12-03.
+# plus the three tools/ split packages at main@c6a0c369 on 2026-12-03,
+# plus the two newly reported Hermes-owned names (one root package, one root
+# module) at main@5601d5b8 on 2026-12-17.
 # The credential-free lane has no Core checkout, so the sync check lives in
 # tests/test_upstream_hermes_runtime_contracts.py: in both upstream CI lanes
 # the installed Core's own namespaces must stay inside this snapshot. A new
@@ -219,7 +221,7 @@ HERMES_TOP_LEVEL_SNAPSHOT = frozenset({
     "cron", "evals", "gateway", "hermes_agent",
     "hermes_bootstrap", "hermes_cli", "hermes_constants", "hermes_constants_scratch",
     "hermes_constants_scratch_detach", "hermes_constants_scratch_stuck", "hermes_dir_acl", "hermes_logging",
-    "hermes_platform", "hermes_plugins", "hermes_scope", "hermes_startup_watchdog",
+    "hermes_platform", "hermes_plugins", "hermes_scope", "hermes_secret_port", "hermes_startup_watchdog",
     "hermes_state", "hermes_state_api_content", "hermes_state_common", "hermes_state_compaction_display",
     "hermes_state_compression", "hermes_state_coverage", "hermes_state_dbfile", "hermes_state_delegate_children",
     "hermes_state_detached_results", "hermes_state_errors", "hermes_state_fts", "hermes_state_gateway",
@@ -250,7 +252,7 @@ HERMES_TOP_LEVEL_SNAPSHOT = frozenset({
     "lineage_adoption", "persistence", "persistence_assembly",
     "process_identity", "session_keys", "session_rescue",
     "session_retention", "session_rules", "sqlite_support",
-    "storage_errors", "storage_limits", "storage_user_copy",
+    "storage_errors", "storage_limits", "storage_space", "storage_user_copy",
     "plugins", "pm", "providers", "registration_lifecycle",
     "run_agent", "speech", "terminal_backends", "tests", "tools", "toolset_distributions",
     "toolsets", "trajectory_compressor", "tui_gateway", "utils",
