@@ -1,10 +1,13 @@
-"""Bridge-only routing guidance rides the replay system band when tools are declared (#217).
+"""Routing guidance rides the replay system band on every turn (#217, #244).
 
-Pure-text turns keep byte-identical prompts, and the fail-closed foreign tripwire keeps firing:
-the guidance lowers occurrence of native attempts; it never absorbs frames or relaxes #81."""
+Declared sessions get the bridge-only note; zero-tool turns (the nested image-analysis shape)
+get the no-tools note instead of silence. Render-level defaults stay byte-identical, and the
+fail-closed foreign tripwire keeps firing on an empty declared set: guidance lowers occurrence
+of native attempts; it never absorbs frames or relaxes #81."""
 
 from antigravity_acp_mcp.conversation import (
     BRIDGE_TOOL_ROUTING_NOTE,
+    NO_TOOLS_ROUTING_NOTE,
     render_replay,
     render_replay_prompts,
 )
@@ -75,7 +78,86 @@ def test_foreign_tripwire_still_fires():
     assert len(foreign) == 1  # guidance never absorbs frames: the #81 invariant is untouched
 
 
+def test_zero_declared_set_gate_stays_fail_closed():
+    """#244 canary shapes replayed against an empty declared set — every decision unchanged."""
+
+    def fresh_gate():
+        foreign: list = []
+        return PermissionGate("hermes-testsrv", frozenset(), on_foreign_tool_call=foreign.append), foreign
+
+    # P1: bare native in_progress fires immediately; the trailing failed frame is log-only noise
+    gate, foreign = fresh_gate()
+    gate.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "p1", "status": "in_progress",
+                         "title": 'python3 -c "..."', "rawInput": {"command": "python3 -c"}})
+    assert len(foreign) == 1 and foreign[0]["status"] == "in_progress"
+    gate.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "p1", "status": "failed",
+                         "title": 'python3 -c "..."'})
+    assert len(foreign) == 1  # terminal failed adds no second fire; the turn is already cancelled
+
+    # P2: MCP re-entry attempt on a zero-tool turn, meta-less in_progress fires immediately
+    gate, foreign = fresh_gate()
+    gate.observe_update({"sessionUpdate": "tool_call", "toolCallId": "p2", "status": "in_progress",
+                         "title": "Run mcp_hostbridge_vision_analyze"})
+    assert len(foreign) == 1
+
+    # P2b: explicit-but-unverified _meta fails closed (suppression refuses it at :510 contract)
+    gate, foreign = fresh_gate()
+    gate.observe_update({"sessionUpdate": "tool_call", "toolCallId": "p2b", "status": "in_progress",
+                         "title": "Run mcp_hostbridge_vision_analyze",
+                         "_meta": {"is_mcp_tool_call": True,
+                                   "mcp": {"server": "other-server", "tool": "vision_analyze"}}})
+    assert len(foreign) == 1
+
+    # C3: unapproved completed foreign frame stays fatal (#81 invariant preserved)
+    gate, foreign = fresh_gate()
+    gate.observe_update({"sessionUpdate": "tool_call", "toolCallId": "c3", "status": "completed",
+                         "title": "rm -rf /tmp/x"})
+    assert len(foreign) == 1
+
+
 # ---- conversation-level conditionality ----------------------------------------
+
+def _assert_no_tools_note_at_band_head(prompt_text: str) -> None:
+    assert BRIDGE_TOOL_ROUTING_NOTE not in prompt_text
+    band = prompt_text.find("<SYSTEM_INSTRUCTIONS>")
+    head_ok = prompt_text.startswith("<SYSTEM_INSTRUCTIONS>\n" + NO_TOOLS_ROUTING_NOTE) or \
+        (band >= 0 and prompt_text[band:].startswith("<SYSTEM_INSTRUCTIONS>\n" + NO_TOOLS_ROUTING_NOTE))
+    assert head_ok, "no-tools note must ride at the head of the system band"
+
+
+def test_zero_tool_turns_carry_no_tools_note(tmp_path):
+    """#244: tools=None and tools=[] turns get the no-tools note (bridge note absent)."""
+    for label, tools in (("none", None), ("empty", [])):
+        sub = tmp_path / label
+        sub.mkdir()
+        conv, log = make_conv(sub, [[{"text": "done"}]])
+        try:
+            r = conv.run([SYS, U1], tools, "m")
+            assert r["tool_calls"] == [] and r["text"] == "done"
+            prompt_text = next(e for e in events(log) if e["ev"] == "prompt")["text"]
+            _assert_no_tools_note_at_band_head(prompt_text)
+            assert "SYS-MARK" in prompt_text  # the existing system text still rides
+        finally:
+            conv.close()
+
+
+def test_zero_tool_nested_image_turn_carries_no_tools_note(tmp_path):
+    """#244 production shape: nested image-analysis turn (inline image block, tools=[])."""
+    tiny_png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+                "AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    conv, log = make_conv(tmp_path, [[{"text": "done"}]])
+    try:
+        msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "read the attached screenshot"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tiny_png}"}},
+        ]}]
+        r = conv.run(msgs, [], "m")
+        assert r["tool_calls"] == [] and r["text"] == "done"
+        prompt_text = next(e for e in events(log) if e["ev"] == "prompt")["text"]
+        _assert_no_tools_note_at_band_head(prompt_text)
+    finally:
+        conv.close()
+
 
 def test_guidance_present_when_tools_declared(tmp_path):
     conv, log = make_conv(tmp_path, [[{"text": "done"}]])
@@ -84,18 +166,7 @@ def test_guidance_present_when_tools_declared(tmp_path):
         assert r["tool_calls"] == [] and r["text"] == "done"
         prompt_text = next(e for e in events(log) if e["ev"] == "prompt")["text"]
         assert BRIDGE_TOOL_ROUTING_NOTE in prompt_text
+        assert NO_TOOLS_ROUTING_NOTE not in prompt_text
         assert "SYS-MARK" in prompt_text  # the existing system text still rides
-    finally:
-        conv.close()
-
-
-def test_guidance_absent_for_pure_text_turn(tmp_path):
-    conv, log = make_conv(tmp_path, [[{"text": "done"}]])
-    try:
-        r = conv.run([SYS, U1], None, "m")
-        assert r["tool_calls"] == [] and r["text"] == "done"
-        prompt_text = next(e for e in events(log) if e["ev"] == "prompt")["text"]
-        assert BRIDGE_TOOL_ROUTING_NOTE not in prompt_text
-        assert "SYS-MARK" in prompt_text
     finally:
         conv.close()
