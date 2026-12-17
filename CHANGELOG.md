@@ -4,6 +4,27 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.1 — 2026-12-17
+
+### Unified CLI pin bump to `1.5.32` (#236)
+
+- Bumped the pinned unified Antigravity CLI from `1.5.29` to `1.5.32` across
+  registry, login driver, installer scripts and tests; CLI version strings are
+  now derived from the pin constants instead of hardcoded literals. Carries the
+  upstream `1.5.30`–`1.5.32` fixes including removal of the bundled self-signed
+  localhost TLS certificate/HTTPS listener, hung-turn and permission handling
+  fixes, and credential-proxy hardening.
+- Clean-env diagnostic tests aligned with the default `cli` runtime versus the
+  explicit `standalone` lane (the standalone fixture now verifies with
+  `runtime="standalone"` instead of relying on a version-prefix coincidence).
+
+### Compatibility snapshot sync (#239)
+
+- Synced the upstream Hermes `main` top-level namespace snapshot with the two
+  newly reported names (`hermes_secret_port`, `storage_space`), restoring green
+  `Advisory upstream main compatibility`. Import-inventory classification only:
+  no plugin core-import surface widened.
+
 ## v0.13.0 — 2026-12-16
 
 ### Breaking / Migration Notice
