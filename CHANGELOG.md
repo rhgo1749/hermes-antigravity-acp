@@ -4,6 +4,16 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.2 — 2026-12-17
+
+### Unified-CLI in-band quota digest classification (#241, #242)
+
+- Classify unified-CLI in-band `"Individual quota reached."` assistant digests
+  (warning glyph with/without VS16 and bare turn-head sentence) as vendor `quota`
+  failures in both `parked/vendor_digest.py` and `scripts/antigravity-acp-mux.py`,
+  with multi-chunk head buffering and strict start-of-turn anchoring, restoring
+  lane cooldown and bounded failover before native tool activity.
+
 ## v0.13.1 — 2026-12-17
 
 ### Unified CLI pin bump to `1.5.32` (#236)
