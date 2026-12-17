@@ -598,7 +598,9 @@ def test_missing_server_binary_diagnostic_names_the_pin_and_the_installer(tmp_pa
         official.verify(tmp_path / "empty-prefix", tmp_path / "empty-bin")
     message = str(excinfo.value)
     assert "server binary is missing" in message
-    assert official.VERSION in message
+    # verify() defaults to the cli lane (post-#211): the diagnostic names the
+    # unified-CLI pin constant, not the standalone VERSION.
+    assert official.CLI_VERSION in message
     assert "install_official.py" in message  # actionable: tells you what to run
 
 
@@ -614,7 +616,10 @@ def test_version_mismatch_diagnostic_names_pinned_and_installed_versions(
     assert env.install() == 0
     monkeypatch.setattr(official, "VERSION", pinned_version)  # restore the review pin
     with pytest.raises(RuntimeError) as excinfo:
-        official.verify(env.prefix, env.bin_dir)
+        # _CleanEnv installs the standalone fixture (agy_acp_server.par / VERSION
+        # pin); verify must observe that same lane explicitly instead of riding
+        # the post-#211 cli default.
+        official.verify(env.prefix, env.bin_dir, runtime="standalone")
     message = str(excinfo.value)
     assert "version mismatch" in message
     assert pinned_version in message and stale_version in message
