@@ -28,6 +28,17 @@ VENDOR_QUOTA_SIGNATURE = (
     "Usage Limit Reached\n\n"
     "You have reached your current quota for this period."
 )
+# Issue #241: the unified CLI renders account-level quota exhaustion as an in-band
+# assistant digest that may carry the warning glyph (U+26A0, with or without the
+# U+FE0F variation selector) or start from the bare sentence at turn head, usually
+# followed by a "Resets in <time>." tail. The historical wall above stays byte-exact
+# for its import/monkeypatch seams; these variants join it behind the same strict
+# prefix anchoring after whitespace normalization.
+UNIFIED_CLI_QUOTA_SIGNATURES = (
+    "\u26a0 Individual quota reached.",
+    "\u26a0\ufe0f Individual quota reached.",
+    "Individual quota reached.",
+)
 VENDOR_CONNECTION_PREFIX = (
     "Agent connection was lost and could not be re-established:"
 )
@@ -39,7 +50,10 @@ def _normalize(text: str) -> str:
     return _WS_RUN_RE.sub(" ", text.strip())
 
 
-_QUOTA_NORM = _normalize(VENDOR_QUOTA_SIGNATURE)
+_QUOTA_NORMS = (
+    (_normalize(VENDOR_QUOTA_SIGNATURE),)
+    + tuple(_normalize(s) for s in UNIFIED_CLI_QUOTA_SIGNATURES)
+)
 _CONNECTION_NORM = _normalize(VENDOR_CONNECTION_PREFIX)
 
 
@@ -48,13 +62,16 @@ def vendor_turn_digest(answer: object) -> str | None:
 
     Returns ``"quota"`` / ``"connection-lost"``.  Strictly anchored at the start of the
     text after whitespace normalization; anything else (mid-text mentions, near-miss
-    word order, case differences, non-string input) classifies nothing.
+    word order, case differences, non-string input) classifies nothing.  The quota side
+    matches every signature in :data:`UNIFIED_CLI_QUOTA_SIGNATURES` plus the historical
+    wall (issue #241).
     """
     if not isinstance(answer, str):
         return None
     norm = _normalize(answer)
-    if norm.startswith(_QUOTA_NORM):
-        return "quota"
+    for prefix in _QUOTA_NORMS:
+        if norm.startswith(prefix):
+            return "quota"
     if norm.startswith(_CONNECTION_NORM):
         return "connection-lost"
     return None

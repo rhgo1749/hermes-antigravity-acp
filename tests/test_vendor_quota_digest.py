@@ -89,6 +89,52 @@ def test_empty_and_non_string_inputs_classify_nothing():
         assert VQ.vendor_turn_digest(value) is None
 
 
+# ---- issue #241: unified-CLI in-band quota digest variants ------------------------------------------------------------
+
+UNIFIED_WIRED = (
+    "\u26a0 Individual quota reached. Please upgrade your subscription"
+    " to increase your limits. Resets in 44m55s."
+)
+UNIFIED_VS16_WIRED = (
+    "\u26a0\ufe0f Individual quota reached. Please upgrade your subscription"
+    " to increase your limits. Resets in 1h 2m."
+)
+UNIFIED_BARE_HEAD = "Individual quota reached."
+
+
+def test_unified_cli_variants_classify_quota():
+    for text in (
+        UNIFIED_WIRED,
+        UNIFIED_VS16_WIRED,
+        UNIFIED_BARE_HEAD,
+        "   \n" + UNIFIED_WIRED + "\n",          # leading padding collapses away
+        UNIFIED_WIRED.replace("Resets", "resets"),  # tail casing is irrelevant past the anchor
+    ):
+        assert VQ.vendor_turn_digest(text) == "quota", text[:40]
+
+
+def test_unified_variants_never_false_positive():
+    misses = [
+        "Note:\n\n" + UNIFIED_WIRED,                          # mid-text mention
+        "```text\n" + UNIFIED_VS16_WIRED + "\n```",           # code block
+        "\"Quoted: " + UNIFIED_BARE_HEAD + "\"",              # quoted answer text
+        "\u26a0\ufe0f Individual Quota Reached.",             # case drift on the anchor
+        "individual quota reached.",                          # lowercase head
+        "Individual quotas reached.",                         # plural near-miss
+        "Individual quota reached",                           # missing anchor period
+    ]
+    for text in misses:
+        assert VQ.vendor_turn_digest(text) is None, text[:40]
+
+
+def test_historical_signature_seam_stays_byte_exact():
+    # Import/monkeypatch seams (replay aliases, client re-exports) bind the legacy wall.
+    assert VQ.VENDOR_QUOTA_SIGNATURE == (
+        "Usage Limit Reached\n\n"
+        "You have reached your current quota for this period."
+    )
+
+
 # ---- single-source parity: both engines bind the SAME objects ---------------------------------------------------------
 
 def _load_package():

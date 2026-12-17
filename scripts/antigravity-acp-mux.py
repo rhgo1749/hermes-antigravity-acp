@@ -45,6 +45,15 @@ _VENDOR_QUOTA_SIGNATURE = (
     "Usage Limit Reached\n\n"
     "You have reached your current quota for this period."
 )
+# Issue #241: unified-CLI in-band quota digest variants — warning glyph with or without
+# the U+FE0F variation selector, and the bare sentence at turn head (observed tail:
+# "Resets in <time>."). The historical constant above stays byte-exact for its seams.
+_VENDOR_QUOTA_SIGNATURES = (
+    _VENDOR_QUOTA_SIGNATURE,
+    "\u26a0 Individual quota reached.",
+    "\u26a0\ufe0f Individual quota reached.",
+    "Individual quota reached.",
+)
 _VENDOR_CONNECTION_PREFIX = (
     "Agent connection was lost and could not be re-established:"
 )
@@ -123,15 +132,16 @@ def _classify_inband_turn_head(head: str) -> tuple[str, str] | None:
     away: the turn buffer starts at the first character of the first
     agent-message chunk, so an ordinary answer cannot trip this check.
     """
-    if head.startswith(_VENDOR_QUOTA_SIGNATURE):
-        return "quota", head[:_TURN_HEAD_LIMIT]
     if head.startswith(_VENDOR_CONNECTION_PREFIX):
         return "connection-lost", head[:_TURN_HEAD_LIMIT]
+    for signature in _VENDOR_QUOTA_SIGNATURES:
+        if head.startswith(signature):
+            return "quota", head[:_TURN_HEAD_LIMIT]
     return None
 
 
 def _could_extend_into_digest(head: str) -> bool:
-    for signature in (_VENDOR_QUOTA_SIGNATURE, _VENDOR_CONNECTION_PREFIX):
+    for signature in (*_VENDOR_QUOTA_SIGNATURES, _VENDOR_CONNECTION_PREFIX):
         if len(head) < len(signature) and signature.startswith(head):
             return True
     return False
