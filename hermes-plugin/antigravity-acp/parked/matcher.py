@@ -70,6 +70,34 @@ def images(content: Any) -> list[tuple[str, str]]:
             and (img := _image(p))]
 
 
+AUDIO_PART_TYPE = "input_audio"
+
+
+def _audio(part: dict[str, Any]) -> tuple[str, str] | None:
+    """(format token, base64 data) of an inline ``input_audio`` part; None when either field is missing or empty.
+
+    Accepts the canonical core shape ``{"type": "input_audio", "input_audio": {"data", "format"}}`` and a flat
+    ``{"type": "input_audio", "data", "format"}`` variant. Payload validation lives on the wiring side; projection
+    only needs stable identity, so any non-empty string pair counts here."""
+    if part.get("type") != AUDIO_PART_TYPE:
+        return None
+    payload = part.get("input_audio")
+    if isinstance(payload, dict):
+        data, fmt = payload.get("data"), payload.get("format")
+    else:
+        data, fmt = part.get("data"), part.get("format")
+    if not isinstance(data, str) or not data.strip():
+        return None
+    return str(fmt or "").strip().lower(), data.strip()
+
+
+def audios(content: Any) -> list[tuple[str, str]]:
+    """Inline audio parts of a message's content as (format token, base64), in order."""
+    if not isinstance(content, list):
+        return []
+    return [a for p in content if isinstance(p, dict) and (a := _audio(p))]
+
+
 def _text(content: Any) -> str:
     """Text of a message's content; each image part becomes an ``[image]`` placeholder at its position."""
     if content is None:
@@ -80,8 +108,12 @@ def _text(content: Any) -> str:
         parts = []
         for part in content:
             if isinstance(part, dict):
-                parts.append("[image]" if part.get("type") in IMAGE_PART_TYPES
-                             else str(part.get("text") or part.get("type") or ""))
+                if part.get("type") in IMAGE_PART_TYPES:
+                    parts.append("[image]")
+                elif part.get("type") == AUDIO_PART_TYPE:
+                    parts.append("[audio]")
+                else:
+                    parts.append(str(part.get("text") or part.get("type") or ""))
             else:
                 parts.append(str(part))
         return "\n".join(parts)
@@ -90,6 +122,10 @@ def _text(content: Any) -> str:
 
 def _image_ids(content: Any) -> tuple[str, ...]:
     return tuple(hashlib.sha256(data.encode()).hexdigest()[:16] for _, data in images(content))
+
+
+def _audio_ids(content: Any) -> tuple[str, ...]:
+    return tuple(hashlib.sha256(data.encode()).hexdigest()[:16] for _, data in audios(content))
 
 
 def _tool_call_ids(message: dict[str, Any]) -> tuple[str, ...]:
@@ -104,8 +140,9 @@ def project(message: dict[str, Any]) -> tuple:
         return ("assistant", tuple(sorted(_tool_call_ids(message))))
     content = message.get("content")
     if role == "tool":
-        return ("tool", str(message.get("tool_call_id") or ""), _image_ids(content), _text(content))
-    return (role, _image_ids(content), _text(content))
+        return ("tool", str(message.get("tool_call_id") or ""), _image_ids(content), _audio_ids(content),
+                _text(content))
+    return (role, _image_ids(content), _audio_ids(content), _text(content))
 
 
 def fingerprint(messages: list[dict[str, Any]]) -> str:
@@ -267,8 +304,10 @@ def explain_mismatch(messages: list[dict[str, Any]], seen: list[tuple]) -> str:
                 return f"index {i}: assistant tool-call ids differ ({len(old[1])} -> {len(new[1])} calls)"
             if new[0] == "tool" and new[1] != old[1]:
                 return f"index {i}: tool_call_id differs"
+            if new[-3] != old[-3]:
+                return f"index {i}: {new[0]} images differ ({len(old[-3])} -> {len(new[-3])})"
             if new[-2] != old[-2]:
-                return f"index {i}: {new[0]} images differ ({len(old[-2])} -> {len(new[-2])})"
+                return f"index {i}: {new[0]} audios differ ({len(old[-2])} -> {len(new[-2])})"
             old_t, new_t = old[-1], new[-1]
             common = next((k for k in range(min(len(old_t), len(new_t))) if old_t[k] != new_t[k]),
                           min(len(old_t), len(new_t)))

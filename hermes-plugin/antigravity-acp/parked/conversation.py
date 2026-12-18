@@ -19,6 +19,8 @@ Rule (plan component 4): a cancelled session is never prompted again; the next r
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import contextvars
 import hashlib
@@ -81,8 +83,10 @@ from .usage_store import (
 )
 from .matcher import (
     TurnView,
+    AUDIO_PART_TYPE,
     IMAGE_PART_TYPES,
     _text,
+    audios,
     canonical_args,
     classify,
     explain_mismatch,
@@ -428,6 +432,47 @@ def mcp_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
 
 
 MAX_PROMPT_IMAGES = 8  # bounded: newest N attached; Hermes already replays only its recent window (default 3)
+# Issue #249 Link-3 — inline audio bounds, mirroring the image lane's design and security pattern. The core caps a
+# native clip at 50 MiB / 20 min on its own send path; the plugin adds a stricter per-clip ceiling so one prompt can
+# never flood the JSON-RPC stdio line, plus the newest-N count cap identical in spirit to MAX_PROMPT_IMAGES. Stage-1
+# wire probes on the deployed surface heard inline audio cleanly at short lengths and degraded past ~5 s clips, so
+# these caps stay generous for voice notes while remaining bounded; oversize never leaks raw base64 into a prompt.
+MAX_PROMPT_AUDIOS = 4
+MAX_PROMPT_AUDIO_BYTES = 2 * 1024 * 1024
+# Core entry validation admits wav/mp3 today; the map covers the wider format vocabulary defensively (unknown or
+# malformed parts fall back to a safe text marker — never raw base64 in prompt text).
+_AUDIO_MIME_BY_FORMAT = {
+    "wav": "audio/wav", "mp3": "audio/mpeg", "mpeg": "audio/mpeg", "ogg": "audio/ogg", "opus": "audio/ogg",
+    "flac": "audio/flac", "m4a": "audio/mp4", "mp4": "audio/mp4", "aac": "audio/aac", "webm": "audio/webm",
+}
+_AUDIO_MIME_BY_EXACT = {
+    "audio/wav": "audio/wav", "audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/mpeg": "audio/mpeg",
+    "audio/mp3": "audio/mpeg", "audio/ogg": "audio/ogg", "audio/opus": "audio/ogg", "audio/flac": "audio/flac",
+    "audio/mp4": "audio/mp4", "audio/aac": "audio/aac", "audio/webm": "audio/webm",
+}
+_AUDIO_NOT_ATTACHED = {
+    "format": "[audio] (not attached: unsupported audio format)",
+    "data": "[audio] (not attached: invalid audio data)",
+    "size": f"[audio] (not attached: exceeds the per-clip size limit of {MAX_PROMPT_AUDIO_BYTES // (1024 * 1024)} MiB)",
+}
+
+
+def _audio_mime(fmt: str) -> str | None:
+    """MIME for a core ``input_audio`` format token; also accepts full MIME values. None = unsupported."""
+    if fmt in _AUDIO_MIME_BY_FORMAT:
+        return _AUDIO_MIME_BY_FORMAT[fmt]
+    return _AUDIO_MIME_BY_EXACT.get(fmt)
+
+
+def _audio_b64_ok(data: str) -> bool:
+    """Cheap strict-base64 sanity without decoding megabytes twice: length pre-check, then validate decode."""
+    if len(data) > ((MAX_PROMPT_AUDIO_BYTES + 2) // 3) * 4 + 4:
+        return False
+    try:
+        base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return True
 # MEASURED on agy_acp_server 1.5.2 (2026-11-24): USER_INPUT text is hard-truncated at 192,000 UTF-8 bytes,
 # silently dropping everything after it (including <ACTIVE_REQUEST> at the tail). Keep replays safely below it.
 MAX_REPLAY_BYTES = 180_000
@@ -520,15 +565,51 @@ class _Images:
         self.items: list[tuple[str, str]] = []
         self._index: dict[str, int] = {}
         self._sent = 0
-        self._tag = "\x1eIMG" + secrets.token_hex(6) + ":"
+        _hex = secrets.token_hex(6)
+        self._tag = "\x1eIMG" + _hex + ":"
+        self._aud_tag = "\x1eAUD" + _hex + ":"
         self._sentinel = re.compile(re.escape(self._tag) + r"(\d+)\x1f")
+        # One scan pass over both sentinel kinds keeps [image #n]/[audio #m] markers and their inline blocks in
+        # exact part order for mixed turns; each kind keeps its own numbering space and newest-N bound.
+        self._sentinel_all = re.compile(
+            re.escape(self._tag) + r"(?P<img>\d+)\x1f|" + re.escape(self._aud_tag) + r"(?P<aud>\d+)\x1f")
+        self.aud_items: list[tuple[str, str]] = []  # inline audio clips in registration order (#249 Link-3)
+        self._aud_index: dict[str, int] = {}  # clip bytes -> 1-based number (same clip reused -> same number)
+        self._sent_a = 0  # audios already registered into a prompt's text
+        # Audio keeps its own numbering space: the constructor's start_number offset shifts IMAGE numbers only, so
+        # audio registration (bare 1-based), markers, skip notes and local_n all key off this separate offset.
+        self._aud_offset = 0
+
+    @property
+    def aud_total_count(self) -> int:
+        return self._aud_offset + len(self.aud_items)
+
+    def _audio_marker(self, part: dict[str, Any]) -> str:
+        """Sentinel for a valid inline audio clip; a safe fixed marker otherwise -- never the raw base64."""
+        extracted = audios([part])
+        if not extracted:
+            return _AUDIO_NOT_ATTACHED["data"]
+        fmt, data = extracted[0]
+        mime = _audio_mime(fmt)
+        if mime is None:
+            return _AUDIO_NOT_ATTACHED["format"]
+        if len(data) > ((MAX_PROMPT_AUDIO_BYTES + 2) // 3) * 4 + 4:
+            return _AUDIO_NOT_ATTACHED["size"]
+        if not _audio_b64_ok(data):
+            return _AUDIO_NOT_ATTACHED["data"]
+        n = self._aud_index.get(data)
+        if n is None:
+            n = len(self.aud_items) + 1
+            self._aud_index[data] = n
+            self.aud_items.append((mime, data))
+        return f"{self._aud_tag}{n}\x1f"
 
     @property
     def total_count(self) -> int:
         return self._offset + len(self.items)
 
     def text(self, content: Any) -> str:
-        if not isinstance(content, list) or not images(content):
+        if not isinstance(content, list) or (not images(content) and not audios(content)):
             return _text(content)
         parts = []
         for part in content:
@@ -547,13 +628,15 @@ class _Images:
                     self.items.append(img[0])
                     n = self._index[img[0][1]] = self._offset + len(self.items)
                 parts.append(f"{self._tag}{n}\x1f")
+            elif part.get("type") == AUDIO_PART_TYPE:
+                parts.append(self._audio_marker(part))
             else:
                 parts.append(str(part.get("text") or part.get("type") or ""))
         return "\n".join(parts)
 
     def blocks(self, text: str) -> list[dict[str, Any]]:
-        """Prompt blocks: each newly attached image sits right after its own marker, so the prompt keeps its order
-        and its closing instruction stays last (images appended at the end were read as the request)."""
+        """Prompt blocks: each newly attached image/audio clip sits right after its own marker, so the prompt keeps
+        its order and its closing instruction stays last (media appended at the end were read as the request)."""
         first = max(self._sent, len(self.items) - MAX_PROMPT_IMAGES)
         note = ""
         if first > self._sent:
@@ -561,40 +644,56 @@ class _Images:
             s_hi = self._offset + first
             skipped = f"#{s_lo}" + (f"-#{s_hi}" if s_hi > s_lo else "")
             note = f"(image {skipped} not attached: only the newest {MAX_PROMPT_IMAGES} are)\n\n"
+        first_aud = max(self._sent_a, len(self.aud_items) - MAX_PROMPT_AUDIOS)
+        if first_aud > self._sent_a:
+            s_lo = self._aud_offset + self._sent_a + 1
+            s_hi = self._aud_offset + first_aud
+            skipped = f"#{s_lo}" + (f"-#{s_hi}" if s_hi > s_lo else "")
+            note += f"(audio {skipped} not attached: only the newest {MAX_PROMPT_AUDIOS} are)\n\n"
         out: list[dict[str, Any]] = []
         buf, pos, attached = note, 0, set()
-        for m in self._sentinel.finditer(text):
-            n = int(m.group(1))
-            local_n = n - self._offset
-            buf += text[pos:m.start()] + f"[image #{n}]"
+        for m in self._sentinel_all.finditer(text):
+            if m.group("img") is not None:
+                kind, grp, items, bound_first, off = "image", "img", self.items, first, self._offset
+            else:
+                kind, grp, items, bound_first, off = "audio", "aud", self.aud_items, first_aud, self._aud_offset
+            n = int(m.group(grp))
+            local_n = n - off
+            buf += text[pos:m.start()] + f"[{kind} #{n}]"
             pos = m.end()
-            if first < local_n <= len(self.items) and n not in attached:
+            if bound_first < local_n <= len(items) and (kind, n) not in attached:
                 out.append({"type": "text", "text": buf})
-                mime, data = self.items[local_n - 1]
-                out.append({"type": "image", "mimeType": mime, "data": data})
-                attached.add(n)
+                mime, data = items[local_n - 1]
+                out.append({"type": kind, "mimeType": mime, "data": data})
+                attached.add((kind, n))
                 buf = ""
         buf += text[pos:]
         if buf or not out:
             out.append({"type": "text", "text": buf})
         self._sent = len(self.items)
+        self._sent_a = len(self.aud_items)
         return out
 
 
 def _trim_content_with_images(content: Any, img_sink: _Images, cap: int, label: str) -> str:
-    """Trim message content to at most ``cap`` UTF-8 bytes without leaving orphan image registrations."""
-    if not isinstance(content, list) or not images(content):
+    """Trim message content to at most ``cap`` UTF-8 bytes without leaving orphan image/audio registrations."""
+    if not isinstance(content, list) or (not images(content) and not audios(content)):
         return _trim_utf8_middle(_text(content), cap, label)
-    img_parts = [p for p in content if isinstance(p, dict) and p.get("type") in IMAGE_PART_TYPES and images([p])]
-    # Each sentinel is ~22 bytes (and renders to a shorter "[image #n]" in blocks()); reserve 24 bytes per image.
-    reserve = len(img_parts) * 24
+    def _is_media(part: Any) -> bool:
+        return (isinstance(part, dict)
+                and ((part.get("type") in IMAGE_PART_TYPES and images([part]))
+                     or (part.get("type") == AUDIO_PART_TYPE and audios([part]))))
+
+    media_parts = [p for p in content if _is_media(p)]
+    # Each sentinel is ~22 bytes (and renders to a shorter "[image #n]"/"[audio #m]" in blocks()); reserve 24 bytes.
+    reserve = len(media_parts) * 24
     if cap <= reserve:
         return _trim_utf8_middle(_text(content), cap, label)
-    markers = [img_sink.text([p]) for p in img_parts]
+    markers = [img_sink.text([p]) for p in media_parts]
     marker_block = "\n".join(markers)
     text_budget = cap - _utf8_bytes(marker_block) - 1
-    non_img = [p for p in content if not (isinstance(p, dict) and p.get("type") in IMAGE_PART_TYPES and images([p]))]
-    plain = img_sink.text(non_img) if non_img else ""
+    non_media = [p for p in content if not _is_media(p)]
+    plain = img_sink.text(non_media) if non_media else ""
     if not plain:
         return marker_block
     trimmed = _trim_utf8_middle(plain, max(0, text_budget), label)
@@ -705,7 +804,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             body_limit = None if line_cap is None else line_cap - wrapper_len
             eff_cap = tool_cap if body_limit is None else (body_limit if tool_cap is None else min(tool_cap, body_limit))
             raw_imgs = images(raw_content) if isinstance(raw_content, list) else []
-            if eff_cap is not None and _utf8_bytes(_text(raw_content)) + len(raw_imgs) * 24 > eff_cap:
+            raw_auds = audios(raw_content) if isinstance(raw_content, list) else []
+            if eff_cap is not None and _utf8_bytes(_text(raw_content)) + (len(raw_imgs) + len(raw_auds)) * 24 > eff_cap:
                 body_text = _trim_utf8_middle(_text(raw_content), eff_cap, "tool output")
             else:
                 body_text = img_sink.text(raw_content)
@@ -717,7 +817,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             if body_cap <= 0:
                 return _utf8_head(prefix + _text(raw_content), max(0, line_cap))
             raw_imgs = images(raw_content) if isinstance(raw_content, list) else []
-            if _utf8_bytes(_text(raw_content)) + len(raw_imgs) * 24 > body_cap:
+            raw_auds = audios(raw_content) if isinstance(raw_content, list) else []
+            if _utf8_bytes(_text(raw_content)) + (len(raw_imgs) + len(raw_auds)) * 24 > body_cap:
                 return prefix + _trim_content_with_images(raw_content, img_sink, body_cap, f"{role} message")
         return prefix + img_sink.text(raw_content)
 
@@ -762,7 +863,10 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             pieces, raw_pieces, offsets, length = [], [], {0: 0}, 0
             for a, b in zip(points, points[1:]):
                 raw_pieces.append(text[a:b])
-                piece = imgs._sentinel.sub(lambda m: f"[image #{m.group(1)}]", text[a:b])
+                def _marker(m):
+                    return (f"[image #{m.group('img')}]" if m.group("img") is not None
+                            else f"[audio #{m.group('aud')}]")
+                piece = imgs._sentinel_all.sub(_marker, text[a:b])
                 pieces.append(piece)
                 length += len(piece)
                 offsets[b] = length
@@ -842,7 +946,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             raw_active = msgs[last_user].get("content")
             if active_cap is not None:
                 raw_imgs = images(raw_active) if isinstance(raw_active, list) else []
-                if _utf8_bytes(_text(raw_active)) + len(raw_imgs) * 24 > active_cap:
+                raw_auds = audios(raw_active) if isinstance(raw_active, list) else []
+                if _utf8_bytes(_text(raw_active)) + (len(raw_imgs) + len(raw_auds)) * 24 > active_cap:
                     act_text = _trim_content_with_images(raw_active, img_sink, active_cap, "active request")
                 else:
                     act_text = img_sink.text(raw_active)
@@ -1208,7 +1313,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             prog_omit_note=prog_omit_note,
             active_cap=active_cap, omit_note=omit_note,
         )
-        plain_cand = scratch._sentinel.sub("[image]", raw_cand)
+        plain_cand = scratch._sentinel_all.sub(
+            lambda m: "[image]" if m.group("img") is not None else "[audio]", raw_cand)
         final_text = _utf8_head(plain_cand, target_max)
         logger.warning(
             "acp-mcp replay clamped: %d -> %d UTF-8 bytes (max_bytes=%d)",
