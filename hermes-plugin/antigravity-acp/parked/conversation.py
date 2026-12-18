@@ -442,6 +442,16 @@ BRIDGE_TOOL_ROUTING_NOTE = (
     "edit_file, read_file, search_web) are disabled by host policy — attempting one aborts the "
     "turn. Use only the declared MCP bridge tools for every action."
 )
+# Issue #244: the guidance above rides only sessions that declare bridge tools; nested
+# image-analysis prompts declare none (zero-tool turns), so model-driven native re-entry
+# attempts there went unsteered straight into the fail-closed gate. The gate itself stays
+# untouched as backstop (#81 invariant); zero-tool turns get their own head-of-band note.
+NO_TOOLS_ROUTING_NOTE = (
+    "Tool routing policy: this turn declares no tools at all — the runtime's built-in/native "
+    "tools (e.g. run_command, write_file, edit_file, read_file, search_web) and any MCP tool "
+    "from earlier conversation are unavailable; attempting one aborts the turn immediately. "
+    "Answer directly from the attached content and the conversation alone."
+)
 _HISTORY_TOOL_TRIM_BYTES = 4_000
 _HISTORY_TOOL_COMPACT_BYTES = 320
 _HISTORY_TOOL_TIGHT_COMPACT_BYTES = 220
@@ -2328,11 +2338,13 @@ class Conversation:
                 self.view = _inflight_view(messages)
                 self.images = _Images()
                 self._seen_sys_msgs = set()
-                # Issue #217: bridge-only routing guidance rides the system band only when this
-                # session declares bridge tools; pure-text turns keep their prompts byte-identical.
+                # Issue #217/#244: guidance rides the system band on every turn — sessions that
+                # declare bridge tools get the bridge-only note; zero-tool turns (e.g. nested
+                # image-analysis prompts, which declare nothing) get the no-tools note instead
+                # of silence, steering native re-entry attempts before they reach the gate.
                 prompts = render_replay_prompts(
                     messages, self.images, self.fence, self._seen_sys_msgs,
-                    routing_note=BRIDGE_TOOL_ROUTING_NOTE if server.tool_names else None)
+                    routing_note=BRIDGE_TOOL_ROUTING_NOTE if server.tool_names else NO_TOOLS_ROUTING_NOTE)
                 self._pending_prompts = prompts[1:]
                 logger.info("acp-mcp open: model=%s thinking=%s images=%d", model or "-", thinking or "-",
                             sum(1 for part in prompts for b in part if b.get("type") == "image"))
