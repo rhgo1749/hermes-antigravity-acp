@@ -4,6 +4,23 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.3 — 2026-12-18
+
+### Multimodal media contract docs, versionless launcher resolution, zero-tool routing guidance (#245, #246, #247)
+
+- Document the multimodal media contract: which media types ride each engine
+  path (parked vs opt-in replay), including the replay `resource_link` video
+  route behind `HERMES_ANTIGRAVITY_ACP_NATIVE_VIDEO=1` (#245).
+- Resolve and unwrap versionless managed launchers in the mux so declared pins
+  can name the stable launcher instead of a versioned binary path;
+  `install_acp.py status/verify` reports stale `.par` pins with the
+  versionless-launcher recommendation (#246).
+- Inject zero-tool routing guidance (`NO_TOOLS_ROUTING_NOTE`) at the head of
+  the system band on turns that declare no tools, closing the nested
+  image-analysis blind spot where a model could retry native tools or an MCP
+  vision tool against an empty declared set; the fail-closed permission/
+  tripwire gate (#81) is unchanged (closes #244) (#247).
+
 ## v0.13.2 — 2026-12-17
 
 ### Unified-CLI in-band quota digest classification (#241, #242)

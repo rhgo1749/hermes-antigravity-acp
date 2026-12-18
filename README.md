@@ -29,10 +29,10 @@ or emulates Google OAuth tokens.
 
 | Topic | Status |
 |---|---|
-| Current release | [v0.13.2](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.2), default unified CLI 1.5.32; standalone opt-out ACP server 1.5.2 |
+| Current release | [v0.13.3](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.3), default unified CLI 1.5.32; standalone opt-out ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v1.0.0 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
-| Catalog (checked 2026-12-08) | Listed for Linux, macOS, and Windows at 0.12.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
+| Catalog (checked 2026-12-18) | Listed for Linux, macOS, and Windows at 0.12.3; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
 | Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
 | Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. |
@@ -45,7 +45,7 @@ No Docker, sudo, account mux, or Hermes fork is needed.
 On Linux or macOS:
 
 ```bash
-git clone --branch v0.13.2 https://github.com/rhgo1749/hermes-antigravity-acp.git
+git clone --branch v0.13.3 https://github.com/rhgo1749/hermes-antigravity-acp.git
 cd hermes-antigravity-acp
 python3 scripts/install_acp.py install
 python3 scripts/install_acp.py status
@@ -65,7 +65,7 @@ hermes plugins validate hermes-plugin/antigravity-acp --install-deps
 
 **What is verified:** the hosted clean-room runs the install and handshake
 route (see [historical evidence](docs/official-server-1.4.4-clean-room-e2e-2026-11-07.md)).
-There is no published end-to-end authentication or inference result for v0.13.2.
+There is no published end-to-end authentication or inference result for v0.13.3.
 
 **Harness behavior (observable, ours):** `verify` requires no credentials, its
 own code reads no credential stores, and the probe sends exactly one
@@ -97,7 +97,7 @@ a provider refusal does not roll back a completed server install.
 
 Do not use `scripts/install_acp.py install` for this step: the combined installer
 would attempt to manage catalog-owned provider files. Use Hermes plugin
-update/remove for those files. The catalog 0.12.0 floor pin and the opt-out
+update/remove for those files. The catalog 0.12.3 floor pin and the opt-out
 standalone lane both remain on ACP server 1.5.2; always follow the catalog
 SHA rather than guessing.
 
@@ -238,9 +238,12 @@ Resolution precedence (strict):
   the invoking account with no filesystem sandbox. The subprocess `HOME`/`GEMINI_HOME`
   default to a plugin-managed home directory (see the isolated-home section
   below).
-- **Tools:** native `run_command` is disabled at launch; native mutation/command
-  permission requests are rejected. Hermes tools follow Hermes policy and approvals.
-  Replay reads are policy-guarded; native writes are denied.
+- **Tools:** the unified CLI route declares no tools on parked turns; routing is
+  guided by system-band notes and enforced fail-closed by the permission/
+  tripwire gate (#81), which rejects unapproved native tool activity. The
+  standalone route additionally disables native `run_command` at launch. Hermes
+  tools follow Hermes policy and approvals; replay reads are policy-guarded;
+  native writes are denied.
 - **State:** Replay checkpoints include native session IDs for resume; telemetry
   uses hashes. See the data disclosure for permissions, TTLs and cache scope.
 - **Processes:** the default topology launches one official server child per ACP
@@ -305,7 +308,8 @@ for the subprocess): on Linux the managed home covers the vendor's file-based
 state; on macOS `GEMINI_HOME` routes `GEMINI.md`/global skills while Keychain
 credential storage stays OS-managed; Windows credential-store behavior is out
 of scope. The native session stores (`conversations/`, `brain/` under
-`<isolated-home>/.gemini/antigravity-acp/`) accumulate inside the managed home
+`<isolated-home>/.gemini/antigravity-cli/` for the unified CLI and
+`.gemini/antigravity-acp/` for standalone) accumulate inside the managed home
 and are **not** swept by the opt-in native GC — cleanup there is the
 operator's responsibility, and a container/image rebuild that discards the
 home requires the one-time re-login again.
@@ -326,7 +330,7 @@ Historical [clean-room evidence](docs/official-server-1.4.4-clean-room-e2e-2026-
 the earlier shared-UID container lifecycle was NOT EXECUTED as clean-room
 acceptance evidence; an environment scrub does not establish a separate OS UID.
 
-The [v0.10.0 release gate](https://github.com/rhgo1749/hermes-antigravity-acp/actions/runs/47081474991)
+The [v0.13.2 release gate](https://github.com/rhgo1749/hermes-antigravity-acp/actions/runs/50064108323)
 passed all five platforms on the exact release SHA. Hosted checks do not prove
 auth, live model discovery, real inference or support for other architectures.
 
