@@ -576,10 +576,13 @@ class _Images:
         self.aud_items: list[tuple[str, str]] = []  # inline audio clips in registration order (#249 Link-3)
         self._aud_index: dict[str, int] = {}  # clip bytes -> 1-based number (same clip reused -> same number)
         self._sent_a = 0  # audios already registered into a prompt's text
+        # Audio keeps its own numbering space: the constructor's start_number offset shifts IMAGE numbers only, so
+        # audio registration (bare 1-based), markers, skip notes and local_n all key off this separate offset.
+        self._aud_offset = 0
 
     @property
     def aud_total_count(self) -> int:
-        return self._offset + len(self.aud_items)
+        return self._aud_offset + len(self.aud_items)
 
     def _audio_marker(self, part: dict[str, Any]) -> str:
         """Sentinel for a valid inline audio clip; a safe fixed marker otherwise -- never the raw base64."""
@@ -643,19 +646,19 @@ class _Images:
             note = f"(image {skipped} not attached: only the newest {MAX_PROMPT_IMAGES} are)\n\n"
         first_aud = max(self._sent_a, len(self.aud_items) - MAX_PROMPT_AUDIOS)
         if first_aud > self._sent_a:
-            s_lo = self._offset + self._sent_a + 1
-            s_hi = self._offset + first_aud
+            s_lo = self._aud_offset + self._sent_a + 1
+            s_hi = self._aud_offset + first_aud
             skipped = f"#{s_lo}" + (f"-#{s_hi}" if s_hi > s_lo else "")
             note += f"(audio {skipped} not attached: only the newest {MAX_PROMPT_AUDIOS} are)\n\n"
         out: list[dict[str, Any]] = []
         buf, pos, attached = note, 0, set()
         for m in self._sentinel_all.finditer(text):
             if m.group("img") is not None:
-                kind, grp, items, bound_first = "image", "img", self.items, first
+                kind, grp, items, bound_first, off = "image", "img", self.items, first, self._offset
             else:
-                kind, grp, items, bound_first = "audio", "aud", self.aud_items, first_aud
+                kind, grp, items, bound_first, off = "audio", "aud", self.aud_items, first_aud, self._aud_offset
             n = int(m.group(grp))
-            local_n = n - self._offset
+            local_n = n - off
             buf += text[pos:m.start()] + f"[{kind} #{n}]"
             pos = m.end()
             if bound_first < local_n <= len(items) and (kind, n) not in attached:
@@ -676,16 +679,21 @@ def _trim_content_with_images(content: Any, img_sink: _Images, cap: int, label: 
     """Trim message content to at most ``cap`` UTF-8 bytes without leaving orphan image/audio registrations."""
     if not isinstance(content, list) or (not images(content) and not audios(content)):
         return _trim_utf8_middle(_text(content), cap, label)
-    img_parts = [p for p in content if isinstance(p, dict) and p.get("type") in IMAGE_PART_TYPES and images([p])]
+    def _is_media(part: Any) -> bool:
+        return (isinstance(part, dict)
+                and ((part.get("type") in IMAGE_PART_TYPES and images([part]))
+                     or (part.get("type") == AUDIO_PART_TYPE and audios([part]))))
+
+    media_parts = [p for p in content if _is_media(p)]
     # Each sentinel is ~22 bytes (and renders to a shorter "[image #n]"/"[audio #m]" in blocks()); reserve 24 bytes.
-    reserve = len(img_parts) * 24 + len(audios(content)) * 24
+    reserve = len(media_parts) * 24
     if cap <= reserve:
         return _trim_utf8_middle(_text(content), cap, label)
-    markers = [img_sink.text([p]) for p in img_parts]
+    markers = [img_sink.text([p]) for p in media_parts]
     marker_block = "\n".join(markers)
     text_budget = cap - _utf8_bytes(marker_block) - 1
-    non_img = [p for p in content if not (isinstance(p, dict) and p.get("type") in IMAGE_PART_TYPES and images([p]))]
-    plain = img_sink.text(non_img) if non_img else ""
+    non_media = [p for p in content if not _is_media(p)]
+    plain = img_sink.text(non_media) if non_media else ""
     if not plain:
         return marker_block
     trimmed = _trim_utf8_middle(plain, max(0, text_budget), label)

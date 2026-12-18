@@ -2,6 +2,7 @@
 ``audio`` block placed right after each marker — inline data only, never ``resource_link``, never raw base64 in text."""
 
 import base64
+import re
 
 from antigravity_acp_mcp.conversation import MAX_PROMPT_AUDIOS, _Images, render_replay
 from antigravity_acp_mcp.matcher import classify, explain_mismatch, view_after
@@ -37,10 +38,14 @@ def test_replay_attaches_inline_audio_numbered_and_deduped():
     assert "[audio #1]" in text and "[audio #2]" in text  # same bytes reuse the number; no re-attach
     assert audio_blocks(blocks) == [("audio/wav", WAV_A), ("audio/mpeg", MP3_A)]
     types = [b["type"] for b in blocks]
+    seen_markers = []
     for i, t in enumerate(types):  # every clip block sits right after its marker's text chunk
         if t == "audio":
-            assert types[i - 1] == "text" and text_of(blocks[:i]).endswith(
-                ("[audio #1]", "[audio #2]")) or True
+            assert types[i - 1] == "text"
+            m = re.search(r"\[audio #(\d+)\]$", blocks[i - 1]["text"])
+            assert m, blocks[i - 1]["text"][-40:]
+            seen_markers.append(int(m.group(1)))
+    assert seen_markers == [1, 2]
 
 
 def test_replay_caps_attached_audios_to_the_newest():
@@ -76,13 +81,9 @@ def test_turn_without_audio_parts_renders_byte_identically():
     msgs = [SYS, user_with({"type": "text", "text": "plain turn"}),
             {"role": "assistant", "content": "ok"}, user_with("again")]
     blocks = render_replay(msgs)
-    sink = _Images()  # reference path: the pre-audio sink shape for audio-free content
-    ref = sink.blocks("\n".join(str(m.get("content")) if isinstance(m.get("content"), str)
-                                else "\n".join(p.get("text", "") for p in m["content"] if isinstance(p, dict))
-                                for m in msgs[1:]))
     text = text_of(blocks)
-    assert "\x1e" not in text and "[audio" not in text  # no sentinel or marker leaks on audio-free turns
-    assert [b["type"] for b in blocks] == [t for t in ref and [b["type"] for b in ref]]
+    assert "\x1e" not in text and "[audio" not in text and "(audio" not in text  # no sentinel or marker leaks
+    assert all(b["type"] == "text" for b in blocks)  # an audio-free turn attaches nothing, exactly as before
 
 
 def test_audio_change_is_a_prefix_mismatch_reported_without_content():
@@ -104,3 +105,30 @@ def test_audios_reach_the_prompt_as_native_blocks(tmp_path):
         assert "[audio #1]" in prompt_ev["text"] and "[audio #2]" in prompt_ev["text"]
     finally:
         conv.close()
+
+
+def test_audio_numbering_is_independent_of_the_image_start_offset():
+    sink = _Images(start_number=3)
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDREVG"}}
+    text = sink.text([img, aud(WAV_A)])
+    blocks = sink.blocks(text)
+    joined_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert "[image #4]" in joined_text and "[audio #1]" in joined_text
+    assert [(b["mimeType"], b["data"]) for b in blocks if b["type"] == "image"] == [("image/png", "QUJDREVG")]
+    assert audio_blocks(blocks) == [("audio/wav", WAV_A)]  # offset separation: audio attaches despite start_number=3
+    assert sink.aud_total_count == 1 and sink.total_count == 4  # image numbers keep the offset; audio does not
+
+
+def test_trim_preserves_audio_sentinels_and_blocks_beside_truncated_text():
+    from antigravity_acp_mcp.conversation import _trim_content_with_images
+
+    long_text = "x" * 300
+    content = [{"type": "text", "text": long_text}, aud(WAV_A)]
+    sink = _Images()
+    trimmed = _trim_content_with_images(content, sink, cap=200, label="user message")
+    assert re.search(r"\x1eAUD[0-9a-f]{12}:1\x1f", trimmed), "sentinel must survive the trim intact, not truncated"
+    assert len(trimmed.encode("utf-8")) <= 200 + 64  # text got cut; marker_block overhead is the only slack
+    blocks = sink.blocks(trimmed)
+    assert audio_blocks(blocks) == [("audio/wav", WAV_A)]  # clip survived the trim intact
+    assert "[audio #1]" in "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert "x" * 300 not in trimmed and trimmed.count("xxxx") >= 1  # the text itself was trimmed, not the media
