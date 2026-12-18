@@ -89,7 +89,6 @@ from .replay.acp_transport import (
     _ACP_CHILD_ENV_ALLOW_EXACT as _ACP_CHILD_ENV_ALLOW_EXACT,
     _ACP_CHILD_ENV_ALLOW_XDG_DIRS as _ACP_CHILD_ENV_ALLOW_XDG_DIRS,
     _ACP_STOP_REASONS as _ACP_STOP_REASONS,
-    _ACTIVE_TEMP_VIDEO_FILES as _ACTIVE_TEMP_VIDEO_FILES,
     _AcpCancelledError as _AcpCancelledError,
     _BAND_TAGS as _BAND_TAGS,
     _CONTEXT_OCCUPANCY_SOURCE as _CONTEXT_OCCUPANCY_SOURCE,
@@ -103,8 +102,6 @@ from .replay.acp_transport import (
     _INITIALIZE_PARAMS as _INITIALIZE_PARAMS,
     _KNOWN_NATIVE_READ_TOOLS as _KNOWN_NATIVE_READ_TOOLS,
     _LEARNED_NATIVE_LIMIT_RE as _LEARNED_NATIVE_LIMIT_RE,
-    _MAX_NATIVE_VIDEO_AGE_SECONDS as _MAX_NATIVE_VIDEO_AGE_SECONDS,
-    _MAX_NATIVE_VIDEO_BLOCKS as _MAX_NATIVE_VIDEO_BLOCKS,
     _MIN_INFERRED_NATIVE_LIMIT as _MIN_INFERRED_NATIVE_LIMIT,
     _MODEL_DENY_RE as _MODEL_DENY_RE,
     _MODEL_SURFACE_RE as _MODEL_SURFACE_RE,
@@ -112,8 +109,6 @@ from .replay.acp_transport import (
     _NATIVE_PERMISSION_TOOL_NAMES as _NATIVE_PERMISSION_TOOL_NAMES,
     _NATIVE_TOKEN_ROTATION_FRACTION as _NATIVE_TOKEN_ROTATION_FRACTION,
     _NATIVE_TOOL_SAFE_INPUT_KEYS as _NATIVE_TOOL_SAFE_INPUT_KEYS,
-    _NATIVE_VIDEO_EXT_BY_MIME as _NATIVE_VIDEO_EXT_BY_MIME,
-    _NATIVE_VIDEO_MIMES as _NATIVE_VIDEO_MIMES,
     _PERMISSION_MUTATION_HINT_RE as _PERMISSION_MUTATION_HINT_RE,
     _PERMISSION_READ_HINT_RE as _PERMISSION_READ_HINT_RE,
     _PRIMER_MAX_CHARS as _PRIMER_MAX_CHARS,
@@ -132,7 +127,6 @@ from .replay.acp_transport import (
     _VENDOR_CONNECTION_PREFIX as _VENDOR_CONNECTION_PREFIX,
     _VENDOR_CREDENTIAL_ROOT_RE as _VENDOR_CREDENTIAL_ROOT_RE,
     _VENDOR_QUOTA_SIGNATURE as _VENDOR_QUOTA_SIGNATURE,
-    _VIDEO_ATTACHMENT_NOTE_RE as _VIDEO_ATTACHMENT_NOTE_RE,
     _acp_child_env_filter as _acp_child_env_filter,
     _acp_launch_is_mux as _acp_launch_is_mux,
     _active_request_primer as _active_request_primer,
@@ -142,11 +136,9 @@ from .replay.acp_transport import (
     _capture_turn_usage as _capture_turn_usage,
     _classify_acp_stop_reason as _classify_acp_stop_reason,
     _classify_model_surface as _classify_model_surface,
-    _cleanup_temp_video_files as _cleanup_temp_video_files,
     _contains_denial_marker as _contains_denial_marker,
     _effective_timeout as _effective_timeout,
     _emit_permission_telemetry as _emit_permission_telemetry,
-    _extract_video_data_urls as _extract_video_data_urls,
     _format_continuation_delta as _format_continuation_delta,
     _format_labeled_messages as _format_labeled_messages,
     _fs_read_text_file as _fs_read_text_file,
@@ -161,18 +153,14 @@ from .replay.acp_transport import (
     _is_under_hermes_scratch as _is_under_hermes_scratch,
     _jsonrpc_error as _jsonrpc_error,
     _jsonrpc_result as _jsonrpc_result,
-    _latest_user_index as _latest_user_index,
     _learn_native_limit as _learn_native_limit,
     _log_continuation_diagnostics as _log_continuation_diagnostics,
     _log_full_replay_diagnostics as _log_full_replay_diagnostics,
     _log_server_pre_tool_denial as _log_server_pre_tool_denial,
-    _materialize_video_data_url as _materialize_video_data_url,
-    _message_text_parts as _message_text_parts,
     _model_limit_key as _model_limit_key,
     _native_token_limit as _native_token_limit,
     _native_tool_reasoning_details as _native_tool_reasoning_details,
     _native_tool_safe_input as _native_tool_safe_input,
-    _native_video_cache_root as _native_video_cache_root,
     _neutralize_section_tags as _neutralize_section_tags,
     _opaque_permission_id as _opaque_permission_id,
     _path_is_within as _path_is_within,
@@ -426,7 +414,6 @@ policy_overlays = _load_policy_overlays()
 logger = logging.getLogger(__name__)
 
 ACP_MARKER_BASE_URL = "acp://antigravity"
-_MAX_NATIVE_VIDEO_BYTES = _acp_transport._MAX_NATIVE_VIDEO_BYTES
 _ARTIFACT_CLAIM_CORRECTION = (
     "Your previous final answer claimed one or more Hermes scratch artifacts that do not exist on disk. "
     "Do not repeat or invent those paths. If the task still requires those artifacts, emit the exact Hermes tool call "
@@ -507,28 +494,6 @@ def _capture_usage_delta(
         update,
         activity_stats,
         get_runtime_session_env_fn=get_runtime_session_env,
-    )
-
-
-def _validated_video_resource_link(path_str: str) -> dict[str, str] | None:
-    return _acp_transport.validated_video_resource_link(
-        path_str, max_bytes=_MAX_NATIVE_VIDEO_BYTES
-    )
-
-
-def _wire_media_blocks(
-    blocks: tuple[dict[str, str], ...] | list[dict[str, str]],
-) -> list[dict[str, str]]:
-    return _acp_transport._wire_media_blocks(
-        blocks, max_bytes=_MAX_NATIVE_VIDEO_BYTES
-    )
-
-
-def _video_blocks_for_messages(
-    messages: list[dict[str, Any]], *, temp_files: list[Path] | None = None
-) -> list[dict[str, str]]:
-    return _acp_transport.video_blocks_for_messages(
-        messages, temp_files=temp_files, max_bytes=_MAX_NATIVE_VIDEO_BYTES
     )
 
 
@@ -1266,463 +1231,451 @@ class AntigravityACPClient:
             if has_denied_request_context
             else "no_prior_denial_observed"
         )
-        video_source = (
-            delta_messages
-            if resume_session_id and delta_messages is not None
-            else request_messages
+        replay_image_blocks = tuple(
+            _image_blocks_for_messages(request_messages, active_turn_only=True)
         )
-        temp_video_files: list[Path] = []
-        try:
-            video_blocks = tuple(
-                _video_blocks_for_messages(video_source, temp_files=temp_video_files)
-            )
-            replay_image_blocks = tuple(
-                _image_blocks_for_messages(request_messages, active_turn_only=True)
-            ) + video_blocks
-            image_blocks = (
-                tuple(_image_blocks_for_messages(delta_messages)) + video_blocks
-                if resume_session_id and delta_messages is not None
-                else replay_image_blocks
-            )
+        image_blocks = (
+            tuple(_image_blocks_for_messages(delta_messages))
+            if resume_session_id and delta_messages is not None
+            else replay_image_blocks
+        )
 
-            if resume_session_id:
-                _log_continuation_diagnostics(
-                    reason=replay_reason,
-                    prompt_text=prompt_text,
-                    model=model,
-                    affinity_key=affinity_key,
-                    intent_owner=intent_owner,
-                    tool_outcome=tool_outcome,
-                )
-            else:
-                _log_full_replay_diagnostics(
-                    reason=replay_reason,
-                    prompt_text=full_prompt_text,
-                    model=model,
-                    affinity_key=affinity_key,
-                    intent_owner=intent_owner,
-                    tool_outcome=tool_outcome,
-                )
-            if self._trace is not None and replay_reason in (
-                "frontier_mismatch",
-                "rotation",
-            ):
-                self._trace_event(
-                    "retry_attempt",
-                    detail={
-                        "reason": replay_reason,
-                        "prompt_bytes": len(
-                            full_prompt_text.encode("utf-8", errors="replace")
-                        ),
-                    },
-                )
-
-            timeout_seconds = _effective_timeout(timeout)
-            started = time.monotonic()
-            session_result: dict[str, Any] = {}
-            sent_anchor: list[str] = []
-            response_text, reasoning = self._run_prompt(
-                prompt_text,
-                timeout_seconds=timeout_seconds,
+        if resume_session_id:
+            _log_continuation_diagnostics(
+                reason=replay_reason,
+                prompt_text=prompt_text,
                 model=model,
                 affinity_key=affinity_key,
-                resume_session_id=resume_session_id,
-                full_prompt_text=full_prompt_text,
-                session_result=session_result,
-                native_token_hint=resume_native_token_hint,
-                image_blocks=image_blocks,
-                replay_image_blocks=replay_image_blocks,
-                thinking_level=requested_thinking_level,
-                thinking_level_source=thinking_source,
-                sent_anchor=sent_anchor,
+                intent_owner=intent_owner,
+                tool_outcome=tool_outcome,
             )
-            tool_calls: list[Any] = []
-            cleaned_text = ""
-            malformed_budget = [_MAX_MALFORMED_TOOL_CALL_CORRECTIONS]
-            dropped_output_est = [0]
-            tool_calls, cleaned_text, session_result, reasoning, malformed_corrections_used = (
-                self._extract_with_malformed_recovery(
-                    response_text,
-                    active_tools,
-                    session_result=session_result,
-                    budget=malformed_budget,
-                    model=model,
-                    affinity_key=affinity_key,
-                    full_prompt_text=full_prompt_text,
-                    replay_image_blocks=replay_image_blocks,
-                    thinking_level=requested_thinking_level,
-                    thinking_level_source=thinking_source,
-                    timeout_seconds=timeout_seconds,
-                    started=started,
-                    reasoning=reasoning,
-                    dropped_output_acc=dropped_output_est,
-                    sent_anchor=sent_anchor,
-                )
+        else:
+            _log_full_replay_diagnostics(
+                reason=replay_reason,
+                prompt_text=full_prompt_text,
+                model=model,
+                affinity_key=affinity_key,
+                intent_owner=intent_owner,
+                tool_outcome=tool_outcome,
             )
-            if malformed_corrections_used and not tool_calls:
-                raise RuntimeError(
-                    "Antigravity ACP correction did not produce a valid Hermes tool call; "
-                    "refusing to present an unverified task completion."
-                )
-            remaining_malformed_budget = [
-                _MAX_MALFORMED_TOOL_CALL_CORRECTIONS_TOTAL - malformed_corrections_used
-            ]
+        if self._trace is not None and replay_reason in (
+            "frontier_mismatch",
+            "rotation",
+        ):
+            self._trace_event(
+                "retry_attempt",
+                detail={
+                    "reason": replay_reason,
+                    "prompt_bytes": len(
+                        full_prompt_text.encode("utf-8", errors="replace")
+                    ),
+                },
+            )
 
-            (
-                tool_calls,
-                cleaned_text,
+        timeout_seconds = _effective_timeout(timeout)
+        started = time.monotonic()
+        session_result: dict[str, Any] = {}
+        sent_anchor: list[str] = []
+        response_text, reasoning = self._run_prompt(
+            prompt_text,
+            timeout_seconds=timeout_seconds,
+            model=model,
+            affinity_key=affinity_key,
+            resume_session_id=resume_session_id,
+            full_prompt_text=full_prompt_text,
+            session_result=session_result,
+            native_token_hint=resume_native_token_hint,
+            image_blocks=image_blocks,
+            replay_image_blocks=replay_image_blocks,
+            thinking_level=requested_thinking_level,
+            thinking_level_source=thinking_source,
+            sent_anchor=sent_anchor,
+        )
+        tool_calls: list[Any] = []
+        cleaned_text = ""
+        malformed_budget = [_MAX_MALFORMED_TOOL_CALL_CORRECTIONS]
+        dropped_output_est = [0]
+        tool_calls, cleaned_text, session_result, reasoning, malformed_corrections_used = (
+            self._extract_with_malformed_recovery(
+                response_text,
                 active_tools,
-                session_result,
-                reasoning,
-                context_fingerprint,
-            ) = _correct_duplicate_no_progress(
-                request_messages=request_messages,
-                tool_calls=tool_calls,
-                cleaned_text=cleaned_text,
-                active_tools=active_tools,
                 session_result=session_result,
-                reasoning=reasoning,
-                context_fingerprint=context_fingerprint,
-                remaining_malformed_budget=remaining_malformed_budget,
-                dropped_output_est=dropped_output_est,
+                budget=malformed_budget,
                 model=model,
-                tool_choice=tool_choice,
                 affinity_key=affinity_key,
+                full_prompt_text=full_prompt_text,
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=requested_thinking_level,
                 thinking_level_source=thinking_source,
                 timeout_seconds=timeout_seconds,
                 started=started,
+                reasoning=reasoning,
+                dropped_output_acc=dropped_output_est,
                 sent_anchor=sent_anchor,
-                llm_backend_postprocessing=self._llm_backend_postprocessing,
-                format_messages_fn=_format_messages_as_prompt,
-                run_prompt_fn=self._run_prompt,
-                extract_with_malformed_recovery_fn=self._extract_with_malformed_recovery,
             )
+        )
+        if malformed_corrections_used and not tool_calls:
+            raise RuntimeError(
+                "Antigravity ACP correction did not produce a valid Hermes tool call; "
+                "refusing to present an unverified task completion."
+            )
+        remaining_malformed_budget = [
+            _MAX_MALFORMED_TOOL_CALL_CORRECTIONS_TOTAL - malformed_corrections_used
+        ]
 
+        (
+            tool_calls,
+            cleaned_text,
+            active_tools,
+            session_result,
+            reasoning,
+            context_fingerprint,
+        ) = _correct_duplicate_no_progress(
+            request_messages=request_messages,
+            tool_calls=tool_calls,
+            cleaned_text=cleaned_text,
+            active_tools=active_tools,
+            session_result=session_result,
+            reasoning=reasoning,
+            context_fingerprint=context_fingerprint,
+            remaining_malformed_budget=remaining_malformed_budget,
+            dropped_output_est=dropped_output_est,
+            model=model,
+            tool_choice=tool_choice,
+            affinity_key=affinity_key,
+            replay_image_blocks=replay_image_blocks,
+            thinking_level=requested_thinking_level,
+            thinking_level_source=thinking_source,
+            timeout_seconds=timeout_seconds,
+            started=started,
+            sent_anchor=sent_anchor,
+            llm_backend_postprocessing=self._llm_backend_postprocessing,
+            format_messages_fn=_format_messages_as_prompt,
+            run_prompt_fn=self._run_prompt,
+            extract_with_malformed_recovery_fn=self._extract_with_malformed_recovery,
+        )
+
+        if (
+            not self._llm_backend_postprocessing
+            and _requires_auditable_read_evidence(request_messages)
+            and not _completed_hermes_read_evidence(request_messages)
+            and not _native_completed_read_evidence(
+                dict(session_result.get("native_activity") or {})
+            )
+            and not _pending_read_tool_call(tool_calls)
+        ):
+            for _read_evidence_attempt in range(_MAX_READ_EVIDENCE_CORRECTIONS):
+                remaining = timeout_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                prior_session_id = str(session_result.get("session_id") or "").strip()
+                correction_full_prompt = (
+                    f"{full_prompt_text}\n\nPrevious ungrounded review output (not accepted):\n{cleaned_text}"
+                    f"\n\n{_READ_EVIDENCE_CORRECTION}"
+                )
+                dropped_output_est[0] += (
+                    estimate_tokens(cleaned_text)
+                    + estimate_tokens(reasoning or "")
+                    + estimate_tokens(_READ_EVIDENCE_CORRECTION)
+                    + sum(
+                        estimate_tokens(str(getattr(getattr(c, "function", None), "name", "") or ""))
+                        + estimate_tokens(str(getattr(getattr(c, "function", None), "arguments", "") or ""))
+                        for c in (tool_calls or [])
+                    )
+                )
+                correction_result: dict[str, Any] = {}
+                logger.warning(
+                    "Antigravity ACP review response lacked required source-read evidence; "
+                    "requesting one grounded inspection turn."
+                )
+                response_text, reasoning = self._run_prompt(
+                    _READ_EVIDENCE_CORRECTION,
+                    timeout_seconds=remaining,
+                    model=model,
+                    affinity_key=affinity_key,
+                    resume_session_id=prior_session_id,
+                    full_prompt_text=correction_full_prompt,
+                    session_result=correction_result,
+                    image_blocks=(),
+                    replay_image_blocks=replay_image_blocks,
+                    thinking_level=requested_thinking_level,
+                    thinking_level_source=thinking_source,
+                    sent_anchor=sent_anchor,
+                )
+                if correction_result.get("session_rebuilt"):
+                    dropped_output_est[0] = 0
+                tool_calls, cleaned_text, session_result, reasoning, _used = (
+                    self._extract_with_malformed_recovery(
+                        response_text,
+                        active_tools,
+                        session_result=correction_result,
+                        budget=remaining_malformed_budget,
+                        model=model,
+                        affinity_key=affinity_key,
+                        full_prompt_text=correction_full_prompt,
+                        replay_image_blocks=replay_image_blocks,
+                        thinking_level=requested_thinking_level,
+                        thinking_level_source=thinking_source,
+                        timeout_seconds=timeout_seconds,
+                        started=started,
+                        reasoning=reasoning,
+                        dropped_output_acc=dropped_output_est,
+                        sent_anchor=sent_anchor,
+                    )
+                )
+                if _pending_read_tool_call(tool_calls) or _native_completed_read_evidence(
+                    dict(session_result.get("native_activity") or {})
+                ):
+                    break
             if (
-                not self._llm_backend_postprocessing
-                and _requires_auditable_read_evidence(request_messages)
-                and not _completed_hermes_read_evidence(request_messages)
+                not _pending_read_tool_call(tool_calls)
                 and not _native_completed_read_evidence(
                     dict(session_result.get("native_activity") or {})
                 )
-                and not _pending_read_tool_call(tool_calls)
-            ):
-                for _read_evidence_attempt in range(_MAX_READ_EVIDENCE_CORRECTIONS):
-                    remaining = timeout_seconds - (time.monotonic() - started)
-                    if remaining <= 0:
-                        break
-                    prior_session_id = str(session_result.get("session_id") or "").strip()
-                    correction_full_prompt = (
-                        f"{full_prompt_text}\n\nPrevious ungrounded review output (not accepted):\n{cleaned_text}"
-                        f"\n\n{_READ_EVIDENCE_CORRECTION}"
-                    )
-                    dropped_output_est[0] += (
-                        estimate_tokens(cleaned_text)
-                        + estimate_tokens(reasoning or "")
-                        + estimate_tokens(_READ_EVIDENCE_CORRECTION)
-                        + sum(
-                            estimate_tokens(str(getattr(getattr(c, "function", None), "name", "") or ""))
-                            + estimate_tokens(str(getattr(getattr(c, "function", None), "arguments", "") or ""))
-                            for c in (tool_calls or [])
-                        )
-                    )
-                    correction_result: dict[str, Any] = {}
-                    logger.warning(
-                        "Antigravity ACP review response lacked required source-read evidence; "
-                        "requesting one grounded inspection turn."
-                    )
-                    response_text, reasoning = self._run_prompt(
-                        _READ_EVIDENCE_CORRECTION,
-                        timeout_seconds=remaining,
-                        model=model,
-                        affinity_key=affinity_key,
-                        resume_session_id=prior_session_id,
-                        full_prompt_text=correction_full_prompt,
-                        session_result=correction_result,
-                        image_blocks=(),
-                        replay_image_blocks=replay_image_blocks,
-                        thinking_level=requested_thinking_level,
-                        thinking_level_source=thinking_source,
-                        sent_anchor=sent_anchor,
-                    )
-                    if correction_result.get("session_rebuilt"):
-                        dropped_output_est[0] = 0
-                    tool_calls, cleaned_text, session_result, reasoning, _used = (
-                        self._extract_with_malformed_recovery(
-                            response_text,
-                            active_tools,
-                            session_result=correction_result,
-                            budget=remaining_malformed_budget,
-                            model=model,
-                            affinity_key=affinity_key,
-                            full_prompt_text=correction_full_prompt,
-                            replay_image_blocks=replay_image_blocks,
-                            thinking_level=requested_thinking_level,
-                            thinking_level_source=thinking_source,
-                            timeout_seconds=timeout_seconds,
-                            started=started,
-                            reasoning=reasoning,
-                            dropped_output_acc=dropped_output_est,
-                            sent_anchor=sent_anchor,
-                        )
-                    )
-                    if _pending_read_tool_call(tool_calls) or _native_completed_read_evidence(
-                        dict(session_result.get("native_activity") or {})
-                    ):
-                        break
-                if (
-                    not _pending_read_tool_call(tool_calls)
-                    and not _native_completed_read_evidence(
-                        dict(session_result.get("native_activity") or {})
-                    )
-                ):
-                    raise RuntimeError(
-                        "Antigravity ACP refused to provide the auditable source-read evidence required by "
-                        "the active review request; refusing to surface an ungrounded review as completed."
-                    )
-
-            turn_carried_media = bool(replay_image_blocks)
-            if (
-                not tool_calls
-                and not turn_carried_media
-                and not self._llm_backend_postprocessing
-            ):
-                missing_artifacts = _missing_claimed_scratch_artifacts(cleaned_text)
-                for _artifact_attempt in range(_MAX_ARTIFACT_CLAIM_CORRECTIONS):
-                    if not missing_artifacts:
-                        break
-                    remaining = timeout_seconds - (time.monotonic() - started)
-                    if remaining <= 0:
-                        break
-                    missing_lines = "\n".join(f"- {path}" for path in missing_artifacts)
-                    correction_prompt = (
-                        f"{_ARTIFACT_CLAIM_CORRECTION}\n\n"
-                        f"Fresh filesystem verification says these claimed paths are missing:\n{missing_lines}"
-                    )
-                    correction_full_prompt = (
-                        f"{full_prompt_text}\n\nPrevious final answer (not accepted):\n{cleaned_text}"
-                        f"\n\n{correction_prompt}"
-                    )
-                    dropped_output_est[0] += (
-                        estimate_tokens(cleaned_text)
-                        + estimate_tokens(reasoning or "")
-                        + estimate_tokens(correction_prompt)
-                        + sum(
-                            estimate_tokens(str(getattr(getattr(c, "function", None), "name", "") or ""))
-                            + estimate_tokens(str(getattr(getattr(c, "function", None), "arguments", "") or ""))
-                            for c in (tool_calls or [])
-                        )
-                    )
-                    prior_session_id = str(session_result.get("session_id") or "").strip()
-                    correction_result = {}
-                    logger.warning(
-                        "Antigravity ACP final answer claimed %d missing scratch artifact(s); "
-                        "requesting one grounded correction.",
-                        len(missing_artifacts),
-                    )
-                    response_text, reasoning = self._run_prompt(
-                        correction_prompt,
-                        timeout_seconds=remaining,
-                        model=model,
-                        affinity_key=affinity_key,
-                        resume_session_id=prior_session_id,
-                        full_prompt_text=correction_full_prompt,
-                        session_result=correction_result,
-                        image_blocks=(),
-                        replay_image_blocks=replay_image_blocks,
-                        thinking_level=requested_thinking_level,
-                        thinking_level_source=thinking_source,
-                        sent_anchor=sent_anchor,
-                    )
-                    if correction_result.get("session_rebuilt"):
-                        dropped_output_est[0] = 0
-                    tool_calls, cleaned_text, session_result, reasoning, _used = (
-                        self._extract_with_malformed_recovery(
-                            response_text,
-                            active_tools,
-                            session_result=correction_result,
-                            budget=remaining_malformed_budget,
-                            model=model,
-                            affinity_key=affinity_key,
-                            full_prompt_text=correction_full_prompt,
-                            replay_image_blocks=replay_image_blocks,
-                            thinking_level=requested_thinking_level,
-                            thinking_level_source=thinking_source,
-                            timeout_seconds=timeout_seconds,
-                            started=started,
-                            reasoning=reasoning,
-                            dropped_output_acc=dropped_output_est,
-                            sent_anchor=sent_anchor,
-                        )
-                    )
-                    if tool_calls:
-                        missing_artifacts = ()
-                        break
-                    missing_artifacts = _missing_claimed_scratch_artifacts(cleaned_text)
-                if missing_artifacts:
-                    missing_text = ", ".join(str(path) for path in missing_artifacts)
-                    raise RuntimeError(
-                        "Antigravity ACP final answer still claims scratch artifacts that do not exist "
-                        f"after grounded correction: {missing_text}"
-                    )
-
-            native_activity = dict(session_result.get("native_activity") or {})
-            native_failures = any(
-                str(item.get("status") or "").strip().lower() in {"failed", "error", "failure"}
-                for item in native_activity.get("native_tool_calls") or []
-                if isinstance(item, dict)
-            )
-            if (
-                not tool_calls
-                and _claims_completed_live_verification(cleaned_text)
-                and (_latest_tool_result_failed(request_messages) or native_failures)
             ):
                 raise RuntimeError(
-                    "Antigravity ACP final answer claimed completed live verification "
-                    "despite failed tool execution; refusing an unsupported PASS. "
-                    "Retry the failed tool or report verification incomplete."
+                    "Antigravity ACP refused to provide the auditable source-read evidence required by "
+                    "the active review request; refusing to surface an ungrounded review as completed."
                 )
 
-            _mint_unique_tool_call_ids(tool_calls, request_messages)
-            tool_bridge_activity = _tool_bridge_activity(
-                active_tools, request_messages, tool_calls
-            )
-            logger.info(
-                "Antigravity ACP Hermes tool bridge telemetry %s",
-                json.dumps(tool_bridge_activity, sort_keys=True, separators=(",", ":")),
-            )
-
-            for overlay in policy_overlays:
-                enforce = getattr(overlay, "enforce_filled_order_claim", None)
-                if enforce is not None:
-                    enforce(
-                        cleaned_text,
-                        request_messages,
-                        has_tool_calls=bool(tool_calls),
-                        render_content=_render_message_content,
+        turn_carried_media = bool(replay_image_blocks)
+        if (
+            not tool_calls
+            and not turn_carried_media
+            and not self._llm_backend_postprocessing
+        ):
+            missing_artifacts = _missing_claimed_scratch_artifacts(cleaned_text)
+            for _artifact_attempt in range(_MAX_ARTIFACT_CLAIM_CORRECTIONS):
+                if not missing_artifacts:
+                    break
+                remaining = timeout_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                missing_lines = "\n".join(f"- {path}" for path in missing_artifacts)
+                correction_prompt = (
+                    f"{_ARTIFACT_CLAIM_CORRECTION}\n\n"
+                    f"Fresh filesystem verification says these claimed paths are missing:\n{missing_lines}"
+                )
+                correction_full_prompt = (
+                    f"{full_prompt_text}\n\nPrevious final answer (not accepted):\n{cleaned_text}"
+                    f"\n\n{correction_prompt}"
+                )
+                dropped_output_est[0] += (
+                    estimate_tokens(cleaned_text)
+                    + estimate_tokens(reasoning or "")
+                    + estimate_tokens(correction_prompt)
+                    + sum(
+                        estimate_tokens(str(getattr(getattr(c, "function", None), "name", "") or ""))
+                        + estimate_tokens(str(getattr(getattr(c, "function", None), "arguments", "") or ""))
+                        for c in (tool_calls or [])
                     )
-
-            session_id = str(session_result.get("session_id") or "").strip()
-            resumed = bool(session_result.get("resumed"))
-            session_continuity = bool(
-                affinity_key
-                and session_id
-                and resumed
-                and resume_session_id
-                and prior_state is not None
-                and session_id == str(prior_state.session_id or "")
-            )
-            occupancy_est = (
-                prior_native_tokens
-                if session_continuity
-                else estimate_tokens(
-                    sent_anchor[0] if sent_anchor else full_prompt_text
                 )
-            )
-            occupancy_est += image_estimate_tokens(
-                len(image_blocks)
-                if (session_continuity and delta_messages is not None)
-                else len(replay_image_blocks)
-            )
-            usage_reasoning_est = estimate_tokens(reasoning or "")
-            usage_output_est = (
-                estimate_tokens(cleaned_text)
-                + usage_reasoning_est
-                + dropped_output_est[0]
-                + sum(
-                    estimate_tokens(str(getattr(getattr(call, "function", None), "name", "") or ""))
-                    + estimate_tokens(str(getattr(getattr(call, "function", None), "arguments", "") or ""))
-                    for call in (tool_calls or [])
+                prior_session_id = str(session_result.get("session_id") or "").strip()
+                correction_result = {}
+                logger.warning(
+                    "Antigravity ACP final answer claimed %d missing scratch artifact(s); "
+                    "requesting one grounded correction.",
+                    len(missing_artifacts),
                 )
-            )
-            native_tokens = min(
-                occupancy_est + usage_output_est,
-                _native_token_limit(model),
-            )
-            if affinity_key and session_id:
-                denied_request_fingerprint = ""
-                if session_result.get("permission_denied"):
-                    denied_request_msg = next(
-                        (
-                            message
-                            for message in reversed(request_messages)
-                            if isinstance(message, dict)
-                            and str(message.get("role") or "").strip().lower() == "user"
-                        ),
-                        None,
+                response_text, reasoning = self._run_prompt(
+                    correction_prompt,
+                    timeout_seconds=remaining,
+                    model=model,
+                    affinity_key=affinity_key,
+                    resume_session_id=prior_session_id,
+                    full_prompt_text=correction_full_prompt,
+                    session_result=correction_result,
+                    image_blocks=(),
+                    replay_image_blocks=replay_image_blocks,
+                    thinking_level=requested_thinking_level,
+                    thinking_level_source=thinking_source,
+                    sent_anchor=sent_anchor,
+                )
+                if correction_result.get("session_rebuilt"):
+                    dropped_output_est[0] = 0
+                tool_calls, cleaned_text, session_result, reasoning, _used = (
+                    self._extract_with_malformed_recovery(
+                        response_text,
+                        active_tools,
+                        session_result=correction_result,
+                        budget=remaining_malformed_budget,
+                        model=model,
+                        affinity_key=affinity_key,
+                        full_prompt_text=correction_full_prompt,
+                        replay_image_blocks=replay_image_blocks,
+                        thinking_level=requested_thinking_level,
+                        thinking_level_source=thinking_source,
+                        timeout_seconds=timeout_seconds,
+                        started=started,
+                        reasoning=reasoning,
+                        dropped_output_acc=dropped_output_est,
+                        sent_anchor=sent_anchor,
                     )
-                    if denied_request_msg is not None:
-                        denied_request_fingerprint = _message_fingerprint(denied_request_msg)
-                state = ACPConversationState(
-                    session_id=session_id,
-                    context_fingerprint=context_fingerprint,
-                    request_fingerprints=tuple(
-                        _message_fingerprint(message)
-                        for message in request_messages
+                )
+                if tool_calls:
+                    missing_artifacts = ()
+                    break
+                missing_artifacts = _missing_claimed_scratch_artifacts(cleaned_text)
+            if missing_artifacts:
+                missing_text = ", ".join(str(path) for path in missing_artifacts)
+                raise RuntimeError(
+                    "Antigravity ACP final answer still claims scratch artifacts that do not exist "
+                    f"after grounded correction: {missing_text}"
+                )
+
+        native_activity = dict(session_result.get("native_activity") or {})
+        native_failures = any(
+            str(item.get("status") or "").strip().lower() in {"failed", "error", "failure"}
+            for item in native_activity.get("native_tool_calls") or []
+            if isinstance(item, dict)
+        )
+        if (
+            not tool_calls
+            and _claims_completed_live_verification(cleaned_text)
+            and (_latest_tool_result_failed(request_messages) or native_failures)
+        ):
+            raise RuntimeError(
+                "Antigravity ACP final answer claimed completed live verification "
+                "despite failed tool execution; refusing an unsupported PASS. "
+                "Retry the failed tool or report verification incomplete."
+            )
+
+        _mint_unique_tool_call_ids(tool_calls, request_messages)
+        tool_bridge_activity = _tool_bridge_activity(
+            active_tools, request_messages, tool_calls
+        )
+        logger.info(
+            "Antigravity ACP Hermes tool bridge telemetry %s",
+            json.dumps(tool_bridge_activity, sort_keys=True, separators=(",", ":")),
+        )
+
+        for overlay in policy_overlays:
+            enforce = getattr(overlay, "enforce_filled_order_claim", None)
+            if enforce is not None:
+                enforce(
+                    cleaned_text,
+                    request_messages,
+                    has_tool_calls=bool(tool_calls),
+                    render_content=_render_message_content,
+                )
+
+        session_id = str(session_result.get("session_id") or "").strip()
+        resumed = bool(session_result.get("resumed"))
+        session_continuity = bool(
+            affinity_key
+            and session_id
+            and resumed
+            and resume_session_id
+            and prior_state is not None
+            and session_id == str(prior_state.session_id or "")
+        )
+        occupancy_est = (
+            prior_native_tokens
+            if session_continuity
+            else estimate_tokens(
+                sent_anchor[0] if sent_anchor else full_prompt_text
+            )
+        )
+        occupancy_est += image_estimate_tokens(
+            len(image_blocks)
+            if (session_continuity and delta_messages is not None)
+            else len(replay_image_blocks)
+        )
+        usage_reasoning_est = estimate_tokens(reasoning or "")
+        usage_output_est = (
+            estimate_tokens(cleaned_text)
+            + usage_reasoning_est
+            + dropped_output_est[0]
+            + sum(
+                estimate_tokens(str(getattr(getattr(call, "function", None), "name", "") or ""))
+                + estimate_tokens(str(getattr(getattr(call, "function", None), "arguments", "") or ""))
+                for call in (tool_calls or [])
+            )
+        )
+        native_tokens = min(
+            occupancy_est + usage_output_est,
+            _native_token_limit(model),
+        )
+        if affinity_key and session_id:
+            denied_request_fingerprint = ""
+            if session_result.get("permission_denied"):
+                denied_request_msg = next(
+                    (
+                        message
+                        for message in reversed(request_messages)
                         if isinstance(message, dict)
+                        and str(message.get("role") or "").strip().lower() == "user"
                     ),
-                    response_fingerprint=_response_fingerprint(cleaned_text, tool_calls),
-                    updated_at=time.time(),
-                    native_tokens=native_tokens,
-                    denied_request_fingerprint=denied_request_fingerprint,
-                    effective_model=str(session_result.get("effective_model") or ""),
+                    None,
                 )
-                conversation_registry.put(affinity_key, state)
+                if denied_request_msg is not None:
+                    denied_request_fingerprint = _message_fingerprint(denied_request_msg)
+            state = ACPConversationState(
+                session_id=session_id,
+                context_fingerprint=context_fingerprint,
+                request_fingerprints=tuple(
+                    _message_fingerprint(message)
+                    for message in request_messages
+                    if isinstance(message, dict)
+                ),
+                response_fingerprint=_response_fingerprint(cleaned_text, tool_calls),
+                updated_at=time.time(),
+                native_tokens=native_tokens,
+                denied_request_fingerprint=denied_request_fingerprint,
+                effective_model=str(session_result.get("effective_model") or ""),
+            )
+            conversation_registry.put(affinity_key, state)
 
-            native_reasoning_details = _native_tool_reasoning_details(native_activity)
-            message = SimpleNamespace(
-                content=cleaned_text,
-                tool_calls=tool_calls,
-                reasoning=reasoning or None,
-                reasoning_content=reasoning or None,
-                reasoning_details=native_reasoning_details or None,
-            )
-            # Issue #219: same gated anchor as the Parked engine — single-owner contract gates decide;
-            # measured occupancy replaces the estimate wholesale (no image add-on on top), provenance
-            # stamped by the builder below. Fallback keeps the previous local-estimate path untouched.
-            _occ_capture = session_result.get("context_occupancy")
-            occ_anchor = (
-                occupancy_anchor_tokens(_occ_capture.get("used"), _occ_capture.get("size"))
-                if isinstance(_occ_capture, dict) else None
-            )
-            # Issue #222: the bounded cache-hit ratio projection rides beside the gated anchor —
-            # same single-owner gate as the Parked engine; no anchor means no projection.
-            _pru = session_result.get("prompt_result_usage")
-            cache_projection = (
-                cache_ratio_tokens(occ_anchor, _pru.get("inputTokens"), _pru.get("cachedReadTokens"))
-                if occ_anchor is not None and isinstance(_pru, dict) else None
-            )
-            usage_prompt_est = occ_anchor if occ_anchor is not None else occupancy_est
-            completion = SimpleNamespace(
-                antigravity_native_activity=native_activity,
-                antigravity_tool_bridge=tool_bridge_activity,
-                antigravity_usage_telemetry=_build_usage_telemetry(
-                    model=session_result.get("effective_model") or model,
-                    session_id=session_id,
-                    turn_id_hash=session_result.get("turn_id_hash"),
-                    context_occupancy=session_result.get("context_occupancy"),
-                    turn_consumption=session_result.get("turn_consumption"),
-                ),
-                choices=[
-                    SimpleNamespace(
-                        message=message,
-                        finish_reason="tool_calls" if tool_calls else "stop",
-                    )
-                ],
-                usage=estimated_completion_usage(
-                    usage_prompt_est, usage_output_est, usage_reasoning_est,
-                    prompt_source=(PROMPT_SOURCE_USAGE_UPDATE if occ_anchor is not None
-                                   else PROMPT_SOURCE_LOCAL_ESTIMATE),
-                    cache_read_projection=cache_projection,
-                ),
-                model=session_result.get("effective_model") or model or "antigravity-acp",
-            )
-            result = completion_to_stream_chunks(completion) if stream else completion
-            return result
-        finally:
-            _cleanup_temp_video_files(temp_video_files)
+        native_reasoning_details = _native_tool_reasoning_details(native_activity)
+        message = SimpleNamespace(
+            content=cleaned_text,
+            tool_calls=tool_calls,
+            reasoning=reasoning or None,
+            reasoning_content=reasoning or None,
+            reasoning_details=native_reasoning_details or None,
+        )
+        # Issue #219: same gated anchor as the Parked engine — single-owner contract gates decide;
+        # measured occupancy replaces the estimate wholesale (no image add-on on top), provenance
+        # stamped by the builder below. Fallback keeps the previous local-estimate path untouched.
+        _occ_capture = session_result.get("context_occupancy")
+        occ_anchor = (
+            occupancy_anchor_tokens(_occ_capture.get("used"), _occ_capture.get("size"))
+            if isinstance(_occ_capture, dict) else None
+        )
+        # Issue #222: the bounded cache-hit ratio projection rides beside the gated anchor —
+        # same single-owner gate as the Parked engine; no anchor means no projection.
+        _pru = session_result.get("prompt_result_usage")
+        cache_projection = (
+            cache_ratio_tokens(occ_anchor, _pru.get("inputTokens"), _pru.get("cachedReadTokens"))
+            if occ_anchor is not None and isinstance(_pru, dict) else None
+        )
+        usage_prompt_est = occ_anchor if occ_anchor is not None else occupancy_est
+        completion = SimpleNamespace(
+            antigravity_native_activity=native_activity,
+            antigravity_tool_bridge=tool_bridge_activity,
+            antigravity_usage_telemetry=_build_usage_telemetry(
+                model=session_result.get("effective_model") or model,
+                session_id=session_id,
+                turn_id_hash=session_result.get("turn_id_hash"),
+                context_occupancy=session_result.get("context_occupancy"),
+                turn_consumption=session_result.get("turn_consumption"),
+            ),
+            choices=[
+                SimpleNamespace(
+                    message=message,
+                    finish_reason="tool_calls" if tool_calls else "stop",
+                )
+            ],
+            usage=estimated_completion_usage(
+                usage_prompt_est, usage_output_est, usage_reasoning_est,
+                prompt_source=(PROMPT_SOURCE_USAGE_UPDATE if occ_anchor is not None
+                               else PROMPT_SOURCE_LOCAL_ESTIMATE),
+                cache_read_projection=cache_projection,
+            ),
+            model=session_result.get("effective_model") or model or "antigravity-acp",
+        )
+        result = completion_to_stream_chunks(completion) if stream else completion
+        return result
 
     def _spawn(
         self,
@@ -1964,7 +1917,6 @@ class AntigravityACPClient:
             prompt_text,
             timeout_seconds=timeout_seconds,
             session_ctx_fn=self._session,
-            wire_media_blocks_fn=_wire_media_blocks,
             model=model,
             affinity_key=affinity_key,
             resume_session_id=resume_session_id,

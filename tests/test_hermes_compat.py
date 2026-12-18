@@ -7,7 +7,6 @@ import importlib
 import subprocess
 import sys
 import types
-from pathlib import Path
 
 import pytest
 
@@ -354,20 +353,6 @@ def test_unbound_hermes_process_keeps_launch_cwd_fallback_on_cwd_api_loss(monkey
     monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "agent.runtime_cwd", None)
     assert compat.resolve_agent_cwd() is None
-
-
-def test_video_cache_fallback_requires_an_explicit_home(monkeypatch):
-    _, compat = _compat(monkeypatch)
-    monkeypatch.setitem(sys.modules, "hermes_constants", None)
-    monkeypatch.delenv("HERMES_HOME", raising=False)
-    monkeypatch.delenv("HOME", raising=False)
-    assert compat.get_hermes_home_for_video() is None
-
-    monkeypatch.setenv("HOME", "/profile/home")
-    assert compat.get_hermes_home_for_video() == Path("/profile/home/.hermes")
-
-    monkeypatch.setenv("HERMES_HOME", "$HOME/selected-profile")
-    assert compat.get_hermes_home_for_video() == Path("/profile/home/selected-profile")
 
 
 def test_missing_session_and_optional_context_apis_fall_back_without_cross_imports(

@@ -56,12 +56,6 @@ why this plugin's missing audio mapping had zero user-visible impact.
 | Audio | `audio: true` | only with a known-capability verdict; unknown lanes → text hint | **no** — unmapped parts would fall through to text fallback | Dormant on both sides |
 | Video | not declared | frames (images) + soundtrack-as-audio decision | frames ride the image path; Parked sends no direct video blocks | Partial: visuals only, via frames |
 
-> The opt-in Replay engine has a separate native-video path: with
-> `HERMES_ANTIGRAVITY_ACP_NATIVE_VIDEO=1`, `replay/acp_transport.py` turns
-> video-attachment note cache paths into ACP `resource_link` blocks for
-> `.mp4`/`.mov`/`.webm` (≤2 blocks, ≤50 MiB each, ≤24 h old). The default Parked
-> engine has no such path.
-
 Image wire shape produced by this plugin (`_Images.blocks()` in
 `hermes-plugin/antigravity-acp/parked/conversation.py`): each prompt interleaves
 text blocks with `{"type": "image", "mimeType": ..., "data": ...}` blocks placed

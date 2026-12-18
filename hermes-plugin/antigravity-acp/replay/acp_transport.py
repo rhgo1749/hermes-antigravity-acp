@@ -7,8 +7,6 @@ preserving all external contracts and test monkeypatch seams.
 
 from __future__ import annotations
 
-import atexit
-import base64
 import contextlib
 import contextvars
 import hashlib
@@ -18,8 +16,6 @@ import logging
 import os
 import queue
 import re
-import secrets
-import stat
 import subprocess
 import tempfile
 import threading
@@ -29,7 +25,6 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from .. import cgroup_containment
 from ..bridge import render_tool_bridge_sections
@@ -39,7 +34,6 @@ from ..hermes_compat import (
     build_hermes_subprocess_env,
     get_file_read_safety,
     get_hermes_home,
-    get_hermes_home_for_video,
     get_nt_namespace_error,
     get_runtime_session_env,
     hermes_runtime_present,
@@ -1541,346 +1535,6 @@ def _image_blocks_for_messages(
     return blocks
 
 
-def _message_text_parts(message: dict[str, Any]) -> list[str]:
-    content = message.get("content")
-    if isinstance(content, str):
-        return [content]
-    if isinstance(content, list):
-        return [
-            str(part.get("text") or "")
-            for part in content
-            if isinstance(part, dict) and str(part.get("type") or "").lower() == "text"
-        ]
-    return []
-
-
-def _latest_user_index(messages: list[dict[str, Any]]) -> int | None:
-    return next(
-        (
-            index
-            for index in range(len(messages) - 1, -1, -1)
-            if isinstance(messages[index], dict)
-            and str(messages[index].get("role") or "").strip().lower() == "user"
-        ),
-        None,
-    )
-
-
-_VIDEO_ATTACHMENT_NOTE_RE = re.compile(
-    r"\[The user sent a video attachment: '[^']*'\.\s*"
-    r"It is saved at:\s*(?P<path>[^\s'\"\]]+)\."
-    r"\s*Its content is not inlined here\."
-)
-_NATIVE_VIDEO_MIMES = {
-    ".mp4": "video/mp4",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
-}
-_NATIVE_VIDEO_EXT_BY_MIME = {
-    "video/mp4": ".mp4",
-    "video/quicktime": ".mov",
-    "video/webm": ".webm",
-}
-_MAX_NATIVE_VIDEO_BLOCKS = 2
-_MAX_NATIVE_VIDEO_BYTES = 50 * 1024 * 1024
-_MAX_NATIVE_VIDEO_AGE_SECONDS = 24 * 3600
-_ACTIVE_TEMP_VIDEO_FILES: set[Path] = set()
-
-
-def _cleanup_temp_video_files(paths: Any) -> None:
-    for item in list(paths or ()):
-        if isinstance(item, (str, Path)):
-            p = Path(item)
-            _ACTIVE_TEMP_VIDEO_FILES.discard(p)
-            with contextlib.suppress(OSError):
-                if p.is_file() or p.is_symlink():
-                    p.unlink(missing_ok=True)
-
-
-atexit.register(lambda: _cleanup_temp_video_files(list(_ACTIVE_TEMP_VIDEO_FILES)))
-
-
-def _native_video_cache_root() -> Path | None:
-    """The video cache directory of the current Hermes home/profile."""
-    home = get_hermes_home_for_video()
-    if home is None:
-        return None
-    return home / "cache" / "videos"
-
-
-def validated_video_resource_link(
-    path_str: str, *, max_bytes: int | None = None
-) -> dict[str, str] | None:
-    """Turn a note's cache path into a safe ACP resource_link block, or None."""
-    if os.environ.get("HERMES_ANTIGRAVITY_ACP_NATIVE_VIDEO", "").strip() != "1":
-        return None
-    byte_cap = _MAX_NATIVE_VIDEO_BYTES if max_bytes is None else max_bytes
-    path = Path(path_str)
-    if not path.is_absolute() or ".." in path.parts:
-        return None
-    if path.suffix.lower() not in _NATIVE_VIDEO_MIMES:
-        return None
-    try:
-        stat_result = path.lstat()
-    except (OSError, ValueError):
-        return None
-    if not stat.S_ISREG(stat_result.st_mode):
-        return None
-    if not 0 < stat_result.st_size <= byte_cap:
-        return None
-    now = time.time()
-    if stat_result.st_mtime > now + 300 or now - stat_result.st_mtime > _MAX_NATIVE_VIDEO_AGE_SECONDS:
-        return None
-    try:
-        real = path.resolve(strict=True)
-        root = _native_video_cache_root()
-    except (OSError, ValueError):
-        return None
-    if root is None:
-        return None
-    try:
-        root = root.resolve(strict=False)
-    except (OSError, ValueError):
-        return None
-    if real.parent != root or str(real) != str(path):
-        return None
-    try:
-        final_stat = path.lstat()
-    except (OSError, ValueError):
-        return None
-    if not stat.S_ISREG(final_stat.st_mode) or (
-        stat_result.st_dev,
-        stat_result.st_ino,
-        stat_result.st_size,
-        stat_result.st_mtime_ns,
-        stat_result.st_ctime_ns,
-    ) != (
-        final_stat.st_dev,
-        final_stat.st_ino,
-        final_stat.st_size,
-        final_stat.st_mtime_ns,
-        final_stat.st_ctime_ns,
-    ):
-        return None
-    return {
-        "type": "resource_link",
-        "uri": "file://" + quote(str(real), safe="/"),
-        "name": real.name,
-        "mimeType": _NATIVE_VIDEO_MIMES[real.suffix.lower()],
-        "_hermes_source_path": str(real),
-        "_hermes_identity": ":".join(
-            str(value)
-            for value in (
-                final_stat.st_dev,
-                final_stat.st_ino,
-                final_stat.st_size,
-                final_stat.st_mtime_ns,
-                final_stat.st_ctime_ns,
-            )
-        ),
-    }
-
-
-def _wire_media_blocks(
-    blocks: tuple[dict[str, str], ...] | list[dict[str, str]],
-    *,
-    max_bytes: int | None = None,
-) -> list[dict[str, str]]:
-    """Revalidate path identity immediately before session/prompt serialization."""
-    result: list[dict[str, str]] = []
-    for block in blocks:
-        source_path = block.get("_hermes_source_path")
-        expected_identity = block.get("_hermes_identity")
-        if source_path and expected_identity:
-            current = validated_video_resource_link(source_path, max_bytes=max_bytes)
-            if current is None or current.get("_hermes_identity") != expected_identity:
-                logger.warning("Skipping native video changed before ACP prompt serialization.")
-                continue
-            result.append(
-                {key: current[key] for key in ("type", "uri", "name", "mimeType")}
-            )
-        elif block.get("type") == "resource_link":
-            logger.warning("Skipping native video resource_link without local validation metadata.")
-        else:
-            result.append(block)
-    return result
-
-
-def _materialize_video_data_url(
-    mime: str,
-    data: bytes,
-    *,
-    temp_files: list[Path] | None = None,
-    max_bytes: int | None = None,
-) -> dict[str, str] | None:
-    """Safely write decoded video bytes to current profile's cache and return resource_link."""
-    if os.environ.get("HERMES_ANTIGRAVITY_ACP_NATIVE_VIDEO", "").strip() != "1":
-        return None
-    byte_cap = _MAX_NATIVE_VIDEO_BYTES if max_bytes is None else max_bytes
-    if not (0 < len(data) <= byte_cap):
-        return None
-    ext = _NATIVE_VIDEO_EXT_BY_MIME.get(mime)
-    if not ext:
-        return None
-    root = _native_video_cache_root()
-    if root is None:
-        return None
-    try:
-        root = root.resolve(strict=False)
-        root.mkdir(parents=True, exist_ok=True)
-        token = secrets.token_hex(16)
-        temp_name = f"video_data_{os.getpid()}_{time.time_ns()}_{token}{ext}"
-        temp_path = root / temp_name
-        fd = os.open(str(temp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with open(fd, "wb", closefd=True) as fh:
-                fh.write(data)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            with contextlib.suppress(OSError):
-                temp_path.unlink(missing_ok=True)
-            return None
-    except (OSError, ValueError):
-        return None
-
-    block = validated_video_resource_link(str(temp_path), max_bytes=max_bytes)
-    if block is None:
-        with contextlib.suppress(OSError):
-            temp_path.unlink(missing_ok=True)
-        return None
-
-    _ACTIVE_TEMP_VIDEO_FILES.add(temp_path)
-    if temp_files is not None:
-        temp_files.append(temp_path)
-    return block
-
-
-def _extract_video_data_urls(
-    content: Any, *, max_bytes: int | None = None
-) -> list[tuple[str, bytes]]:
-    """Extract (mime_type, raw_bytes) from structured content parts."""
-    byte_cap = _MAX_NATIVE_VIDEO_BYTES if max_bytes is None else max_bytes
-    results: list[tuple[str, bytes]] = []
-
-    def extract_part(part: Any) -> None:
-        if not isinstance(part, dict):
-            return
-        part_type = str(part.get("type") or "").strip().lower()
-        url = ""
-        if part_type == "video_url":
-            video = part.get("video_url")
-            if isinstance(video, dict):
-                url = str(video.get("url") or "")
-            elif isinstance(video, str):
-                url = video
-            if not url:
-                url = str(part.get("url") or "")
-        elif part_type == "video":
-            if "data" in part and ("mimeType" in part or "mime_type" in part):
-                mime = str(part.get("mimeType") or part.get("mime_type") or "").strip().lower()
-                data_str = str(part.get("data") or "").strip()
-                if mime in _NATIVE_VIDEO_EXT_BY_MIME and data_str:
-                    try:
-                        raw = base64.b64decode(data_str, validate=True)
-                        if 0 < len(raw) <= byte_cap:
-                            results.append((mime, raw))
-                    except Exception:
-                        pass
-                return
-            url = str(part.get("url") or "")
-        else:
-            return
-
-        if not url.startswith("data:"):
-            return
-
-        match = _DATA_IMAGE_RE.match(url)
-        if match is None:
-            return
-        mime = match.group(1).lower()
-        if mime not in _NATIVE_VIDEO_EXT_BY_MIME:
-            return
-        try:
-            b64_payload = url.split(",", 1)[1].strip()
-            raw = base64.b64decode(b64_payload, validate=True)
-            if 0 < len(raw) <= byte_cap:
-                results.append((mime, raw))
-        except Exception:
-            pass
-
-    def extract_content(value: Any) -> None:
-        if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
-            try:
-                value = json.loads(value)
-            except json.JSONDecodeError:
-                return
-        if isinstance(value, list):
-            for part in value:
-                extract_part(part)
-            return
-        if not isinstance(value, dict):
-            return
-        if str(value.get("type") or "").lower() in {"video_url", "video"}:
-            extract_part(value)
-            return
-        nested = value.get("content")
-        if value.get("_multimodal") is True or isinstance(nested, list):
-            extract_content(nested)
-
-    extract_content(content)
-    return results
-
-
-def video_blocks_for_messages(
-    messages: list[dict[str, Any]],
-    *,
-    temp_files: list[Path] | None = None,
-    max_bytes: int | None = None,
-) -> list[dict[str, str]]:
-    """resource_link blocks for videos attached to the active (latest) user turn."""
-    latest_user = _latest_user_index(messages)
-    if latest_user is None:
-        return []
-    blocks: list[dict[str, str]] = []
-    seen: set[str] = set()
-    seen_hashes: set[str] = set()
-    for message in messages[latest_user:]:
-        if not isinstance(message, dict):
-            continue
-        role = str(message.get("role") or "").strip().lower()
-        if role not in {"user", "tool"}:
-            continue
-        for text in _message_text_parts(message):
-            for match in _VIDEO_ATTACHMENT_NOTE_RE.finditer(text):
-                block = validated_video_resource_link(
-                    match.group("path"), max_bytes=max_bytes
-                )
-                if block is None or block["uri"] in seen:
-                    continue
-                seen.add(block["uri"])
-                blocks.append(block)
-                if len(blocks) >= _MAX_NATIVE_VIDEO_BLOCKS:
-                    return blocks
-        for mime, raw_bytes in _extract_video_data_urls(
-            message.get("content"), max_bytes=max_bytes
-        ):
-            content_hash = hashlib.sha256(raw_bytes).hexdigest()
-            if content_hash in seen_hashes:
-                continue
-            seen_hashes.add(content_hash)
-            block = _materialize_video_data_url(
-                mime, raw_bytes, temp_files=temp_files, max_bytes=max_bytes
-            )
-            if block is None or block["uri"] in seen:
-                continue
-            seen.add(block["uri"])
-            blocks.append(block)
-            if len(blocks) >= _MAX_NATIVE_VIDEO_BLOCKS:
-                return blocks
-    return blocks
-
-
 def _resume_session_missing(exc: BaseException) -> bool:
     text = str(exc).lower()
     return (
@@ -2802,7 +2456,6 @@ def run_prompt_once(
     *,
     timeout_seconds: float,
     session_ctx_fn: Callable[..., Any],
-    wire_media_blocks_fn: Callable[[tuple[dict[str, str], ...] | list[dict[str, str]]], list[dict[str, str]]] = _wire_media_blocks,
     model: str | None = None,
     affinity_key: str = "",
     resume_session_id: str = "",
@@ -3012,14 +2665,13 @@ def run_prompt_once(
                 requested_model=requested_model or None,
                 effective_model=effective_model,
             )
-        wire_media_blocks = wire_media_blocks_fn(image_blocks)
         try:
             prompt_result = request(
                 "session/prompt",
                 {
                     "sessionId": session_id,
                     "prompt": [
-                        *wire_media_blocks,
+                        *image_blocks,
                         {"type": "text", "text": prompt_text},
                     ],
                 },

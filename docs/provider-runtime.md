@@ -3,7 +3,7 @@
 Detailed runtime behavior of `hermes-plugin/antigravity-acp/`,
 moved out of the README. These behaviors are code-verified and covered by the
 credential-free suites (`tests/test_standalone_client.py`,
-`tests/test_native_video_blocks.py`, `tests/test_native_permission_policy.py`,
+`tests/test_native_permission_policy.py`,
 `tests/test_usage_telemetry_contract.py`, and siblings).
 
 ## ACP session flow
@@ -87,40 +87,6 @@ history/tool frontier), the prompt separates authoritative
 `ACTIVE_REQUEST`, and already-completed `ACTIVE_REQUEST_PROGRESS`. Older
 `User:` blocks are explicitly non-active so a long replay cannot silently
 resurrect a completed task.
-
-## Native Telegram video (opt-in; trust warning)
-
-Telegram's inbound path currently passes a video to the model client as a text
-note plus a local cache path. This provider can convert that note to an ACP
-`resource_link`, which the official Antigravity server resolves as native
-video (including its audio track). It is **disabled by default**. Enable it
-only by setting `HERMES_ANTIGRAVITY_ACP_NATIVE_VIDEO=1` in the Hermes process
-environment; any other or missing value disables it.
-
-This is not authenticated attachment provenance: `request_messages` exposes
-the note as user text, and a sender who can type that text can point it at any
-video in the same profile's allowed cache. Cache-path checks block arbitrary
-outside paths and symlinks, but do **not** prove Hermes Core created the note.
-Do not opt in for a shared Hermes home, multiple mutually-untrusted users, or
-any deployment where one user must not cause another user's cached video to be
-sent to the model. Even in a single-user home, enabling this allows a
-user-authored message to cause processing of any allowed cached video; the
-plugin cannot authenticate that it is the file Telegram attached.
-
-The plugin rechecks the file's inode/size/timestamps immediately before
-sending the ACP prompt. ACP `resource_link` carries a pathname, not a pinned
-file handle, so a same-UID process can still replace it in the final
-check-to-open window inside the official server. This mitigation narrows but
-cannot remove that TOCTOU risk; the official server protocol is unchanged.
-
-The allowlist is limited to regular `.mp4`, `.mov`, and `.webm` files directly
-inside the current Hermes home's `cache/videos`, at most 50 MiB and 24 hours
-old, and at most two per turn. Only the newest user message is scanned. A
-resumed ACP session may retain media already consumed in its earlier prompt;
-new continuation deltas do not reattach prior videos. If a file disappears or
-changes after extraction, a retry drops it; a fresh replay with the same note
-and a replacement file at the same path cannot prove it is the original
-upload.
 
 ## Web research bridge (provider mode)
 
