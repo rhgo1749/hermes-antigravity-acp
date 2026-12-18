@@ -20,8 +20,8 @@ description: >-
   Google sign-in (oauth-personal / oauth-business / gemini-api-key /
   agent-platform) happens inside Google's own runtime, never through keys
   this plugin reads; the plugin holds no credentials.  Operational overrides
-  HERMES_ANTIGRAVITY_ACP_COMMAND/_ARGS (launch target), _NATIVE_VIDEO /
-  _NATIVE_TOKEN_LIMIT / _ROTATION_FRACTION (multimodal and context policy),
+  HERMES_ANTIGRAVITY_ACP_COMMAND/_ARGS (launch target),
+  _NATIVE_TOKEN_LIMIT / _ROTATION_FRACTION (context policy),
   _STATE_FILE / _STATE_TTL_SECONDS / _STATE_MAX_ENTRIES /
   _LIMIT_STATE_FILE / _LIMIT_TTL_SECONDS (session and rate-limit state
   under the active profile home), and _RATE_LIMIT_RETRIES are all optional.

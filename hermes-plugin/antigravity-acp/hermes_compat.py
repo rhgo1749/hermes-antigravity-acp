@@ -76,21 +76,6 @@ def get_hermes_home() -> Path:
     return Path(resolve_home())
 
 
-def get_hermes_home_for_video() -> Path | None:
-    """Resolve a video-cache root only when the home is established safely."""
-    try:
-        from hermes_constants import get_hermes_home as resolve_home
-    except (ImportError, AttributeError):
-        configured = os.environ.get("HERMES_HOME", "").strip()
-        if configured:
-            return Path(os.path.expandvars(os.path.expanduser(configured)))
-        base_home = os.environ.get("HOME", "").strip()
-        if not base_home:
-            return None
-        return Path(base_home) / ".hermes"
-    return Path(resolve_home())
-
-
 def build_hermes_subprocess_env() -> dict[str, str] | None:
     """Ask Hermes' credential-aware environment policy; None selects the safe local allowlist.
 

@@ -2460,18 +2460,15 @@ def test_acp_transport_client_reexports_and_monkeypatch_seams(monkeypatch, tmp_p
     assert handled is True
     assert seen_updates == [{"sessionUpdate": "usage_update", "used": 12, "size": 100}]
 
-    # 3. _run_prompt delegates through _run_prompt_once and _run_prompt_once uses _wire_media_blocks.
-    seen_media: list[tuple[dict[str, str], ...]] = []
-    monkeypatch.setattr(
-        client_module,
-        "_wire_media_blocks",
-        lambda blocks: (seen_media.append(tuple(blocks)), [])[-1],
-    )
+    # 3. _run_prompt delegates through _run_prompt_once; media blocks ride the
+    # session/prompt content list unchanged, immediately before the text block.
+    seen_prompts: list[list[dict[str, str]]] = []
 
     class _FakeSessionCtx:
         def __enter__(self):
             def fake_request(method, params=None, **_kwargs):
                 if method == "session/prompt":
+                    seen_prompts.append(list(params.get("prompt") or ()))
                     return {"stopReason": "end_turn"}
                 return {"sessionId": "sess-seam-1"}
 
@@ -2494,4 +2491,7 @@ def test_acp_transport_client_reexports_and_monkeypatch_seams(monkeypatch, tmp_p
     )
     assert answer == ""
     assert session_result.get("session_id") == "sess-seam-1"
-    assert seen_media == [({"type": "image", "mimeType": "image/png", "data": "abc"},)]
+    (prompt_blocks,) = seen_prompts
+    assert [block.get("type") for block in prompt_blocks] == ["image", "text"]
+    assert prompt_blocks[0] == {"type": "image", "mimeType": "image/png", "data": "abc"}
+    assert "hello seam" in str(prompt_blocks[-1].get("text"))
