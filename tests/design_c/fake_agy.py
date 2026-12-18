@@ -250,8 +250,9 @@ def main():
             state["prompted"].add(sid)
             text = "".join(b.get("text", "") for b in params["prompt"] if b.get("type") == "text")
             images = [b.get("mimeType") for b in params["prompt"] if b.get("type") == "image"]
+            audios_seen = [b.get("mimeType") for b in params["prompt"] if b.get("type") == "audio"]
             n = sum(1 for line in open(LOG) if '"ev": "prompt"' in line) if LOG and __import__("os").path.exists(LOG) else 0
-            log(ev="prompt", sid=sid, n=n, text=text, images=images)
+            log(ev="prompt", sid=sid, n=n, text=text, images=images, audios=audios_seen)
             script = B.get("script", [])
             steps = script[n] if n < len(script) else [{"text": "ok"}]
             token = {"cancelled": False, "done": False, "rid": rid}
