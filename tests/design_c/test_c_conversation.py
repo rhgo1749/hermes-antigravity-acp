@@ -66,6 +66,68 @@ def test_two_hop_turn_is_one_prompt_then_continue_sends_only_the_delta(tmp_path)
         conv.close()
 
 
+def test_history_rewrite_during_held_tools_replays_without_reexecuting(tmp_path):
+    store = tmp_path / "parked-sessions.json"
+    conv, log = make_conv(
+        tmp_path,
+        [
+            [
+                {"call": {"name": "fetch", "arguments": {"k": "a"}}},
+                {"call": {"name": "fetch", "arguments": {"k": "b"}}},
+                {"text": "finished"},
+            ],
+            [{"text": "replayed"}],
+        ],
+        resume_store_path=store,
+        resume_scope="scope-1",
+    )
+    try:
+        msgs = [
+            SYS,
+            {"role": "user", "content": "old request"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "current query"},
+        ]
+        r1 = conv.run(msgs, TOOLS, "fake-model-a")
+        assert len(r1["tool_calls"]) == 1
+        first_tool = asst(r1["tool_calls"])
+        first_result = tool_rows(r1["tool_calls"], ["A"])
+
+        # Compact the prior exchange while preserving the active query and tool tail.
+        rewritten = [
+            SYS,
+            {"role": "user", "content": "SUMMARY-MARKER-260"},
+            {"role": "user", "content": "current query"},
+            first_tool,
+            *first_result,
+        ]
+        r2 = conv.run(rewritten, TOOLS, "fake-model-a")
+        assert len(r2["tool_calls"]) == 1
+        msgs = [*rewritten, asst(r2["tool_calls"]), *tool_rows(r2["tool_calls"], ["B"])]
+        r3 = conv.run(msgs, TOOLS, "fake-model-a")
+        assert r3["tool_calls"] == [] and r3["text"] == "finished"
+        raw_checkpoint = json.loads(store.read_text(encoding="utf-8"))
+        assert any(entry["prefix_drifted"] for entry in raw_checkpoint["entries"].values())
+
+        msgs += [
+            {"role": "assistant", "content": "finished"},
+            {"role": "user", "content": "follow up"},
+        ]
+        r4 = conv.run(msgs, TOOLS, "fake-model-a")
+        assert r4["text"] == "replayed"
+        raw_after_replay = json.loads(store.read_text(encoding="utf-8"))
+        assert not any(entry["prefix_drifted"] for entry in raw_after_replay["entries"].values())
+
+        ev = events(log)
+        prompts = [e for e in ev if e["ev"] == "prompt"]
+        assert len(prompts) == 2
+        assert prompts[0]["sid"] != prompts[1]["sid"]
+        assert "SUMMARY-MARKER-260" in prompts[1]["text"]
+        assert [e["text"] for e in ev if e["ev"] == "answer"] == ["A", "B"]
+    finally:
+        conv.close()
+
+
 def test_deadline_retires_and_replay_guard_blocks_reissue(tmp_path):
     conv, log = make_conv(tmp_path, [
         [{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "never"}],

@@ -1779,6 +1779,7 @@ class Conversation:
                 and self.view.consumed == 0
                 and not self.view.retired
                 and disk_ckpt is not None
+                and not (disk_ckpt or {}).get("prefix_drifted", False)
                 and self._disk_resume_eligible()
             ):
                 msgs_clean = [m for m in messages if isinstance(m, dict)]
@@ -1813,6 +1814,7 @@ class Conversation:
                 decision.kind = "replay"  # no session, or the held calls were already answered
             if decision.kind == "replay" and self.view.consumed and not why:
                 why = ("session retired (" + self.retire_reason + ")" if self.view.retired
+                       else "history prefix drifted; replay required" if self.view.prefix_drifted
                        else explain_mismatch(messages, list(self.view.seen)))
             if only is not None and decision.kind not in only:
                 return {"declined": decision.kind, "why": why}
@@ -1828,6 +1830,10 @@ class Conversation:
                 self._ckpt_persisted = False
             self.owner_token = token
             if decision.kind == "resume_held":
+                self.view = replace(
+                    self.view,
+                    prefix_drifted=self.view.prefix_drifted or decision.prefix_drifted,
+                )
                 gen = self.gen
                 # Atomically rebind usage attribution and snapshot pre-rebind frames
                 # under session._usage_lock so reader admission and handoff never
@@ -2913,7 +2919,12 @@ class Conversation:
                     # Issue #201: tool activity handed off this turn suppresses automatic
                     # in-turn failover for a later vendor-quota refusal (#81-class invariant).
                     self._turn_tool_activity = True
-                    self.view = view_after(messages, handed_out=tuple(c.id for c in calls), live=True)
+                    self.view = view_after(
+                        messages,
+                        handed_out=tuple(c.id for c in calls),
+                        live=True,
+                        prefix_drifted=self.view.prefix_drifted,
+                    )
                     turn_usage = self._turn_usage(calls)
                     if self.stateless:
                         retired_usage = self._retire("stateless-handout")  # children continue through replay (component 9)
@@ -2977,7 +2988,7 @@ class Conversation:
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals = set(), 0
-                    self.view = view_after(messages)
+                    self.view = view_after(messages, prefix_drifted=self.view.prefix_drifted)
                     if self.server is not None:
                         self.server.clear_completed()
                     # completion.usage carries the adapter-local estimate
@@ -2995,6 +3006,7 @@ class Conversation:
                             "scope": self._resume_scope,
                             "consumed": self.view.consumed,
                             "prefix_fp": self.view.prefix_fp,
+                            "prefix_drifted": self.view.prefix_drifted,
                             "tools_fp": hashlib.sha256(self.tools_fp.encode("utf-8")).hexdigest(),
                             "model": self.model,
                             "effective_model": self.session.effective_model,

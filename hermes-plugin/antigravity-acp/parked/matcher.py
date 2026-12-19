@@ -38,6 +38,7 @@ class TurnView:
     handed_out: tuple[str, ...] = ()  # H: call ids returned to Hermes as tool_calls, not yet answered
     live: bool = False  # a prompt is in flight or parked
     retired: bool = False  # the session was cancelled and must never be prompted again
+    prefix_drifted: bool = False  # the native session missed a rewritten history prefix; replay before continue
 
 
 @dataclass
@@ -46,6 +47,7 @@ class Decision:
     delta: list[dict[str, Any]] = field(default_factory=list)
     tool_results: dict[str, Any] = field(default_factory=dict)  # call id -> raw tool content (resume_held)
     steer_messages: list[dict[str, Any]] = field(default_factory=list)  # out-of-band /steer user rows after tool rows
+    prefix_drifted: bool = False  # resume_held observed a rewritten prefix; replay at the next safe boundary
 
 
 IMAGE_PART_TYPES = ("image", "image_url", "input_image")
@@ -150,12 +152,13 @@ def fingerprint(messages: list[dict[str, Any]]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def view_after(messages: list[dict[str, Any]], *, handed_out: tuple[str, ...] = (), live: bool = False) -> TurnView:
+def view_after(messages: list[dict[str, Any]], *, handed_out: tuple[str, ...] = (), live: bool = False,
+               prefix_drifted: bool = False) -> TurnView:
     """The view once a prompt step ends: Hermes will append one assistant message (text, or tool_calls = H)."""
     pending = {"role": "assistant", "tool_calls": [{"id": i} for i in handed_out]}
     seen = [*[m for m in messages if isinstance(m, dict)], pending]
     return TurnView(consumed=len(seen), prefix_fp=fingerprint(seen), handed_out=handed_out, live=live,
-                    seen=tuple(project(m) for m in seen))
+                    seen=tuple(project(m) for m in seen), prefix_drifted=prefix_drifted)
 
 
 def is_guest_shape(messages: list[dict[str, Any]], tools: list[Any] | None) -> bool:
@@ -267,8 +270,6 @@ def classify(messages: list[dict[str, Any]], view: TurnView | None, tools: list[
                     }
                     is_expanded = True
             if matched_results is not None:
-                if not non_tool_tail:
-                    return Decision("resume_held", tool_results=matched_results)
                 prefix_ok = (
                     (last_call == view.consumed - 1
                      and len(view.seen) >= view.consumed
@@ -276,17 +277,28 @@ def classify(messages: list[dict[str, Any]], view: TurnView | None, tools: list[
                     if is_expanded
                     else (len(msgs) > view.consumed and fingerprint(msgs[:view.consumed]) == view.prefix_fp)
                 )
-                if all(_is_steer_user_message(m) for m in non_tool_tail) and prefix_ok:
-                    return Decision("resume_held", tool_results=matched_results, steer_messages=non_tool_tail)
+                if not non_tool_tail:
+                    return Decision(
+                        "resume_held",
+                        tool_results=matched_results,
+                        prefix_drifted=view.prefix_drifted or not prefix_ok,
+                    )
+                if all(_is_steer_user_message(m) for m in non_tool_tail) and (prefix_ok or view.prefix_drifted):
+                    return Decision(
+                        "resume_held",
+                        tool_results=matched_results,
+                        steer_messages=non_tool_tail,
+                        prefix_drifted=view.prefix_drifted or not prefix_ok,
+                    )
     if len(msgs) <= view.consumed or fingerprint(msgs[:view.consumed]) != view.prefix_fp:
-        return Decision("replay")
+        return Decision("replay", prefix_drifted=view.prefix_drifted)
     delta = msgs[view.consumed:]
     if not any(m.get("role") == "user" for m in delta):
-        return Decision("replay", delta=delta)  # e.g. detached tool rows after a cancel, or a dropped call
+        return Decision("replay", delta=delta, prefix_drifted=view.prefix_drifted)  # e.g. detached tool rows after a cancel, or a dropped call
     if view.live:
         return Decision("supersede", delta=delta)
-    if view.retired or view.handed_out:
-        return Decision("replay", delta=delta)
+    if view.retired or view.handed_out or view.prefix_drifted:
+        return Decision("replay", delta=delta, prefix_drifted=view.prefix_drifted)
     return Decision("continue", delta=delta)
 
 

@@ -432,6 +432,7 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
     fence = str(raw.get("fence") or "").strip()
     consumed = raw.get("consumed")
     updated_at = raw.get("updated_at")
+    prefix_drifted = raw.get("prefix_drifted", False)
     if (
         not session_id
         or not prefix_fp
@@ -440,6 +441,7 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
         or not isinstance(consumed, int)
         or isinstance(consumed, bool)
         or consumed <= 0
+        or not isinstance(prefix_drifted, bool)
         or not nonnegative_usage_number(updated_at)
         or updated_at <= 0
     ):
@@ -464,6 +466,7 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
         "scope": scope,
         "consumed": consumed,
         "prefix_fp": prefix_fp,
+        "prefix_drifted": prefix_drifted,
         "tools_fp": tools_fp,
         "model": str(raw.get("model") or ""),
         "effective_model": str(raw.get("effective_model") or "").strip(),
