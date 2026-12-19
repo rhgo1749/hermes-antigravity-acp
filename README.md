@@ -29,7 +29,7 @@ or emulates Google OAuth tokens.
 
 | Topic | Status |
 |---|---|
-| Current release | [v0.13.5](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.5), default unified CLI 1.5.32; standalone opt-out ACP server 1.5.2 |
+| Current release | [v0.13.6](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.6), default unified CLI 1.5.32; standalone opt-out ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v1.0.0 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
 | Catalog (checked 2026-12-18) | Listed for Linux, macOS, and Windows at 0.12.3; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
@@ -45,7 +45,7 @@ No Docker, sudo, account mux, or Hermes fork is needed.
 On Linux or macOS:
 
 ```bash
-git clone --branch v0.13.5 https://github.com/rhgo1749/hermes-antigravity-acp.git
+git clone --branch v0.13.6 https://github.com/rhgo1749/hermes-antigravity-acp.git
 cd hermes-antigravity-acp
 python3 scripts/install_acp.py install
 python3 scripts/install_acp.py status
@@ -65,7 +65,7 @@ hermes plugins validate hermes-plugin/antigravity-acp --install-deps
 
 **What is verified:** the hosted clean-room runs the install and handshake
 route (see [historical evidence](docs/official-server-1.4.4-clean-room-e2e-2026-11-07.md)).
-There is no published end-to-end authentication or inference result for v0.13.5.
+There is no published end-to-end authentication or inference result for v0.13.6.
 
 **Harness behavior (observable, ours):** `verify` requires no credentials, its
 own code reads no credential stores, and the probe sends exactly one
@@ -330,7 +330,7 @@ Historical [clean-room evidence](docs/official-server-1.4.4-clean-room-e2e-2026-
 the earlier shared-UID container lifecycle was NOT EXECUTED as clean-room
 acceptance evidence; an environment scrub does not establish a separate OS UID.
 
-The [v0.13.4 release gate](https://github.com/rhgo1749/hermes-antigravity-acp/actions/runs/50441335987)
+The [v0.13.5 release gate](https://github.com/rhgo1749/hermes-antigravity-acp/actions/runs/50511796606)
 passed all five platforms on the exact release SHA. Hosted checks do not prove
 auth, live model discovery, real inference or support for other architectures.
 

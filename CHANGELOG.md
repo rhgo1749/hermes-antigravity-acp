@@ -4,6 +4,20 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.6 — 2026-12-20
+
+### Active-profile-bound usage reads and hidden paste input
+
+- **#264:** Bound the on-demand account-usage hook to the active Hermes
+  profile only — the managed CLI, registry, and isolated home resolve from
+  the profile's declared launch env, never from ambient launch-env pins —
+  with a TTL cache keyed on the active profile home, resolved CLI, and
+  queried lane homes; unresolved profile/CLI/home fails closed with zero
+  subprocesses instead of falling back to an ambient single query.
+- **#264:** Corrected the usage invocation wording to the exact
+  `usage --json` form and hid the login paste-code prompt behind TTY-only
+  `getpass` input, refusing non-TTY input so the code is never echoed.
+
 ## v0.13.5 — 2026-12-20
 
 ### Parked usage-anchor fallback and held-call history replay
