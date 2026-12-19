@@ -4,6 +4,19 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.5 — 2026-12-20
+
+### Parked usage-anchor fallback and held-call history replay
+
+- **#261 (`Closes #259`):** Rebased adapter-local fallback counters from
+  positive validated `#219` occupancy anchors, protected rounded-zero anchors
+  from serving as a fallback baseline, and guarded `_drain_updates()`
+  text/reasoning/usage frames against stale retired generations.
+- **#262 (`Closes #260`):** Tracked `prefix_drifted` across `resume_held`,
+  intermediate hops, and durable checkpoints so a history rewrite during a
+  held tool call replays cleanly at the next safe boundary without
+  re-executing or dropping completed tool results.
+
 ## v0.13.4 — 2026-12-19
 
 ### Parked failure handoff, inline audio, and native-video cleanup
