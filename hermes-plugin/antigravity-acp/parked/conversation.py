@@ -387,6 +387,21 @@ def _mux_model_env_value(model: str | None) -> str:
 _REPLAY_SUPPRESSED = "automatic replay is suppressed"
 
 
+class _OpenFailure(Exception):
+    """Classified opener failure handed from a spawn/resume thread to its polling thread (issue #255).
+
+    The worker detaches and closes the failed connection without retiring the generation, then returns this
+    error. The polling thread calls ``_fail`` after the worker exits. Calling ``_fail`` in the worker would
+    advance ``self.gen`` before a possibly slow ``conn.close()`` finishes, letting the genuine-supersede check
+    mask the real error.
+    """
+
+    def __init__(self, reason: str, exc: ProviderError) -> None:
+        super().__init__(str(exc))
+        self.reason = reason
+        self.exc = exc
+
+
 def _provider_failure_class(payload: BaseException) -> str | None:
     """Fixed provider-failure class of a failed prompt, or None (issue #116).
 
@@ -2020,6 +2035,10 @@ class Conversation:
             raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
         error = done.get("error")
         if error is not None:
+            if isinstance(error, _OpenFailure):
+                # #255: the worker has detached/closed the failed connection without retiring gen.
+                # Finish the generation/usage transition here, after the worker has exited.
+                raise self._fail(gen, error.reason, error.exc) from None
             retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
             with self.lock:
                 if self.gen == gen:
@@ -2066,6 +2085,9 @@ class Conversation:
             raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
         error = done.get("error")
         if error is not None:
+            if isinstance(error, _OpenFailure):
+                # #255: same handoff as the open path — the worker cleaned the connection, this thread fails.
+                raise self._fail(gen, error.reason, error.exc) from None
             retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
             with self.lock:
                 if self.gen == gen:
@@ -2147,26 +2169,22 @@ class Conversation:
             if server is not None:
                 server.close()
             failure = _provider_failure_class(exc)
+            if failure in ("model-unsupported", "quota", "auth", "replay-suppressed"):
+                self._drop_failed_connection(conn)
             if failure == "model-unsupported":
-                raise self._fail(
-                    gen,
+                raise _OpenFailure(
                     "model-unsupported",
                     ModelUnsupported(f"Antigravity ACP model unsupported: {exc}"),
-                    drop_conn=True,
                 ) from None
             if failure == "quota":
-                raise self._fail(
-                    gen,
+                raise _OpenFailure(
                     "rate-limit",
                     RateLimited(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
-                    drop_conn=True,
                 ) from None
             if failure in ("auth", "replay-suppressed"):
-                raise self._fail(
-                    gen,
+                raise _OpenFailure(
                     failure,
                     ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
-                    drop_conn=True,
                 ) from None
             return f"{type(exc).__name__}: {exc}"
         assert session is not None and server is not None
@@ -2402,26 +2420,22 @@ class Conversation:
                     self._conn_sessions += 1
             server.close()
             failure = _provider_failure_class(exc)
+            if failure in ("model-unsupported", "quota", "auth", "replay-suppressed"):
+                self._drop_failed_connection(conn)
             if failure == "model-unsupported":
-                raise self._fail(
-                    gen,
+                raise _OpenFailure(
                     "model-unsupported",
                     ModelUnsupported(f"Antigravity ACP model unsupported: {exc}"),
-                    drop_conn=True,
                 ) from None
             if failure == "quota":
-                raise self._fail(
-                    gen,
+                raise _OpenFailure(
                     "rate-limit",
                     RateLimited(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
-                    drop_conn=True,
                 ) from None
             if failure in ("auth", "replay-suppressed"):
-                raise self._fail(
-                    gen,
+                raise _OpenFailure(
                     failure,
                     ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
-                    drop_conn=True,
                 ) from None
             raise open_exc
         assert session is not None
@@ -2720,6 +2734,18 @@ class Conversation:
         if self.frame_usage:
             obs["frame_tokens"] = dict(self.frame_usage)
         return obs
+
+    def _drop_failed_connection(self, conn: AcpConnection) -> None:
+        """Detach and close a failed opener connection without advancing the generation.
+
+        This intentionally does not call ``_fail``: the opener/resumer thread is still being polled, and
+        retiring here would recreate the false-supersede race. If another request has already installed a
+        replacement connection, only the failed connection object is closed.
+        """
+        with self.lock:
+            if self.conn is conn:
+                self.conn, self._conn_sessions = None, 0
+        conn.close()
 
     def _fail(self, gen: int, reason: str, exc: ProviderError, *, drop_conn: bool = False) -> ProviderError:
         prompt_thread = None
