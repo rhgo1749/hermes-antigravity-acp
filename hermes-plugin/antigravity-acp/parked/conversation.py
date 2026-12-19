@@ -1627,6 +1627,7 @@ class Conversation:
         # because a new generation starts with an empty server context.
         self._sent_est = 0
         self._gen_output_est = 0
+        self._gen_output_fold_base = 0
         self.occupancy: dict[str, int | float] | None = None  # usage_update used/size: occupancy reading, never billing
         self.frame_usage: dict[str, int] | None = None  # usage_update token fields: telemetry only
         self._occupancy_anchor: int | None = None  # issue #219: last gated usage_update anchor for completion.usage
@@ -2490,6 +2491,9 @@ class Conversation:
         self._sent_est += image_estimate_tokens(
             sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
         )
+        # A later anchor replaces earlier folds, not output/refusals already charged
+        # in this fold. Keep the fold baseline so those deltas can be retained once.
+        self._gen_output_fold_base = self._gen_output_est
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
         self._turn_prompt_usage = None
@@ -2510,6 +2514,7 @@ class Conversation:
         self.session, self.server, self.prompt_thread = None, None, None
         self.gen += 1
         self._sent_est = self._gen_output_est = 0  # a fresh native session starts with empty server context
+        self._gen_output_fold_base = 0
         # Issue #225: a fresh native session starts a fresh cumulative turnUsage series.
         self._hop_wm = None
         self._hop_seg_base = None
@@ -2649,6 +2654,16 @@ class Conversation:
             anchor = occupancy_anchor_tokens(u.get("used"), u.get("size"))
             if anchor is not None:
                 self._occupancy_anchor = anchor
+                # A positive reading can round to zero. Keep the existing gate's
+                # anchor value, but zero is not a usable fallback baseline.
+                if anchor > 0:
+                    # Rebase the adapter-local fallback to the validated occupancy baseline.
+                    # Drop earlier folds, but retain output/refusals charged in this fold once.
+                    # The current fold's remaining output is charged by _turn_usage afterwards;
+                    # later tool-result deltas are added to _sent_est exactly once.
+                    self._sent_est = anchor
+                    self._gen_output_est -= self._gen_output_fold_base
+                    self._gen_output_fold_base = 0
         fu: dict[str, int] = dict(self.frame_usage or {})
         for src_k, dst_k in (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
                              ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens")):
@@ -2705,19 +2720,29 @@ class Conversation:
                 u = session.updates.get_nowait()
             except queue.Empty:
                 break
-            self.last_activity = time.monotonic()
-            kind = u.get("sessionUpdate")
-            content = u.get("content") or {}
-            if kind == "agent_message_chunk" and content.get("type", "text") == "text":
-                self.text.append(str(content.get("text") or ""))
-            elif kind == "agent_thought_chunk" and content.get("type", "text") == "text":
-                self.reasoning.append(str(content.get("text") or ""))
+            with self.lock:
+                # The queue read may race with retirement or a replacement session.
+                if self.gen != gen or self.session is not session:
+                    return
+                self.last_activity = time.monotonic()
+                kind = u.get("sessionUpdate")
+                content = u.get("content") or {}
+                if kind == "agent_message_chunk" and content.get("type", "text") == "text":
+                    self.text.append(str(content.get("text") or ""))
+                elif kind == "agent_thought_chunk" and content.get("type", "text") == "text":
+                    self.reasoning.append(str(content.get("text") or ""))
         current_step_seq, usage_entries = self._drain_session_usage(session)
         if usage_entries:
-            self.last_activity = time.monotonic()
             for frame, _sid, _model, _nid, step_seq in usage_entries:
                 if step_seq == current_step_seq:
-                    self._observe_usage_frame(frame)
+                    # A retirement or a new session may have happened after the capture above.
+                    # Hold the state lock through observation so a stale frame cannot rebase the
+                    # new generation's fallback counters or anchor.
+                    with self.lock:
+                        if self.gen != gen or self.session is not session:
+                            return
+                        self.last_activity = time.monotonic()
+                        self._observe_usage_frame(frame)
             self._flush_usage(usage_entries)
 
     def _usage_observation(self) -> dict[str, Any] | None:
@@ -2849,6 +2874,8 @@ class Conversation:
             cache_read_projection=cache_projection, cache_source=cache_source,
         )
         self._gen_output_est += output_est  # the server keeps this output in context for later turns
+        # A late frame for the next fold must discard this completed fold's output.
+        self._gen_output_fold_base = self._gen_output_est
         return usage
 
     def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
