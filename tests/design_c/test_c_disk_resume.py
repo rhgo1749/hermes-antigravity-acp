@@ -93,6 +93,44 @@ def test_disk_resume_across_registry_restart_sends_delta_and_runs_new_mcp_tool(t
     assert [e["text"] for e in ev if e["ev"] == "answer"] == ["RESUMED-TOOL-VAL"]
 
 
+def test_disk_resume_refuses_prefix_drifted_checkpoint(tmp_path: Path) -> None:
+    store = tmp_path / "parked-sessions.json"
+    log = tmp_path / "drift-first.log"
+    msgs = [SYS, {"role": "user", "content": "turn 1"}]
+    reg1 = Registry(
+        _make_spawn(log, [[{"text": "first reply"}]]),
+        resume_store_path=store,
+        resume_scope="scope-1",
+    )
+    try:
+        reg1.get("k-drift").run(msgs, TOOLS, "fake-model-a-low")
+    finally:
+        reg1.close_all()
+
+    raw = json.loads(store.read_text(encoding="utf-8"))
+    entry = next(iter(raw["entries"].values()))
+    entry["prefix_drifted"] = True
+    store.write_text(json.dumps(raw), encoding="utf-8")
+    ckpt = load_parked_checkpoint(store, "k-drift", expected_scope="scope-1", ttl_seconds=3600)
+    assert ckpt is not None and ckpt["prefix_drifted"] is True
+
+    log2 = tmp_path / "drift-second.log"
+    reg2 = Registry(
+        _make_spawn(log2, [[{"text": "replayed"}]]),
+        resume_store_path=store,
+        resume_scope="scope-1",
+    )
+    msgs2 = [*msgs, {"role": "assistant", "content": "first reply"}, {"role": "user", "content": "turn 2"}]
+    try:
+        assert reg2.get("k-drift").run(msgs2, TOOLS, "fake-model-a-low")["text"] == "replayed"
+    finally:
+        reg2.close_all()
+
+    ev = events(log2)
+    assert [e["ev"] for e in ev if e["ev"] in ("new", "resume")] == ["new"]
+    assert "<HISTORICAL_CONTEXT>" in next(e for e in ev if e["ev"] == "prompt")["text"]
+
+
 def test_disk_resume_fallback_on_rpc_error_and_mismatched_sid(tmp_path: Path) -> None:
     store = tmp_path / "parked-sessions.json"
     log = tmp_path / "agy.log"

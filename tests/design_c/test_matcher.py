@@ -67,6 +67,64 @@ def test_compression_rewrite_replays():
     assert classify(rewritten, view).kind == "replay"
 
 
+def test_held_prefix_drift_stays_marked_until_replay():
+    base = [
+        SYS,
+        {"role": "user", "content": "old request"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "current query"},
+    ]
+    view = view_after(base, handed_out=("call_a",), live=True)
+    rewritten = [
+        SYS,
+        {"role": "user", "content": "summary marker"},
+        {"role": "user", "content": "current query"},
+        asst_calls("call_a"),
+        tool("call_a", "A"),
+    ]
+    first = classify(rewritten, view)
+    assert first.kind == "resume_held"
+    assert first.tool_results == {"call_a": "A"}
+    assert first.prefix_drifted
+
+    next_view = view_after(
+        rewritten,
+        handed_out=("call_b",),
+        live=True,
+        prefix_drifted=first.prefix_drifted,
+    )
+    next_msgs = [*rewritten, asst_calls("call_b"), tool("call_b", "B")]
+    second = classify(next_msgs, next_view)
+    assert second.kind == "resume_held"
+    assert second.tool_results == {"call_b": "B"}
+    assert second.prefix_drifted
+
+    idle_view = view_after(next_msgs, prefix_drifted=second.prefix_drifted)
+    follow_up = [
+        *next_msgs,
+        {"role": "assistant", "content": "finished"},
+        {"role": "user", "content": "next turn"},
+    ]
+    assert classify(follow_up, idle_view).kind == "replay"
+
+
+def test_unchanged_held_prefix_continues_without_drift():
+    base = [SYS, U1]
+    view = view_after(base, handed_out=("call_a",), live=True)
+    msgs = [*base, asst_calls("call_a"), tool("call_a", "A")]
+    resumed = classify(msgs, view)
+    assert resumed.kind == "resume_held"
+    assert not resumed.prefix_drifted
+
+    idle_view = view_after(msgs)
+    follow_up = [
+        *msgs,
+        {"role": "assistant", "content": "finished"},
+        {"role": "user", "content": "next turn"},
+    ]
+    assert classify(follow_up, idle_view).kind == "continue"
+
+
 def test_new_user_turn_after_idle_continues_with_delta_ignoring_assistant_text():
     base = [SYS, U1]
     view = view_after(base)  # prompt ended with text; Hermes stores its own rendering of it
