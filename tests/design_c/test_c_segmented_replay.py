@@ -256,3 +256,25 @@ def test_replay_inside_the_deadband_segments_instead_of_trimming(long_history):
     size = len(full.encode("utf-8"))
     parts = render_replay_prompts(long_history, fence=FENCE, max_bytes=size)
     assert len(parts) > 1
+
+
+def test_segmented_replay_with_anchor_preserves_output_accounting(tmp_path, long_history):
+    parts = render_replay_prompts(long_history, fence=FENCE, routing_note=BRIDGE_TOOL_ROUTING_NOTE)
+    assert len(parts) > 1
+    script = [[{"usage": {"used": 72_414, "size": 1_048_576}},
+               {"thought": "hmm"}, {"call": {"name": "fetch", "arguments": {"k": "a"}}},
+               {"text": "ACK one"}]]
+    script += [[{"text": f"ACK {i}"}] for i in range(2, len(parts))]
+    script.append([{"text": "final answer"}])
+    conv, _ = make_conv(tmp_path, script, fence=FENCE)
+    try:
+        result = conv.run(long_history, TOOLS, None)
+        gen_output_est = conv._gen_output_est
+    finally:
+        conv.close()
+    assert result["text"] == "final answer"
+    refused = (estimate_tokens("fetch") + estimate_tokens(canonical_args({"k": "a"}))
+               + estimate_tokens(REPLAY_BUSY_TEXT))
+    priming = (estimate_tokens("ACK one") + estimate_tokens("hmm")
+               + sum(estimate_tokens(f"ACK {i}") for i in range(2, len(parts))))
+    assert gen_output_est == priming + refused + estimate_tokens("final answer")
