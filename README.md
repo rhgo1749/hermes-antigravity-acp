@@ -35,7 +35,7 @@ or emulates Google OAuth tokens.
 | Catalog (checked 2026-12-18) | Listed for Linux, macOS, and Windows at 0.12.3; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
 | Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
-| Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. |
+| Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. An on-demand account-usage profile hook queries only the active profile's managed CLI with `usage --json`. |
 
 ## 5-minute Quick Start (single account, credential-free)
 

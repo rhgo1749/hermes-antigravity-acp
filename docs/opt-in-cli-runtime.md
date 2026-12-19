@@ -90,7 +90,8 @@ authorization code or the full callback URL. The driver:
   symlinked launchers, and binaries diverging from the retained archive are
   refused), then spawns the verified versioned binary directly;
 - shows only the validated URL (`accounts.google.com`, fixed relay redirect,
-  no credential-bearing query keys) and never echoes the pasted code back;
+  no credential-bearing query keys), reads the pasted code with terminal echo
+  disabled (`getpass` on a TTY; non-TTY input is refused), and never prints it back;
 - decides success solely from the child's exit status — vendor token files are
   never read, copied, or inspected;
 - runs in the same isolated-home policy as every login (issue #182): the

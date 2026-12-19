@@ -288,6 +288,40 @@ def test_paste_login_happy_path_forwards_code_once_and_never_echoes_it(tmp_path)
     assert record.read_text(encoding="utf-8").splitlines() == ["FAKE_PASTED_CODE"]
 
 
+def test_paste_login_default_prompt_uses_getpass_on_tty(tmp_path, monkeypatch):
+    """Without an injected read_code, the pasted code goes through getpass
+    (echo disabled) — never through builtins.input, which echoes it."""
+    login = load_login()
+    cmd, env, record = _cli_login_fixture(tmp_path, "ok")
+    output = io.StringIO()
+    prompts: list[str] = []
+    monkeypatch.setattr(login.sys.stdin, "isatty", lambda: True)
+
+    def fake_getpass(prompt=""):
+        prompts.append(prompt)
+        return "FAKE_HIDDEN_CODE"
+
+    monkeypatch.setattr(login.getpass, "getpass", fake_getpass)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail(
+        "builtins.input echoes the pasted code; getpass is required"))
+    login.run_cli_paste_login(cmd, env=env, timeout=20, output=output)
+    assert prompts == ["Paste the authorization code or callback URL: "]
+    assert record.read_text(encoding="utf-8").splitlines() == ["FAKE_HIDDEN_CODE"]
+    assert "FAKE_HIDDEN_CODE" not in output.getvalue()
+
+
+def test_pasted_code_prompt_refuses_non_tty_without_echoing(monkeypatch):
+    """Non-TTY input must not reach getpass's plain-input fallback (which
+    echoes): _read_pasted_code cancels like an empty paste instead."""
+    login = load_login()
+    monkeypatch.setattr(login.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(login.getpass, "getpass", lambda prompt="": pytest.fail(
+        "getpass must not be called without a TTY"))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail(
+        "builtins.input must not be used without a TTY"))
+    assert login._read_pasted_code() == ""
+
+
 def test_paste_login_empty_input_cancels(tmp_path):
     login = load_login()
     cmd, env, record = _cli_login_fixture(tmp_path, "ok")

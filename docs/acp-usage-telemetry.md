@@ -333,7 +333,14 @@ turn and the later estimated-usage turns.
 The bundled unified CLI quota query rides a separate profile-hook boundary
 (`parked/account_usage_fetch.py`, both engine profiles): lane queries run in
 unified-CLI mode only, behind the declared pins' env replica, and a standalone
-runtime returns `None` with zero subprocesses. It reads and writes nothing on the
+runtime returns `None` with zero subprocesses. The exact subprocess argv is
+`<resolved managed antigravity CLI> usage --json` — there is no
+`--output-format json` form. Queries bind to the active Hermes profile only:
+the managed CLI and account registry resolve solely from that profile's
+declared launch env, a single-account profile uses only its own managed
+isolated home, and the TTL cache key includes the profile home; anything
+unresolvable returns `None` with zero subprocesses (no ambient launch-env
+fallback). It reads and writes nothing on the
 `completion.usage` channel above — the #102/#219/#222 invariants are untouched by
 design, and the two boundaries share no state.
 

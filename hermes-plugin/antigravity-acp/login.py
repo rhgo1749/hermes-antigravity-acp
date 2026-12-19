@@ -29,6 +29,7 @@ URL. The historical standalone path above survives as the explicit opt-out
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import queue
@@ -538,6 +539,27 @@ def _safe_cli_auth_url(candidate: str) -> str:
     return candidate
 
 
+def _read_pasted_code(prompt: str = "Paste the authorization code or callback URL: ") -> str:
+    """Read the pasted code with terminal echo disabled, or ``""`` without a TTY.
+
+    ``getpass`` turns echo off on a controlling terminal, but without one it
+    may fall back to plain ``input()`` — which echoes the code into the
+    terminal scrollback.  Non-TTY input is therefore refused here (``main()``
+    already requires an interactive terminal) and cancels exactly like an
+    empty paste, as do EOF/OSError.  ``KeyboardInterrupt`` propagates to
+    ``main()``'s interrupted handling.
+    """
+    try:
+        if not sys.stdin.isatty():
+            return ""
+    except (OSError, ValueError):
+        return ""
+    try:
+        return getpass.getpass(prompt)
+    except (EOFError, OSError):
+        return ""
+
+
 def run_cli_paste_login(
     command: list[str], *, env: dict[str, str], timeout: float, output: TextIO,
     read_code=None,
@@ -547,11 +569,12 @@ def run_cli_paste_login(
     ``acp --login`` prints a Google sign-in URL after its marker line and reads
     one stdin line — an authorization code or the full callback URL. This
     driver shows only the validated URL, forwards exactly what the user pasted
-    to the child without echoing it back, and decides success solely from the
-    child's exit status: vendor token files are never read, copied, or
-    inspected, and no untrusted server text is surfaced beyond the fixed
-    messages below. ``read_code`` supplies the pasted line (default: an
-    interactive prompt on stdin); tests inject a canned reader. The child runs
+    to the child through an echo-disabled prompt without printing it back and
+    decides success solely from the child's exit status: vendor token files are
+    never read, copied, or inspected, and no untrusted server text is surfaced
+    beyond the fixed messages below. ``read_code`` supplies the pasted line
+    (default: a hidden ``getpass`` prompt on a TTY; non-TTY input is refused);
+    tests inject a canned reader. The child runs
     in its own session (its own process group) so cleanup signals the whole
     login tree, not just the direct child. ``--timeout`` bounds the entire
     flow by design — the URL phase, the human paste window, and the exit-status
@@ -640,8 +663,8 @@ def run_cli_paste_login(
             )
             output.write(
                 "Complete the sign-in in any browser, then paste the authorization code — "
-                "or the full URL of the page you land on — at the prompt. The pasted line "
-                "goes only to this login process and is never echoed back.\n"
+                "or the full URL of the page you land on — at the prompt. The prompt reads "
+                "with terminal echo disabled and the pasted line is never printed back.\n"
             )
             output.flush()
             shown_url = True
@@ -653,11 +676,7 @@ def run_cli_paste_login(
         if callable(read_code):
             code = read_code()
         else:
-            try:
-                code = input("Paste the authorization code or callback URL: ")
-            except (EOFError, OSError):
-                # A closed/absent stdin cancels exactly like an empty paste.
-                code = ""
+            code = _read_pasted_code()
         code = (code or "").strip()
         if not code:
             raise LoginError("No authorization code was entered; login cancelled.")

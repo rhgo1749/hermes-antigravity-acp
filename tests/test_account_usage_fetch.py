@@ -72,7 +72,15 @@ class _FakeProc:
 
 
 def _fixture(tmp_path, lanes=(("lane-a",), ("lane-b",)), runtime: str = "cli"):
-    """Versioned install root + PAR anchor + registry homes; returns declared env dict."""
+    """Versioned install root + PAR anchor + registry homes; returns declared env dict.
+
+    The declared ``HERMES_HOME`` is the active profile's home (declared wins over
+    any ambient ``HERMES_HOME`` / Core resolver, so tests stay hermetic even where
+    Hermes Core is importable); the default managed isolated home under it is
+    deliberately NOT created unless a test creates it explicitly.
+    """
+    profile_home = tmp_path / "hermes-home"
+    profile_home.mkdir(parents=True, exist_ok=True)
     root = tmp_path / "install"
     ver = root / "1.5.29"
     ver.mkdir(parents=True)
@@ -90,6 +98,7 @@ def _fixture(tmp_path, lanes=(("lane-a",), ("lane-b",)), runtime: str = "cli"):
     reg.write_text(json.dumps({"strategy": "lru", "accounts": [
         {"home": str(h), "label": lbl, "priority": i} for i, (h, lbl) in enumerate(homes)]}))
     return {
+        "HERMES_HOME": str(profile_home),
         "ACP_MUX_RUNTIME": runtime,
         "ACP_MUX_PAR": str(par),
         "ACP_MUX_ACCOUNTS": str(reg),
@@ -258,18 +267,107 @@ def test_unresolved_cli_fails_closed(tmp_path, monkeypatch):
     assert rec.calls == []
 
 
-def test_ambient_single_query_env_passthrough(tmp_path, monkeypatch):
-    declared, _homes, cli = _fixture(tmp_path)
-    del declared["ACP_MUX_ACCOUNTS"]              # non-mux: no registry → ambient single query
+def test_missing_registry_without_managed_isolated_home_spawns_zero(tmp_path, monkeypatch):
+    """No declared registry + no managed isolated home for the active profile:
+    return None with ZERO subprocesses — an ambient other-profile home, ambient
+    launch pins, and the ambient ``HERMES_HOME`` must never leak into the read."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    del declared["ACP_MUX_ACCOUNTS"]              # single-account shape
+    # A *different* profile has a perfectly good isolated home, and ambient
+    # launch env points at it — all of it must be ignored.
+    other_profile = tmp_path / "other-profile"
+    other_isolated = other_profile / "plugin-data" / "antigravity-acp" / "isolated-home"
+    other_isolated.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(other_profile))
+    monkeypatch.setenv("ACP_MUX_PAR", declared["ACP_MUX_PAR"])
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_PAR", declared["ACP_MUX_PAR"])
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", str(other_isolated))
+    monkeypatch.setenv("HOME", str(other_isolated))
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    # The active (declared) profile's default isolated home was never created.
+    assert AAF.prepare_usage_payload(declared) is None
+    assert rec.calls == []                          # no wrong-account leakage
+
+
+def test_single_account_uses_only_active_profile_managed_isolated_home(tmp_path, monkeypatch):
+    """No registry: one query, pinned to the active profile's managed isolated
+    home — never the ambient ``HERMES_HOME``/``HOME`` other profile's home."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    del declared["ACP_MUX_ACCOUNTS"]
+    profile_home = Path(declared["HERMES_HOME"])
+    isolated = profile_home / "plugin-data" / "antigravity-acp" / "isolated-home"
+    isolated.mkdir(parents=True)
+    other_profile = tmp_path / "other-profile"
+    other_isolated = other_profile / "plugin-data" / "antigravity-acp" / "isolated-home"
+    other_isolated.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(other_profile))
+    monkeypatch.setenv("HOME", str(other_isolated))
+    monkeypatch.setenv("ACP_MUX_ACCOUNTS", str(tmp_path / "stale-registry.json"))
     rec = _SpawnRecorder(_default_responder)
     monkeypatch.setattr(AAF, "_spawn_usage", rec)
     AAF.clear_usage_cache()
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None and len(rec.calls) == 1
     env = rec.calls[0]["env"]
-    assert not any(k.startswith("ACP_MUX_") for k in env)   # replica strips mux keys even ambient
-    assert prepared["raw"]["groups"][0]["name"] == "Gemini Models"  # raw = command.data directly (untrimmed)
-    assert prepared["windows"][0]["label"].startswith("Gemini · ")   # label trims the suffix; window token first
+    assert env["HOME"] == str(isolated)             # active profile only…
+    assert env["GEMINI_HOME"] == os.path.join(str(isolated), ".gemini")
+    assert env["HERMES_HOME"] == str(profile_home)  # …declared profile, not ambient
+    assert not any(k.startswith("ACP_MUX_") for k in env)
+    assert prepared["raw"]["groups"][0]["name"] == "Gemini Models"
+    assert prepared["windows"][0]["label"].startswith("Gemini · ")
+
+
+def test_ambient_launch_pins_are_never_used(tmp_path, monkeypatch):
+    """Ambient ACP_MUX_PAR / ACP_MUX_ACCOUNTS / HERMES_ANTIGRAVITY_ACP_PAR cannot
+    supply the CLI or the lanes: with no declared PAR the read stays silent."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    del declared["ACP_MUX_PAR"]
+    del declared["ACP_MUX_ACCOUNTS"]
+    monkeypatch.setenv("ACP_MUX_PAR", str(tmp_path / "install" / "1.5.29" / "pinned-launcher"))
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_PAR", str(tmp_path / "install" / "1.5.29" / "pinned-launcher"))
+    monkeypatch.setenv("ACP_MUX_ACCOUNTS", str(tmp_path / "acp-accounts.json"))
+    # Even a resolvable active-profile isolated home must not rescue a CLI
+    # that only exists in ambient launch env.
+    isolated = Path(declared["HERMES_HOME"]) / "plugin-data" / "antigravity-acp" / "isolated-home"
+    isolated.mkdir(parents=True)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is None
+    assert rec.calls == []
+
+
+def test_declared_registry_without_usable_lane_skips_instead_of_falling_back(tmp_path, monkeypatch):
+    """A declared-but-broken registry fails closed: no single-account or ambient
+    substitute query is spawned even when an isolated home exists."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    declared["ACP_MUX_ACCOUNTS"] = str(tmp_path / "missing-registry.json")
+    isolated = Path(declared["HERMES_HOME"]) / "plugin-data" / "antigravity-acp" / "isolated-home"
+    isolated.mkdir(parents=True)
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is None
+    assert rec.calls == []
+
+
+def test_cache_keys_isolated_per_active_profile(tmp_path, monkeypatch):
+    """Identical CLI + lanes under two different active profile homes must not
+    share a TTL entry: the second profile re-spawns, the first then hits cache."""
+    declared, _homes, _cli = _fixture(tmp_path)
+    other_declared = {**declared, "HERMES_HOME": str(tmp_path / "other-profile")}
+    (tmp_path / "other-profile").mkdir()
+    rec = _SpawnRecorder(_default_responder)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is not None
+    assert len(rec.calls) == 2
+    assert AAF.prepare_usage_payload(other_declared) is not None
+    assert len(rec.calls) == 4                      # profile-scoped key → cold again
+    assert AAF.prepare_usage_payload(declared) is not None
+    assert len(rec.calls) == 4                      # first profile still cached
 
 
 def test_lane_env_replica_pins(tmp_path, monkeypatch):
