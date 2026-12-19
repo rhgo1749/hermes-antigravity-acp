@@ -4,6 +4,24 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.4 — 2026-12-19
+
+### Parked failure handoff, inline audio, and native-video cleanup
+
+- **#256 (`Refs #255`):** Fixed a race in `_open_interruptibly()` and
+  `_resume_or_replay()` where worker-thread failure cleanup called `conn.close()`
+  after advancing `self.gen`, allowing slow teardown to mask real `auth`,
+  `model-unsupported`, and `quota` failures as `"superseded by a newer request"`.
+  Classified failures now use `_OpenFailure` and `_drop_failed_connection` so
+  connection teardown does not advance the generation before the polling thread
+  handles the failure.
+- **#253 (`Closes #249`):** Added Parked inline audio block mapping for
+  `input_audio` parts (Link 3): `[audio #m]` markers plus inline
+  `{"type":"audio"}` blocks, with count and 2 MiB caps and no `resource_link`
+  fallback. The `#81` permission gate remains unchanged.
+- **#252 (`Closes #251`):** Retired the unused native-video `resource_link`
+  path from the opt-in Replay engine and cleaned up its documentation and tests.
+
 ## v0.13.3 — 2026-12-18
 
 ### Multimodal media contract docs, versionless launcher resolution, zero-tool routing guidance (#245, #246, #247)
