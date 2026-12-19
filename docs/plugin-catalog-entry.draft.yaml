@@ -26,6 +26,9 @@ description: >-
   _LIMIT_STATE_FILE / _LIMIT_TTL_SECONDS (session and rate-limit state
   under the active profile home), and _RATE_LIMIT_RETRIES are all optional.
   Writes only its own state files under the active Hermes profile home.
+  The on-demand account-usage profile hook reads quota only from the active
+  Hermes profile's declared launch pins via the resolved managed CLI's exact
+  `usage --json` argv, never ambient launch-env state.
   Third-party network traffic is exclusively from the official Google ACP
   child process to Google endpoints; the plugin itself opens no connections.
   Model listing is live-only (every id comes from the signed-in account's

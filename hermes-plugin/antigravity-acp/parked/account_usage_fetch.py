@@ -19,11 +19,20 @@ Contract summary (issue #220, measured on unified CLI 1.5.29):
   ``antigravity`` executable must additionally resolve from a versioned install sibling
   directory of the pinned PAR (three-segment semver included, compared as
   ``(major, minor, patch)`` tuples).
-* **Env replica** — per lane: parent environment minus every ``ACP_MUX_*`` key plus
+* **Env replica** — per lane: an OS-basics allowlist from the parent environment
+  plus the declared installer pins, minus every ``ACP_MUX_*`` key, plus
   ``HOME=<lane home>`` and ``GEMINI_HOME=<lane home>/.gemini``, exactly the mux worker
   spawn contract (the two pins are what make the quota query authenticated; nothing is
-  read or copied from credential files).  Non-mux single unified-CLI environments pass
-  the current environment through unchanged for one ambient query.
+  read or copied from credential files).  Ambient ``os.environ`` launch pins
+  (``ACP_MUX_*``, ``HERMES_ANTIGRAVITY_ACP_*``) are never consulted: the managed CLI,
+  the registry, and any single-account isolated home resolve only from the active
+  Hermes profile's declared launch env (or, for the profile home itself, the Core
+  ``get_hermes_home`` resolver / ``HERMES_HOME``).  A single-account profile queries
+  only its own resolved managed isolated home
+  (``<profile home>/plugin-data/antigravity-acp/isolated-home``, or a declared
+  absolute ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME``); when the active profile's CLI
+  or account home(s) cannot be unambiguously resolved, the hook returns ``None``
+  with zero subprocesses — there is no ambient single-query fallback.
 * **Multi-lane parity with the Codex/inventory pattern** — registry lanes are queried
   in parallel inside one shared wall budget; each lane's buckets become tagged
   ``AccountUsageWindow`` rows.  Lane labels are sanitized: email-pattern labels are
@@ -32,8 +41,9 @@ Contract summary (issue #220, measured on unified CLI 1.5.29):
   token per failed lane — never vendor stderr text, which is free text a transport can
   fill with opaque values.
 * **Budget & cache** — subprocess calls share a ~7 s budget inside Core's 10 s hook
-  deadline; a per-lane-set TTL cache (90 s) keeps repeated surface reads from spawning
-  the vendor CLI again (observed quota drift is minutes-scale, so the window is short).
+  deadline; a TTL cache (90 s) keyed on the active profile home, the resolved CLI,
+  and the queried lane homes keeps repeated surface reads from spawning the vendor
+  CLI again (observed quota drift is minutes-scale, so the window is short).
 * **Raw passthrough** — ``raw`` carries only the non-sensitive ``command.data`` subset
   of the decoded envelope (groups/buckets/descriptions); envelope identifiers and the
   legacy display string never ride along.
@@ -79,12 +89,95 @@ _VERSION_DIR_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
+# Non-account OS basics the vendor CLI child needs.  Everything else from the
+# ambient process environment is deliberately excluded: ambient HOME,
+# GEMINI_HOME, USERPROFILE, XDG_* roots and every ACP_MUX_* /
+# HERMES_ANTIGRAVITY_ACP_* launch pin are another profile's (or a stray
+# operator shell's) account scope, never this profile's quota identity.
+_OS_CHILD_ENV_KEYS = frozenset({
+    "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE",
+    "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "TERM", "PYTHONUTF8", "SHELL",
+})
+
+_ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+# Same opt-out tokens as the engines' three-mode isolation policy.
+_ISOLATED_HOME_OPT_OUTS = frozenset({"0", "false", "off", "disabled"})
+
+
+def _declared_env(declared_launch_env: Mapping[str, str] | None) -> dict[str, str]:
+    """The active profile's declared launch env only — never ambient os.environ."""
+    return {str(k): str(v) for k, v in dict(declared_launch_env or {}).items()}
+
+
 def _merged_env(declared_launch_env: Mapping[str, str] | None) -> dict[str, str]:
-    """Declared installer-pin env wins over ambient for the allowlisted mux keys."""
-    merged = dict(os.environ)
-    if declared_launch_env:
-        merged.update({k: str(v) for k, v in declared_launch_env.items()})
+    """OS-basics allowlist plus declared pins; declared wins over ambient.
+
+    Ambient launch pins are excluded by construction, so a registry, PAR, or
+    isolated-home value set only in the parent process can never select another
+    profile's CLI or account home for this quota read.
+    """
+    merged = {k: v for k, v in os.environ.items() if k.upper() in _OS_CHILD_ENV_KEYS}
+    merged.update(_declared_env(declared_launch_env))
     return merged
+
+
+def _absolute_path(value: Any) -> Path | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        expanded = Path(os.path.expandvars(os.path.expanduser(text)))
+    except Exception:  # noqa: BLE001 - unexpandable path is unresolvable, not fatal
+        return None
+    return expanded if expanded.is_absolute() else None
+
+
+def _resolve_active_profile_home(
+    declared_launch_env: Mapping[str, str] | None,
+) -> Path | None:
+    """The active Hermes profile's home, or None when it cannot be pinned down.
+
+    Order mirrors the engines' home resolution: a declared ``HERMES_HOME`` from
+    the profile's own launch env wins; then Core's ``get_hermes_home`` (which
+    honours the multiplexed-gateway context-local override, then
+    ``HERMES_HOME``); then ``HERMES_HOME`` in the ambient process environment,
+    which in a gateway process *is* the active profile.  A present-but-failing
+    Core resolver fails closed instead of falling back to ambient guesses.
+    """
+    declared = _absolute_path(_declared_env(declared_launch_env).get("HERMES_HOME"))
+    if declared is not None:
+        return declared
+    try:
+        from hermes_constants import get_hermes_home
+    except Exception:  # noqa: BLE001 - standalone (no Core): HERMES_HOME env only
+        return _absolute_path(os.environ.get("HERMES_HOME"))
+    try:
+        resolved = _absolute_path(get_hermes_home())
+    except Exception:  # noqa: BLE001 - present-but-unresolvable Core home: fail closed
+        return None
+    return resolved
+
+
+def _resolve_managed_isolated_home(
+    declared_launch_env: Mapping[str, str] | None, profile_home: Path,
+) -> Path | None:
+    """The active profile's own managed isolated home for single-account reads.
+
+    A declared absolute ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`` wins (opt-out
+    tokens and relative/missing paths refuse); otherwise the engines' default
+    ``<profile home>/plugin-data/antigravity-acp/isolated-home``.  The home must
+    already exist — quota reads never create directories and never fall back to
+    the ambient ``HOME``.
+    """
+    explicit = str(_declared_env(declared_launch_env).get(_ISOLATED_HOME_ENV) or "").strip()
+    if explicit:
+        if explicit.lower() in _ISOLATED_HOME_OPT_OUTS:
+            return None
+        candidate = _absolute_path(explicit)
+        return candidate if candidate is not None and candidate.is_dir() else None
+    default = profile_home / "plugin-data" / "antigravity-acp" / "isolated-home"
+    return default if default.is_dir() else None
 
 
 _MANAGED_POSIX_MARKER = "# managed by hermes-antigravity-acp"
@@ -138,11 +231,13 @@ def resolve_usage_cli(
     The pin's PAR value (or a managed ``antigravity-acp-cli`` launcher beside
     ``process_command`` when ``ACP_MUX_PAR`` is omitted) anchors a versioned
     install root (``<root>/<ver>/...``); the quota subcommand lives in the
-    highest-version sibling that owns an executable ``antigravity``.  Returns
-    None when nothing resolves — callers fail closed to no query rather than
-    guessing a binary path.
+    highest-version sibling that owns an executable ``antigravity``.  Only the
+    declared launch env's ``ACP_MUX_PAR`` counts — ambient
+    ``HERMES_ANTIGRAVITY_ACP_PAR`` is never consulted.  Returns None when
+    nothing resolves — callers fail closed to no query rather than guessing a
+    binary path.
     """
-    par = str(merged.get("ACP_MUX_PAR") or merged.get("HERMES_ANTIGRAVITY_ACP_PAR") or "").strip()
+    par = str(merged.get("ACP_MUX_PAR") or "").strip()
     if not par and process_command:
         cmd_path = Path(process_command)
         if cmd_path.is_absolute():
@@ -178,8 +273,12 @@ def resolve_usage_cli(
 def enumerate_lanes(merged: Mapping[str, str]) -> list[dict[str, Any]]:
     """Registry lanes (read-only JSON parse; homes existence-checked), registry order.
 
-    Empty list = non-mux ambient mode: the caller queries once with the current
-    environment unchanged instead of pinning per-lane HOME/GEMINI_HOME.
+    ``merged`` must be the declared-only env from :func:`_merged_env`, so the
+    registry path can only come from the active profile's own launch env.
+    Empty list = no registry declared, or a declared registry that is
+    missing/malformed/homeless — callers distinguish those two: a declared
+    registry that yields no lane fails closed instead of falling back to a
+    single-account or ambient query.
     """
     accounts_path = str(merged.get("ACP_MUX_ACCOUNTS") or "").strip()
     if not accounts_path:
@@ -189,7 +288,7 @@ def enumerate_lanes(merged: Mapping[str, str]) -> list[dict[str, Any]]:
         return []
     try:
         reg = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 - a malformed registry degrades to ambient mode
+    except Exception:  # noqa: BLE001 - a malformed registry yields no lanes (fail closed)
         return []
     lanes: list[dict[str, Any]] = []
     for entry in reg.get("accounts") or []:
@@ -218,8 +317,13 @@ def lane_tag(label: str, index: int, seen: set[str]) -> str:
 
 
 def _child_env(home: str | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Mux spawn-env replica: parent env minus ACP_MUX_* plus the two lane pins."""
-    source = os.environ if base is None else base
+    """Mux spawn-env replica: declared/OS-basics base minus ACP_MUX_* plus lane pins.
+
+    ``base`` comes from :func:`_merged_env` (never raw ambient); ``home`` is
+    always a resolved active-profile lane or isolated home, so HOME and
+    GEMINI_HOME are pinned, never inherited.
+    """
+    source = base if base is not None else {}
     env = {k: v for k, v in source.items() if not k.startswith("ACP_MUX_")}
     if home:
         env["HOME"] = home
@@ -357,11 +461,18 @@ def prepare_usage_payload(
 ) -> dict[str, Any] | None:
     """Gate → lanes → parallel fetch → prepared plain-dict payload (no Core types).
 
-    Returns None when the active-backend gate closes, nothing resolves, or no lane
-    parses successfully.  Successful partial failures render the successful lanes
-    only, with one non-secret cause row each in ``details``.
+    Returns None when the active-backend gate closes, the active profile home,
+    the managed CLI, or the account home(s) cannot be unambiguously resolved,
+    or no lane parses successfully — always with zero subprocesses for the
+    resolution failures.  Successful partial failures render the successful
+    lanes only, with one non-secret cause row each in ``details``.
     """
-    merged = _merged_env(declared_launch_env)
+    declared = _declared_env(declared_launch_env)
+    profile_home = _resolve_active_profile_home(declared)
+    if profile_home is None:
+        return None
+    merged = _merged_env(declared)
+    merged["HERMES_HOME"] = str(profile_home)
     runtime = str(merged.get("ACP_MUX_RUNTIME") or "").strip().lower()
     if runtime not in ("", "cli"):
         # Runtime-consistency gate (#211 Plan B sync): unset/empty matches the mux's
@@ -372,11 +483,24 @@ def prepare_usage_payload(
     cli = resolve_usage_cli(merged, process_command=process_command)
     if cli is None:
         return None
-    lanes = enumerate_lanes(merged)
-    multi = bool(lanes)
+    registry_raw = str(declared.get("ACP_MUX_ACCOUNTS") or "").strip()
+    if registry_raw:
+        # Declared registry only: its lanes belong to this profile.  A declared
+        # registry that yields no usable lane fails closed — never an ambient
+        # or single-account fallback.
+        lanes = enumerate_lanes(merged)
+        if not lanes:
+            return None
+        multi = True
+    else:
+        # Single-account: only this profile's own managed isolated home.
+        isolated = _resolve_managed_isolated_home(declared, profile_home)
+        if isolated is None:
+            return None
+        lanes = [{"home": str(isolated), "label": ""}]
+        multi = False
     cache_key = hashlib.sha256(json.dumps(
-        [cli, sorted(str(lane["home"]) for lane in lanes) or ["ambient"],
-         str(merged.get("ACP_MUX_ACCOUNTS") or "")],
+        [str(profile_home), cli, sorted(str(lane["home"]) for lane in lanes), registry_raw],
         sort_keys=True,
     ).encode("utf-8", "replace")).hexdigest()[:16]
     now = time.monotonic()
@@ -386,7 +510,7 @@ def prepare_usage_payload(
 
     deadline = now + USAGE_BUDGET_S
     seen_tags: set[str] = set()
-    rows_inputs = lanes if multi else [None]
+    rows_inputs = lanes
     tags = ([lane_tag(str(lane.get("label") or ""), i, seen_tags) for i, lane in enumerate(lanes)]
             if multi else [None])
     results: list[dict[str, Any]] = []
