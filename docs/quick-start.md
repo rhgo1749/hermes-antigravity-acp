@@ -42,7 +42,7 @@ What this does, in order:
 
 1. Resolves the pinned distribution for your platform from
    `antigravity_acp/registry.py` — since v0.13.0 (issue #211) the default is the
-   **unified CLI runtime (`1.5.29`)**; the explicit standalone opt-out
+   **unified CLI runtime (`1.5.32`)**; the explicit standalone opt-out
    (`--runtime standalone`) keeps the pinned server `1.5.2` — and downloads the
    archive over HTTPS from Google's first-party feed.
 2. Verifies the archive against the first-party publisher SHA-256 pin **before
