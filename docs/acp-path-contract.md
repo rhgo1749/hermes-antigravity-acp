@@ -64,12 +64,13 @@ now logs `account-legacy-home idx=N resolved=control-home-fallback` and
 `doctor` reports it, so the silent case no longer exists.
 
 `ACP_MUX_RUNTIME` is not a path knob: it selects the official child's spawn
-argv for the opt-in unified-CLI runtime (issue #204; see
-[opt-in-cli-runtime.md](opt-in-cli-runtime.md)). `standalone` (default, and
-what an empty value means) keeps the historical `--uid=` contract;
-`cli` spawns the binary named by `ACP_MUX_PAR` with the feed args
-`acp --process-per-session`; any other value fails closed at bind/probe time
-instead of guessing an argv shape.
+argv between the unified-CLI runtime (default since v0.13.0, issue #211;
+machinery shipped in issue #204; see
+[opt-in-cli-runtime.md](opt-in-cli-runtime.md)) and the standalone opt-out.
+`cli` (default, and what an unset or empty value means) spawns the binary named
+by `ACP_MUX_PAR` with the feed args `acp --process-per-session`; `standalone`
+(explicit opt-out) keeps the historical `--uid=` contract; any other value
+fails closed at bind/probe time instead of guessing an argv shape.
 
 ## 3. Registry schema (version 1)
 
