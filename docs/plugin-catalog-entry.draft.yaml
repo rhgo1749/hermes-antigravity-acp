@@ -11,7 +11,7 @@ title: Hermes Antigravity ACP
 repo: https://github.com/rhgo1749/hermes-antigravity-acp
 sha: "<40-HEX-AT-SUBMISSION>"
 subdir: hermes-plugin/antigravity-acp
-version: "0.13.6"
+version: "0.13.7"
 description: >-
   Google Antigravity through Google's official ACP server (ACP v1 JSON-RPC
   over stdio). Disclosure — registers one model provider at import and
@@ -28,7 +28,9 @@ description: >-
   Writes only its own state files under the active Hermes profile home.
   The on-demand account-usage profile hook reads quota only from the active
   Hermes profile's declared launch pins via the resolved managed CLI's exact
-  `usage --json` argv, never ambient launch-env state.
+  `usage --json` argv, never ambient launch-env state. Managed spawns force
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` so the pinned unified CLI cannot
+  self-update in place.
   Third-party network traffic is exclusively from the official Google ACP
   child process to Google endpoints; the plugin itself opens no connections.
   Model listing is live-only (every id comes from the signed-in account's
@@ -56,7 +58,7 @@ maintainer: rhgo1749
 tier: community
 category: models
 requires_hermes: ">=0.21.6"
-docs_url: https://github.com/rhgo1749/hermes-antigravity-acp/blob/main/docs/hermes-compatibility.md
+docs_url: https://github.com/rhgo1749/hermes-antigravity-acp/blob/v0.13.7/docs/hermes-compatibility.md
 capabilities:
   provides_tools: []
   provides_hooks: []
