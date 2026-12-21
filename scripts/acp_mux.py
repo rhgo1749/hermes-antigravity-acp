@@ -3997,6 +3997,9 @@ def _probe_lane_model_surfaces(
     }
     child_env["HOME"] = home
     child_env["GEMINI_HOME"] = pinned_gemini_home(home)
+    # Issue #267: force-disable the unified CLI's in-place self-updater so a
+    # pinned binary cannot be overwritten by a newer release.
+    child_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
 
     upstream_cmd, runtime_reason = _resolve_upstream_command(launcher, base_env)
     if runtime_reason is not None:
@@ -4553,6 +4556,9 @@ def main(relay_guard: Any = None) -> int:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ACP_MUX_")}
         env["HOME"] = home
         env["GEMINI_HOME"] = pinned_gemini_home(home)
+        # Issue #267: force-disable the unified CLI's in-place self-updater so
+        # a pinned binary cannot be overwritten by a newer release.
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         violation = mcp_config_violation(env["GEMINI_HOME"])
         if violation is not None:
             _log(f"mcp-config-guard {label}: {violation}")

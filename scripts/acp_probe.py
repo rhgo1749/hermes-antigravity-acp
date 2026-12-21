@@ -47,6 +47,9 @@ def main() -> int:
         errors="replace",
         bufsize=1,
         start_new_session=os.name != "nt",
+        # Issue #267: force-disable the unified CLI's in-place self-updater
+        # for this health-check spawn (overrides a parent "false").
+        env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     stdout_q: queue.Queue[str] = queue.Queue()

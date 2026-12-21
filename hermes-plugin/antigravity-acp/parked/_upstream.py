@@ -20,6 +20,9 @@ predates it); future changes must re-vendor from the fixed upstream source.
 2026-12-08 issue #182 three-mode ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`` policy
 and the symlink-resolving ``_acp_launch_is_mux`` re-vendored in lockstep with
 upstream ``replay/acp_transport.py``/``client.py``.
+2026-12-21 issue #267 forced ``AGY_CLI_DISABLE_AUTO_UPDATE=true`` injection in
+``_build_subprocess_env``, applied in lockstep with upstream
+``replay/acp_transport.py`` ``build_subprocess_env``.
 """
 
 from __future__ import annotations
@@ -598,6 +601,12 @@ def _build_subprocess_env(
         # overrides the container home-mode=auto policy on purpose (#182).
         env["HOME"] = isolated_home
         env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
+    # Issue #267: force-disable the unified CLI's in-place self-updater so a
+    # pinned binary cannot be overwritten by a newer release. Injected here,
+    # after the allowlist filter (never admitted from the parent env), so a
+    # parent value such as "false" cannot re-enable it. Lockstep with upstream
+    # replay/acp_transport.py build_subprocess_env.
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     return env
 
 

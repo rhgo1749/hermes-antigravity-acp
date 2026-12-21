@@ -198,6 +198,11 @@ def _resolve_isolated_home(*, override: str | None = None) -> str | None:
 def _child_env(*, isolated_home: str | None = None) -> dict[str, str]:
     # No ambient provider keys, mux control variables, or session identifiers.
     env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_KEYS}
+    # Issue #267: force-disable the unified CLI's in-place self-updater so a
+    # pinned binary cannot be overwritten by a newer release. Injected after
+    # the allowlist filter (the key is deliberately not in _ENV_KEYS), so a
+    # parent value such as "false" cannot re-enable it.
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     home = isolated_home if isolated_home is not None else _resolve_isolated_home()
     if home:
         env["HOME"] = home
@@ -1154,7 +1159,12 @@ def _resolve_official_command() -> tuple[list[str], list[str]]:
     if matched is None:
         if missing_archive and not verified_archive:
             raise LoginError("Verified official ACP archive is missing or invalid; run the project installer again.")
-        raise LoginError("Official ACP launcher is not managed; login refused.")
+        raise LoginError(
+            "Official ACP launcher is not managed; login refused. Recovery: "
+            "re-extract the pinned binary from the retained publisher archive "
+            "in its version directory, or re-run the project installer to "
+            "restore it."
+        )
     target, args = matched
     # Windows CreateProcess cannot execute a .cmd directly.
     # After validating it, start the pinned executable itself.
@@ -1216,7 +1226,12 @@ def _resolve_cli_login_command() -> list[str]:
                 "project installer again to restore it. To roll back to the pinned "
                 "standalone server instead, re-install with '--runtime standalone'."
             )
-        raise LoginError("Unified CLI ACP launcher is not managed; login refused.")
+        raise LoginError(
+            "Unified CLI ACP launcher is not managed; login refused. Recovery: "
+            "re-extract the pinned binary from the retained publisher archive "
+            "in its version directory, or re-run the project installer to "
+            "restore it."
+        )
     target, _args = matched
     return [target, "acp", "--login"]
 
