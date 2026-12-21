@@ -1,14 +1,14 @@
 # Unified CLI runtime — default since v0.13.0 (issue #211)
 
 The official Antigravity ACP update feed that advertises the pinned standalone
-server `1.5.2` also serves a newer **unified CLI distribution** (`1.5.29`,
+server `1.5.2` also serves a newer **unified CLI distribution** (`1.5.32`,
 single `antigravity` binary, `acp --process-per-session`). This document covers
 both official runtimes and their selection contract: issue #204 shipped the
 machinery as an opt-in, and issue #211 (v0.13.0, Plan B) moved the default.
 
 **Default since v0.13.0.** A default install, the default launcher
 (`antigravity-acp-cli`), the default login flow, and the default mux spawn
-contract all use unified CLI `1.5.29`. The pinned standalone server `1.5.2`,
+contract all use unified CLI `1.5.32`. The pinned standalone server `1.5.2`,
 its launcher name (`antigravity-acp-official`), its credential layout, and its
 historical spawn argv survive unchanged as an **explicit opt-out** —
 `--runtime standalone` (installer/login driver) or `ACP_MUX_RUNTIME=standalone`
@@ -19,9 +19,9 @@ remain as the historical evidence log.
 
 ## Runtime surfaces at a glance
 
-| Surface | Standalone opt-out (pinned `1.5.2`) | **Default** (`--runtime cli`, CLI `1.5.29`) |
+| Surface | Standalone opt-out (pinned `1.5.2`) | **Default** (`--runtime cli`, CLI `1.5.32`) |
 |---|---|---|
-| Version directory | `<prefix>/1.5.2/` | `<prefix>/1.5.29/` |
+| Version directory | `<prefix>/1.5.2/` | `<prefix>/1.5.32/` |
 | Archive format | `.zip` (`agy_acp_server.par` + `localharness_external`) | `.tar.gz` (single `antigravity` binary) on Linux/macOS; raw `.exe` on Windows |
 | Managed launcher | `~/.local/bin/antigravity-acp-official(.cmd)` | `~/.local/bin/antigravity-acp-cli(.cmd)` |
 | Spawn args | `--uid=` | `acp --process-per-session` (per-session worker processes) |
@@ -35,7 +35,7 @@ each uninstall removes only its own artifacts.
 ## Install, verify, remove
 
 ```sh
-# default install (unified CLI 1.5.29; fail-closed SHA-256 before extraction)
+# default install (unified CLI 1.5.32; fail-closed SHA-256 before extraction)
 python3 scripts/install_official.py
 
 # explicit opt-out install (pinned standalone server 1.5.2, historical launcher name)
@@ -108,7 +108,7 @@ verified CLI equivalent here.
 
 **One-time re-login per lane.** The vendor state directory moved from
 `.gemini/antigravity-acp/` to `.gemini/antigravity-cli/`, so credentials saved
-by `1.5.2` are not picked up by `1.5.29`. Switching a lane to the CLI runtime
+by `1.5.2` are not picked up by `1.5.32`. Switching a lane to the CLI runtime
 means running this login once per isolated home; existing vendor credentials
 are never copied between the two layouts.
 
