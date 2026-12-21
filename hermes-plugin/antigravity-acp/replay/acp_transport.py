@@ -371,6 +371,11 @@ def build_subprocess_env(
         # overrides the container home-mode=auto policy on purpose (#182).
         env["HOME"] = isolated_home
         env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
+    # Issue #267: force-disable the unified CLI's in-place self-updater so a
+    # pinned binary cannot be overwritten by a newer release. Injected here,
+    # after the allowlist filter (never admitted from the parent env), so a
+    # parent value such as "false" cannot re-enable it.
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     return env
 
 
@@ -1738,6 +1743,10 @@ def spawn_acp_process(
     # Declared launch-config env (issue #212) merges after narrowing; every key
     # written below is dynamic or engine-owned and therefore wins over it.
     child_env.update(declared_env)
+    # Issue #267: re-assert after the declared-env merge so the unified CLI's
+    # self-updater stays disabled at the final spawn assembly, regardless of
+    # which build_subprocess_env_fn a caller injected.
+    child_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     child_env.pop("ACP_MUX_SESSION_ID", None)
     if affinity_key:
         child_env["ACP_MUX_AFFINITY"] = affinity_key

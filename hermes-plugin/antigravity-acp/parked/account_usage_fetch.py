@@ -325,6 +325,10 @@ def _child_env(home: str | None, base: Mapping[str, str] | None = None) -> dict[
     """
     source = base if base is not None else {}
     env = {k: v for k, v in source.items() if not k.startswith("ACP_MUX_")}
+    # Issue #267: force-disable the unified CLI's in-place self-updater for
+    # the ``usage --json`` spawn so the pinned binary cannot be overwritten.
+    # Injected after filtering, overriding any declared/parent "false".
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     if home:
         env["HOME"] = home
         env["GEMINI_HOME"] = os.path.join(home, ".gemini")

@@ -218,6 +218,10 @@ class AcpConnection:
                 launch_is_mux=_acp_launch_is_mux(self._argv[0], self._argv[1:])
             )
         env.update(self._mux_env)
+        # Issue #267: final assembly seam — force-disable the unified CLI's
+        # in-place self-updater even when a caller-supplied base_env bypassed
+        # _build_subprocess_env. Mux control keys cannot carry this variable.
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         # Capture the exact child HOME after finalization (issue #207): schema-read exemption roots.
         self.child_home = str(env["HOME"]) if env.get("HOME") else None
         popen_kwargs: dict[str, Any] = {
