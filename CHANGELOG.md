@@ -4,6 +4,19 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.7 — 2026-12-21
+
+### Unified CLI auto-update disabled for managed spawns
+
+- **#267 / #268:** Force `AGY_CLI_DISABLE_AUTO_UPDATE=true` at every
+  managed child-env assembly — Replay and vendored Parked env builders,
+  final spawn seams, login, account-usage fetch, mux, and the health-check
+  probe — without widening any env allowlist, so the pinned unified CLI
+  binary can no longer be overwritten in place by its built-in
+  auto-updater. Launcher-not-managed refusals now carry a recovery hint
+  (re-extract from the retained publisher archive, or re-run the
+  installer).
+
 ## v0.13.6 — 2026-12-20
 
 ### Active-profile-bound usage reads and hidden paste input
