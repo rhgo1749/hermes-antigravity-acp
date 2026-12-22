@@ -572,10 +572,12 @@ def test_failed_open_is_a_provider_error_and_not_live(tmp_path):
 
 def test_child_spawned_after_close_is_reaped(tmp_path):
     started, gate = [], threading.Event()
+    entered = threading.Event()
     log = tmp_path / "agy.log"
     behaviour = json.dumps({"script": [[{"text": "x"}]], "log": str(log)})
 
     def spawn(key, cwd):
+        entered.set()  # worker is inside spawn, about to block on gate
         gate.wait(5)  # still spawning when the conversation is closed (close() removes its cwd)
         conn = AcpConnection(sys.executable, [FAKE, behaviour], str(tmp_path))
         conn.start()
@@ -590,7 +592,7 @@ def test_child_spawned_after_close_is_reaped(tmp_path):
 
     th = threading.Thread(target=go)
     th.start()
-    time.sleep(0.5)
+    assert entered.wait(10), "worker never reached spawn()"
     conv.cancel(token)
     conv.close()
     gate.set()
