@@ -58,9 +58,19 @@ class ProviderOrigin:
                 raise ValueError("snapshot_loader_not_original")
             root = Path(frame.f_globals["_snapshot_root"])
             target = Path(value)
+            module_name = frame.f_locals["module_name"]
+            # Core names the snapshot slot two deterministic ways: the
+            # v0.21.6 floor uses the module name verbatim; main (89facf51dc4)
+            # uses the 16-hex sha1 digest of it for Windows MAX_PATH. Both
+            # are exact derivations of module_name — never a wildcard.
+            allowed = {
+                root / module_name / self.installed.name,
+                root / hashlib.sha1(str(module_name).encode()).hexdigest()[:16]
+                / self.installed.name,
+            }
             if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
                     or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
-                    or target != root / frame.f_locals["module_name"] / self.installed.name
+                    or target not in allowed
                     or not target.is_relative_to(root)
                     or self.owned_root is not None and not target.is_relative_to(self.owned_root)):
                 raise ValueError("snapshot_scope_mismatch")
