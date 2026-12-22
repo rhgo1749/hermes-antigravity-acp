@@ -15,6 +15,7 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 from .parked import plugin_config as _plugin_config
+from .parked.launcher import resolve_launcher as _resolve_launcher
 
 logger = logging.getLogger(__name__)
 
@@ -65,17 +66,6 @@ def _resolve_launch_command(command: object) -> str | None:
     if candidate.is_file():
         return str(candidate)
     return None
-
-
-def _default_official_command() -> str:
-    """Resolve the user-scoped official launcher without assuming a fixed home."""
-    launcher_name = (
-        "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
-    )
-    launcher = Path.home() / ".local" / "bin" / launcher_name
-    if launcher.is_file():
-        return str(launcher)
-    return "antigravity-acp-official"
 
 
 _REPLAY_PROVIDER_ID = "antigravity-acp-replay"
@@ -175,6 +165,27 @@ def _rate_limit_retries() -> int:
     return max(0, min(value, _MAX_RATE_LIMIT_RETRIES))
 
 
+def _profile_launcher(
+    profile: ProviderProfile,
+) -> tuple[str, list[str]]:
+    """The profile's launch pair, re-resolved through the shared resolver.
+
+    Replay's declared ``process_command_env_vars`` is only
+    ``HERMES_ANTIGRAVITY_ACP_COMMAND``; the Parked-MCP command variable is
+    scoped to the Parked engine and must not steer Replay spawns.
+    """
+    replay_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key == "HERMES_ANTIGRAVITY_ACP_COMMAND"
+    }
+    return _resolve_launcher(
+        source_env=replay_env,
+        pinned_command=getattr(profile, "process_command", None),
+        pinned_args=getattr(profile, "process_args", ()),
+    )
+
+
 class AntigravityACPProfile(ProviderProfile):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -205,7 +216,7 @@ class AntigravityACPProfile(ProviderProfile):
         return plugin_usage_snapshot(
             getattr(self, "_declared_launch_env", None) or _STORED_LAUNCH_ENV,
             provider_slug=self.name,
-            process_command=self.process_command,
+            process_command=_profile_launcher(self)[0],
         )
 
     def account_usage_policy(self) -> dict[str, str] | None:
@@ -222,7 +233,17 @@ class AntigravityACPProfile(ProviderProfile):
         # Hermes may reconstruct runtime metadata with explicit-but-empty launch
         # fields (command=None / args=[]) or carry over another external-process
         # provider's acp_command across a fallback switch (e.g. claude -> agy).
-        own_commands = {c for c in (self.process_command, _default_official_command()) if c}
+        resolved_command, resolved_args = _profile_launcher(self)
+        own_commands = {
+            c
+            for c in (
+                resolved_command,
+                self.process_command,
+                "antigravity-acp-cli",
+                "antigravity-acp-official",
+            )
+            if c
+        }
         # Issue #214: a stale same-basename duplicate from another directory must
         # never silently override the absolute pin — enforce the pin with a warning.
         if _is_stale_duplicate_command(client_kwargs.get("acp_command"), self.process_command):
@@ -239,8 +260,8 @@ class AntigravityACPProfile(ProviderProfile):
                 client_kwargs.get("command"),
                 self.process_command,
             )
-            client_kwargs["command"] = self.process_command
-            client_kwargs["args"] = list(self.process_args)
+            client_kwargs["command"] = resolved_command
+            client_kwargs["args"] = list(resolved_args)
         if _is_foreign_provider_command(client_kwargs.get("acp_command"), own_commands):
             logger.warning(
                 "antigravity-acp-replay: ignoring foreign provider acp_command=%r; using %r",
@@ -255,12 +276,12 @@ class AntigravityACPProfile(ProviderProfile):
                 client_kwargs.get("command"),
                 self.process_command,
             )
-            client_kwargs["command"] = self.process_command
-            client_kwargs["args"] = list(self.process_args)
+            client_kwargs["command"] = resolved_command
+            client_kwargs["args"] = list(resolved_args)
         if not client_kwargs.get("command"):
-            client_kwargs["command"] = self.process_command
+            client_kwargs["command"] = resolved_command
         if not client_kwargs.get("args"):
-            client_kwargs["args"] = list(self.process_args)
+            client_kwargs["args"] = list(resolved_args)
         if not client_kwargs.get("base_url"):
             client_kwargs["base_url"] = self.base_url
         client_kwargs.setdefault("rate_limit_retries", _rate_limit_retries())
@@ -302,9 +323,10 @@ class AntigravityACPProfile(ProviderProfile):
                 _PROBE_TIMEOUT_SECONDS,
                 exclusive_minimum=0.0,
             )
+        resolved_command, resolved_args = _profile_launcher(self)
         client = self.create_client(
-            command=self.process_command,
-            args=list(self.process_args),
+            command=resolved_command,
+            args=list(resolved_args),
         )
         try:
             client.list_models(timeout_seconds=timeout_seconds)
@@ -388,9 +410,10 @@ class AntigravityACPProfile(ProviderProfile):
         if cached is not None and time.monotonic() < cached[0]:
             return list(cached[1])
         try:
+            resolved_command, resolved_args = _profile_launcher(self)
             client = self.create_client(
-                command=self.process_command,
-                args=list(self.process_args),
+                command=resolved_command,
+                args=list(resolved_args),
             )
         except Exception:
             return None
@@ -441,6 +464,12 @@ class AntigravityACPProfile(ProviderProfile):
         return rows or None
 
 
+_REPLAY_LAUNCHER = _resolve_launcher(
+    stored_command=_STORED_PROCESS_COMMAND,
+    stored_args=_STORED_PROCESS_ARGS,
+    env_override=False,
+)
+
 antigravity_acp_replay = AntigravityACPProfile(
     name="antigravity-acp-replay",
     aliases=(
@@ -458,11 +487,11 @@ antigravity_acp_replay = AntigravityACPProfile(
     auth_type="external_process",
     supports_vision=True,
     supports_vision_tool_messages=True,
-    # Use the official launcher directly. Host-specific muxes remain an explicit
-    # command override and are not a prerequisite for a generic installation.
-    process_command=_STORED_PROCESS_COMMAND or _default_official_command(),
-    # The official launcher supplies platform-specific registry arguments.
-    process_args=_STORED_PROCESS_ARGS,
+    # Shared launcher resolver (parked/launcher.py): stored launch config,
+    # then the managed antigravity-acp-cli / antigravity-acp-official
+    # launchers. The managed launchers supply their own launch args.
+    process_command=_REPLAY_LAUNCHER[0],
+    process_args=tuple(_REPLAY_LAUNCHER[1]),
     process_command_env_vars=("HERMES_ANTIGRAVITY_ACP_COMMAND",),
     process_args_env_var="HERMES_ANTIGRAVITY_ACP_ARGS",
     # No curated picker floor: every offered model id must come from the

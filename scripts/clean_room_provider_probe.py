@@ -42,7 +42,7 @@ DISPLAY_NAME = "Antigravity ACP"
 REPLAY_DISPLAY_NAME = "Antigravity ACP (Replay engine)"
 BASE_URL = "acp://antigravity"
 AUTH_TYPE = "external_process"
-LAUNCHER_NAME = "antigravity-acp-official"
+LAUNCHER_NAME = os.environ.get("CLEAN_ROOM_EXPECTED_LAUNCHER", "antigravity-acp-official")
 
 
 def _fingerprint(text: str) -> str:

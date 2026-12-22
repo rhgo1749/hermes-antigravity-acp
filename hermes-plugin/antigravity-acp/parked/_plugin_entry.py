@@ -26,11 +26,10 @@ from providers.base import ProviderProfile
 from . import plugin_config as _plugin_config
 from .client import (
     _capture_turn_env,
-    _configured_command,
     _declared_mux_env,
-    _default_official_command,
     _profile_raw_env,
 )
+from .launcher import resolve_launcher as _resolve_launcher
 
 _DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
 _DISCOVERY_TTL_MAX_SECONDS = 86400.0
@@ -54,6 +53,23 @@ _FOREIGN_PROVIDER_COMMANDS = frozenset({
     "codex", "codex.cmd", "codex.exe",
     "opencode", "opencode.cmd", "opencode.exe",
 })
+
+
+def _profile_launcher(
+    profile: ProviderProfile, source_env: Mapping[str, str] | None = None
+) -> tuple[str, list[str]]:
+    """The profile's launch pair, re-resolved through the shared resolver.
+
+    An environment override wins over the profile's pinned pair; a bare
+    (non-absolute) pinned name is re-resolved against the current managed
+    launchers so a fresh ``antigravity-acp-cli`` install is picked up even
+    when the profile was built before it appeared.
+    """
+    return _resolve_launcher(
+        source_env=source_env,
+        pinned_command=getattr(profile, "process_command", None),
+        pinned_args=getattr(profile, "process_args", ()),
+    )
 
 
 def _is_foreign_provider_command(command: Any, own_commands: set[str]) -> bool:
@@ -157,7 +173,7 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         return plugin_usage_snapshot(
             self._declared_launch_env,
             provider_slug=self.name,
-            process_command=self.process_command,
+            process_command=_profile_launcher(self)[0],
         )
 
     def account_usage_policy(self) -> dict[str, str] | None:
@@ -167,8 +183,17 @@ class AntigravityAcpMcpProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityAcpMcpClient
 
-        own_cmd = _configured_command() or self.process_command
-        own_commands = {c for c in (_configured_command(), self.process_command, _default_official_command()) if c}
+        own_cmd, own_args = _profile_launcher(self)
+        own_commands = {
+            c
+            for c in (
+                own_cmd,
+                self.process_command,
+                "antigravity-acp-cli",
+                "antigravity-acp-official",
+            )
+            if c
+        }
         # Issue #214: a stale same-basename duplicate from another directory must
         # never silently override the absolute pin — enforce the pin with a warning.
         if _is_stale_duplicate_command(client_kwargs.get("acp_command"), own_cmd):
@@ -186,7 +211,7 @@ class AntigravityAcpMcpProfile(ProviderProfile):
                 own_cmd,
             )
             client_kwargs["command"] = own_cmd
-            client_kwargs["args"] = list(self.process_args)
+            client_kwargs["args"] = list(own_args)
         if _is_foreign_provider_command(client_kwargs.get("acp_command"), own_commands):
             logger.warning(
                 "antigravity-acp: ignoring foreign provider acp_command=%r; using %r",
@@ -202,11 +227,11 @@ class AntigravityAcpMcpProfile(ProviderProfile):
                 own_cmd,
             )
             client_kwargs["command"] = own_cmd
-            client_kwargs["args"] = list(self.process_args)
+            client_kwargs["args"] = list(own_args)
         if not client_kwargs.get("command"):
             client_kwargs["command"] = own_cmd
         if not client_kwargs.get("args"):
-            client_kwargs["args"] = list(self.process_args)
+            client_kwargs["args"] = list(own_args)
         if not client_kwargs.get("base_url"):
             client_kwargs["base_url"] = self.base_url
         client_kwargs.setdefault("launch_env", dict(self._declared_launch_env))
@@ -229,13 +254,13 @@ class AntigravityAcpMcpProfile(ProviderProfile):
     def _server_model_rows(self) -> list[dict[str, Any]] | None:
         try:
             raw_env = _profile_raw_env()
-            launcher_command = _configured_command(raw_env) or self.process_command
+            launcher_command, launcher_args = _profile_launcher(self, raw_env)
             raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
-                command=launcher_command, args=tuple(self.process_args), raw_env=raw_env
+                command=launcher_command, args=tuple(launcher_args), raw_env=raw_env
             )
         except Exception:  # noqa: BLE001 - discovery must fail closed on broken profile policy
             return None
-        launcher = (launcher_command, tuple(self.process_args))
+        launcher = (launcher_command, tuple(launcher_args))
         cache_key = (owner_home, isolated_home, launcher)
         cache_lock = getattr(self, "_models_cache_lock", None)
         if cache_lock is None:
@@ -336,6 +361,11 @@ def register_parked_profiles(
     (issue #212) that both engines merge into mux child environments after
     narrowing.  Returns the default profile for test introspection.
     """
+    resolved_command, resolved_args = _resolve_launcher(
+        stored_command=stored_process_command,
+        stored_args=stored_process_args,
+        env_override=False,
+    )
     default = AntigravityAcpMcpProfile(
         name="antigravity-acp",
         aliases=(
@@ -359,8 +389,8 @@ def register_parked_profiles(
         base_url="acp://antigravity",
         auth_type="external_process",
         supports_vision=True,
-        process_command=stored_process_command or _default_official_command(),
-        process_args=tuple(stored_process_args),
+        process_command=resolved_command,
+        process_args=tuple(resolved_args),
         process_command_env_vars=(
             "HERMES_ANTIGRAVITY_ACP_MCP_COMMAND",
             "HERMES_ANTIGRAVITY_ACP_COMMAND",

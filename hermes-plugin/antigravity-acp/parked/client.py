@@ -6,14 +6,13 @@ import atexit
 import hashlib
 import json
 import os
-import shutil
 import threading
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from . import plugin_config as _plugin_config
+from .launcher import resolve_launcher as _resolve_launcher
 from ._hermes_seam import _conversation_affinity, _DualModeCompletionCreate, completion_to_stream_chunks
 from ._upstream import (
     _acp_launch_is_mux,
@@ -59,29 +58,6 @@ def thinking_level(reasoning_effort: Any, source_env: Mapping[str, str] | None =
             if mapped is not None:
                 return mapped
     return _EFFORT_TO_THINKING.get(str(reasoning_effort or "").strip().lower())
-
-
-def _default_official_command() -> str:
-    """Resolve the user-scoped official launcher without assuming a fixed home."""
-    launcher_name = (
-        "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
-    )
-    launcher = Path.home() / ".local" / "bin" / launcher_name
-    if launcher.is_file():
-        return str(launcher)
-    return shutil.which(launcher_name) or launcher_name
-
-
-def _configured_command(source_env: Mapping[str, str] | None = None) -> str:
-    env_view = source_env if source_env is not None else os.environ
-    return (
-        str(env_view.get("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "") or "").strip()
-        or str(env_view.get("HERMES_ANTIGRAVITY_ACP_COMMAND", "") or "").strip()
-    )
-
-
-def _default_command(source_env: Mapping[str, str] | None = None) -> tuple[str, list[str]]:
-    return (_configured_command(source_env) or _default_official_command()), []
 
 
 def _profile_raw_env() -> dict[str, str]:
@@ -300,10 +276,16 @@ class AntigravityAcpMcpClient:
                  launch_env: Mapping[str, str] | None = None, **_: Any) -> None:
         self.api_key = api_key or "antigravity-acp-mcp"
         self.base_url = base_url or ACP_MARKER_BASE_URL
-        default_cmd, default_args = _default_command()
-        self._command = acp_command or command or default_cmd
+        explicit_command = acp_command or command
         selected = acp_args if acp_args is not None else args
-        self._args = list(selected) if selected else default_args
+        if explicit_command:
+            # An explicit command owns its args: never inherit the default
+            # launch target's args (they belong to a different launcher).
+            self._command = explicit_command
+            self._args = list(selected) if selected is not None else []
+        else:
+            self._command, default_args = _resolve_launcher()
+            self._args = list(selected) if selected is not None else list(default_args)
         # Declared launch-config mux env (issue #212): static runtime-selection
         # values for mux spawns; dynamic per-request keys still win at spawn time.
         self._launch_env = dict(launch_env or {})
@@ -317,13 +299,19 @@ class AntigravityAcpMcpClient:
                                 reasoning_effort: Any = None, **_: Any) -> Any:
         messages = list(messages or [])
         raw_env = _profile_raw_env()
-        command = _configured_command(raw_env) or self._command
+        # Re-resolve as one pair: an env override replaces command AND args,
+        # so the previous target's args never ride along with a new command.
+        command, launch_args = _resolve_launcher(
+            source_env=raw_env,
+            pinned_command=self._command,
+            pinned_args=self._args,
+        )
         raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
-            command=command, args=self._args, raw_env=raw_env
+            command=command, args=launch_args, raw_env=raw_env
         )
         registry = _registry(
             command,
-            self._args,
+            launch_args,
             owner_home=owner_home,
             isolated_home=isolated_home,
             base_env=child_env,

@@ -17,8 +17,9 @@ CLIENT_SOURCE = (PLUGIN_DIR / "client.py").read_text(encoding="utf-8")
 
 
 def test_process_args_pin_official_wrapper_contract() -> None:
-    assert "process_args=_STORED_PROCESS_ARGS," in PLUGIN_SOURCE
-    assert "_STORED_PROCESS_COMMAND or _default_official_command()" in PLUGIN_SOURCE
+    assert "process_args=tuple(_REPLAY_LAUNCHER[1])," in PLUGIN_SOURCE
+    assert "_REPLAY_LAUNCHER = _resolve_launcher(" in PLUGIN_SOURCE
+    assert "process_command=_REPLAY_LAUNCHER[0]," in PLUGIN_SOURCE
     assert 'process_args=("--uid=",)' not in PLUGIN_SOURCE
     assert '"antigravity-acp-mux"' not in PLUGIN_SOURCE
 
@@ -252,7 +253,10 @@ def _load_plugin(monkeypatch):
 
 
 def test_profile_builds_standalone_client_without_core_acp_module(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.delitem(sys.modules, "agent.copilot_acp_client", raising=False)
     module = _load_plugin(monkeypatch)
 
@@ -261,7 +265,7 @@ def test_profile_builds_standalone_client_without_core_acp_module(monkeypatch, t
     assert client.__class__.__name__ == "AntigravityACPClient"
     assert client.HERMES_SKIP_TRANSPORT_WRAP is True
     assert client.HERMES_SKIP_ASYNC_WRAP is True
-    assert client._acp_command == "antigravity-acp-official"
+    assert client._acp_command == "antigravity-acp-cli"
     assert client._acp_args == []
 
 
@@ -277,6 +281,8 @@ def test_profile_preserves_legacy_provider_aliases(monkeypatch) -> None:
 
 
 def test_create_client_repairs_falsy_runtime_launch_metadata(monkeypatch) -> None:
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
     module = _load_plugin(monkeypatch)
     client = module.antigravity_acp_replay.create_client(command=None, args=[], base_url=None)
 
@@ -493,6 +499,8 @@ def test_probe_and_discovery_budgets_survive_slow_spawns(monkeypatch, tmp_path) 
 
 
 def test_replay_profile_create_client_ignores_foreign_provider_command(monkeypatch, caplog) -> None:
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
     foreign_profile = types.SimpleNamespace(
         name="custom-other-cli",
         auth_type="external_process",

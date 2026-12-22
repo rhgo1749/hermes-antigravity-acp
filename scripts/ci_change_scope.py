@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.summary is not None:
         lanes = []
         if scope.os_lanes:
-            lanes.append("acp-clean-room, windows-x64, macos-arm64")
+            lanes.append("acp-clean-room, windows-x64, macos-arm64, cli-clean-room")
         if scope.extended_arm:
             lanes.append("windows-arm64, linux-aarch64")
         body = ["### Change scope", f"- reason: `{scope.reason}`"]

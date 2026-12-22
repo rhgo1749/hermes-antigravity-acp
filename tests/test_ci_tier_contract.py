@@ -92,6 +92,7 @@ ALL_LANES = (
     "windows-x64",
     "windows-arm64",
     "macos-arm64",
+    "cli-clean-room",
     "linux-aarch64",
     "upstream-hermes-compat",
     "catalog-floor-gate",
@@ -114,7 +115,7 @@ def test_fast_lanes_are_unconditional(ci: str) -> None:
 
 
 def test_os_lanes_gate_on_os_scope(ci: str) -> None:
-    for job_id in ("acp-clean-room", "windows-x64", "macos-arm64"):
+    for job_id in ("acp-clean-room", "windows-x64", "macos-arm64", "cli-clean-room"):
         block = _job_block(ci, job_id)
         assert "needs: change-scope" in block
         assert "if: needs.change-scope.outputs.os_lanes == 'true'" in block
@@ -125,6 +126,19 @@ def test_arm_lanes_gate_on_packaging_scope(ci: str) -> None:
         block = _job_block(ci, job_id)
         assert "needs: change-scope" in block
         assert "if: needs.change-scope.outputs.extended_arm == 'true'" in block
+
+
+def test_cli_clean_room_uses_default_runtime_without_standalone(ci: str) -> None:
+    block = _job_block(ci, "cli-clean-room")
+    assert "install_acp.py install --hermes-home" in block
+    assert "install_acp.py verify --hermes-home" in block
+    assert "clean_room_provider_probe.py" in block
+    assert "CLEAN_ROOM_EXPECTED_LAUNCHER: antigravity-acp-cli" in block
+    # The lane's whole point: default runtime, cli-only, no launch config.
+    install_command = block.split("python scripts/install_acp.py install", 1)[1].split("\n", 1)[0]
+    assert "--runtime" not in install_command
+    assert "antigravity-acp-official" in block
+    assert "launch_config.json" in block
 
 
 def test_native_runner_labels(ci: str) -> None:
@@ -468,7 +482,7 @@ FULL = {"os_lanes": "true", "extended_arm": "true", "reason": "dispatch"}
 def test_gate_passes_when_everything_required_succeeded() -> None:
     ok, report = gate_mod.evaluate(FULL, ALL_SUCCESS)
     assert ok, report
-    ok, _ = gate_mod.evaluate(FAST_ONLY, _results(**{k: "skipped" for k in ("acp-clean-room", "windows-x64", "macos-arm64", "windows-arm64", "linux-aarch64")}))
+    ok, _ = gate_mod.evaluate(FAST_ONLY, _results(**{k: "skipped" for k in ("acp-clean-room", "windows-x64", "macos-arm64", "cli-clean-room", "windows-arm64", "linux-aarch64")}))
     assert ok
 
 
