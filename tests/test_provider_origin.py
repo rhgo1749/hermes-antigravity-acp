@@ -63,6 +63,45 @@ class ProviderOriginTests(unittest.TestCase):
         with self.observe_fixture(origin):
             self.loader.__dict__["_snapshot"](source or self.plugin, target.parent.name)
 
+    def test_main_digest_slot_layout_binds(self):
+        # Upstream main (89facf51dc4) names the snapshot slot by the
+        # 16-hex sha1 digest of module_name instead of the module name.
+        import hashlib
+
+        module_name = "antigravity_acp_9f07a00750bab550"
+        slot = hashlib.sha1(module_name.encode()).hexdigest()[:16]
+        frozen = self.private / slot / self.plugin.name
+        frozen.parent.mkdir()
+        shutil.copytree(self.plugin, frozen)
+        self.loader.__dict__["result"] = frozen
+        with self.observe_fixture():
+            self.loader.__dict__["_snapshot"](self.plugin, module_name)
+        self.assertTrue(self.origin.accepts(frozen / "__init__.py", "__init__.py"))
+        self.assertEqual([], self.origin.errors)
+
+    def test_digest_slot_for_other_module_is_rejected(self):
+        # A digest-shaped slot that is not the digest of THIS module_name
+        # must fail closed.
+        frozen = self.private / "0123456789abcdef" / self.plugin.name
+        frozen.parent.mkdir()
+        shutil.copytree(self.plugin, frozen)
+        origin = ProviderOrigin(
+            self.plugin, self.home, self.core, owned_root=self.root)
+        self.loader.__dict__["result"] = frozen
+        with self.observe_fixture(origin):
+            self.loader.__dict__["_snapshot"](self.plugin, "antigravity_acp_other")
+        self.assertFalse(origin.accepts(frozen / "__init__.py", "__init__.py"))
+        self.assertTrue(origin.errors)
+
+    def test_arbitrary_slot_path_is_rejected(self):
+        frozen = self.snapshot(name="arbitrary-slot")
+        origin = ProviderOrigin(self.plugin, self.home, self.core, owned_root=self.root)
+        self.loader.__dict__["result"] = frozen
+        with self.observe_fixture(origin):
+            self.loader.__dict__["_snapshot"](self.plugin, "unrelated_module_xyz")
+        self.assertFalse(origin.accepts(frozen / "__init__.py", "__init__.py"))
+        self.assertTrue(origin.errors)
+
     def test_legacy_exact_installed_tree_still_passes(self):
         self.assertTrue(self.origin.accepts(self.plugin / "__init__.py", "__init__.py"))
         self.assertTrue(self.origin.accepts(self.plugin / "client.py", "client.py"))
