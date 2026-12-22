@@ -105,6 +105,21 @@ def test_expired_or_malformed_marker_suppresses_nothing():
     assert audit.scan_text(_LEAKED_HOME + "  # " + malformed) == ["personal_home_path"]
 
 
+def test_audit_allowlist_matches_deployed_provider_fileset():
+    """The audit's public-provider allowlist must mirror the deployer's
+    REQUIRED fileset exactly. Adding a provider module to one list only
+    makes CI fail with a bare ``public_provider_tree_file=1`` (issue #273
+    added ``parked/launcher.py`` to REQUIRED but not here)."""
+    spec = importlib.util.spec_from_file_location(
+        "deploy_hermes_profiles_for_audit", ROOT / "scripts" / "deploy_hermes_profiles.py"
+    )
+    assert spec is not None and spec.loader is not None
+    deployer = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = deployer
+    spec.loader.exec_module(deployer)
+    assert set(deployer.REQUIRED) == set(audit.PUBLIC_PROVIDER_FILES)
+
+
 def test_scanner_still_reports_secret_rules_line_locally():
     synthetic = "Authorization: Bearer " + ("z" * 40)
     assert audit.scan_text("intro line\n" + synthetic + "\noutro line") == ["bearer_token"]
