@@ -655,6 +655,75 @@ def test_parked_usage_verdict_decision_table(canary):
         [turn(True, True), turn(True, True, True)]) == ("surfaced_consumption_sum", "fail")
 
 
+def test_surfaced_collides_anchor_exception(canary):
+    """v0.13.8 run4 false positive: the #219 ``usage_update_occupancy`` anchor
+    equals the prompt result's ``totalTokens`` because the server derives both
+    from the same terminal snapshot — provenance, not contamination."""
+    import types
+
+    def usage(prompt, completion, total, source=None):
+        obj = types.SimpleNamespace(
+            prompt_tokens=prompt, completion_tokens=completion,
+            total_tokens=total)
+        if source is not None:
+            obj.prompt_tokens_source = source
+        return obj
+
+    reported = {2197, 36, 10932, 0, 18, 13165}
+    # anchored prompt == reported totalTokens: exempt
+    assert canary._surfaced_collides(
+        usage(13165, 13, 13178, "usage_update_occupancy"), reported) is False
+    # anchored prompt exempt, but a completion/total collision still fails
+    assert canary._surfaced_collides(
+        usage(13165, 36, 13201, "usage_update_occupancy"), reported) is True
+    assert canary._surfaced_collides(
+        usage(13165, 13, 13165, "usage_update_occupancy"), reported) is True
+    # local-estimate prompt bucket is NOT exempt
+    assert canary._surfaced_collides(
+        usage(13165, 13, 13178, "local_estimate"), reported) is True
+    assert canary._surfaced_collides(usage(13165, 13, 13178), reported) is True
+    # no usage at all: nothing surfaced
+    assert canary._surfaced_collides(None, reported) is False
+
+
+def test_is_own_bridge_permission_meta_less_eager(canary):
+    """v0.13.8 run4 false positive: the unified CLI emits meta-less eager
+    ``mcp_<server>_<tool>`` permission frames; the judge must recognise them
+    like the production gate does, and fail closed otherwise."""
+    servers = {"hermes-ba08a0cb"}
+    # meta-less eager bridge frame (the run4 shape)
+    assert canary._is_own_bridge_permission(
+        {"name": "mcp_hermes-ba08a0cb_canary_echo"}, servers) is True
+    assert canary._is_own_bridge_permission(
+        {"name": "mcp_hermes-ba08a0cb_canary_echo", "_meta": {}}, servers) is True
+    # foreign server / empty tool suffix / native name
+    assert canary._is_own_bridge_permission(
+        {"name": "mcp_hermes-deadbeef_canary_echo"}, servers) is False
+    assert canary._is_own_bridge_permission(
+        {"name": "mcp_hermes-ba08a0cb_"}, servers) is False
+    assert canary._is_own_bridge_permission(
+        {"name": "run_command"}, servers) is False
+    # authoritative _meta form
+    assert canary._is_own_bridge_permission(
+        {"name": "anything", "_meta": {
+            "is_mcp_tool_call": True,
+            "mcp": {"server": "hermes-ba08a0cb", "tool": "canary_echo"}}},
+        servers) is True
+    assert canary._is_own_bridge_permission(
+        {"name": "anything", "_meta": {
+            "is_mcp_tool_call": True,
+            "mcp": {"server": "hermes-deadbeef", "tool": "canary_echo"}}},
+        servers) is False
+    # explicit-but-unverified _meta fails closed even with a bridge-shaped name
+    assert canary._is_own_bridge_permission(
+        {"name": "mcp_hermes-ba08a0cb_canary_echo",
+         "_meta": {"is_mcp_tool_call": False}}, servers) is False
+    assert canary._is_own_bridge_permission(
+        {"name": "mcp_hermes-ba08a0cb_canary_echo",
+         "_meta": {"other": True}}, servers) is False
+    assert canary._is_own_bridge_permission("not-a-dict", servers) is False
+
+
 def test_parked_cancel_verdict_distinguishes_race_from_failure(canary):
     base = {"prompt_issued": True, "raced_completion": False,
             "thread_alive": False, "session_cancel_sent": True,
