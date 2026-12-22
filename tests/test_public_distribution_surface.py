@@ -57,6 +57,8 @@ CANONICAL_PROVIDER_FILES = {
     "parked/account_usage_fetch.py",
     "parked/acp_connection.py",
     "parked/client.py",
+    # Shared launcher (command, args) resolver (issue #273).
+    "parked/launcher.py",
     "parked/conversation.py",
     "parked/matcher.py",
     "parked/parked_mcp.py",
@@ -122,7 +124,7 @@ def _personal_ops_tokens():
 def test_canonical_fileset_witness_matches_deployer_contract() -> None:
     deploy = _deploy()
     assert set(deploy.REQUIRED) == CANONICAL_PROVIDER_FILES
-    assert len(deploy.REQUIRED) == 33  # + account-quota hook owner shared by both profiles (#220) + vendor quota digest owner (#201)
+    assert len(deploy.REQUIRED) == 34  # + account-quota hook owner shared by both profiles (#220) + vendor quota digest owner (#201) + shared launcher resolver (#273)
 
 
 _PROVIDER_PREFIX = "hermes-plugin/antigravity-acp/"
@@ -549,6 +551,7 @@ def _load_installed_provider(monkeypatch, provider_path: Path):
 @pytest.mark.skipif(os.name == "nt", reason="fake ACP archive is a POSIX test executable")
 def test_clean_single_account_install_ships_no_personal_ops_surface(monkeypatch, tmp_path) -> None:
     installer = _load_script(SCRIPTS / "install_acp.py", "pds_install_acp")
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     if os.name == "nt":
         monkeypatch.setenv("USERPROFILE", str(tmp_path))

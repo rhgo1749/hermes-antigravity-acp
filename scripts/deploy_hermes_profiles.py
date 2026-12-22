@@ -92,6 +92,8 @@ REQUIRED = (
     "parked/account_usage_fetch.py",
     "parked/acp_connection.py",
     "parked/client.py",
+    # Shared launcher (command, args) resolver (issue #273).
+    "parked/launcher.py",
     "parked/conversation.py",
     "parked/matcher.py",
     "parked/parked_mcp.py",

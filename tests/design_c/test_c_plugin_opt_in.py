@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import re
 import shutil
 import sys
@@ -147,7 +148,7 @@ def test_parked_tree_passes_public_hygiene_scan() -> None:
         for path in sorted(PLUGIN_DIR.rglob("*"))
         if path.is_file() and "__pycache__" not in path.relative_to(PLUGIN_DIR).parts
     ]
-    assert len(files) == 16  # 10 engine modules + usage contract + usage store + account-quota hook owner (#220) + vendor failure-digest owner (#201) + plugin config + package marker
+    assert len(files) == 17  # 10 engine modules + usage contract + usage store + account-quota hook owner (#220) + vendor failure-digest owner (#201) + plugin config + package marker + shared launcher resolver (#273)
     for path in files:
         text = path.read_text(encoding="utf-8")
         assert audit.scan_text(text) == [], f"secret rule triggered in {path.name}"
@@ -361,22 +362,40 @@ def test_declared_mux_env_loads_and_reaches_constants(monkeypatch, tmp_path) -> 
         sys.modules.pop("_isolated_env_acp", None)
 
 
-def test_default_official_command_prefers_user_bin_then_path_then_name(monkeypatch, tmp_path) -> None:
-    from antigravity_acp_mcp import client as c
+def test_resolver_prefers_cli_user_bin_then_path_then_official(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
+    from antigravity_acp_mcp import launcher as launcher_mod
 
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr(c.shutil, "which", lambda _name: None)
-    launcher_name = "antigravity-acp-official.cmd" if c.os.name == "nt" else "antigravity-acp-official"
-    assert c._default_official_command() == launcher_name
+    cli_name = "antigravity-acp-cli.cmd" if os.name == "nt" else "antigravity-acp-cli"
+    official_name = (
+        "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
+    )
+    # Nothing installed anywhere: bare default-runtime name fallback.
+    assert launcher_mod.resolve_launcher(
+        home=tmp_path, which=lambda _name: None
+    ) == (cli_name, [])
 
-    monkeypatch.setattr(c.shutil, "which", lambda name: f"/usr/local/bin/{name}")
-    assert c._default_official_command() == f"/usr/local/bin/{launcher_name}"
+    # PATH-only official (no cli anywhere) still resolves.
+    assert launcher_mod.resolve_launcher(
+        home=tmp_path,
+        which=lambda name: f"/usr/local/bin/{name}" if name == official_name else None,
+    ) == (f"/usr/local/bin/{official_name}", [])
 
     local_bin = tmp_path / ".local" / "bin"
     local_bin.mkdir(parents=True)
-    launcher = local_bin / launcher_name
-    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
-    assert c._default_official_command() == str(launcher)
+    official = local_bin / official_name
+    official.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert launcher_mod.resolve_launcher(
+        home=tmp_path, which=lambda _name: None
+    ) == (str(official), [])
+
+    # The default CLI launcher outranks a co-installed official launcher.
+    cli = local_bin / cli_name
+    cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert launcher_mod.resolve_launcher(
+        home=tmp_path, which=lambda _name: None
+    ) == (str(cli), [])
 
 
 def test_create_client_ignores_foreign_provider_acp_command_leaked_across_fallback(monkeypatch, caplog) -> None:

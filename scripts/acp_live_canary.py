@@ -1366,6 +1366,7 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
 
     pkg = module.__name__
     parked_client = importlib.import_module(pkg + ".parked.client")
+    parked_launcher = importlib.import_module(pkg + ".parked.launcher")
     parked_acp = importlib.import_module(pkg + ".parked.acp_connection")
     parked_session = importlib.import_module(pkg + ".parked.session")
     parked_usage = importlib.import_module(pkg + ".parked.usage_contract")
@@ -1386,14 +1387,28 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                     "HERMES_ANTIGRAVITY_ACP_COMMAND"):
             if var in os.environ:
                 scrubbed[var] = os.environ.pop(var)
-        official = parked_client._default_official_command()
-        if official and os.path.realpath(command) == os.path.realpath(official):
-            print("parked fake lane command resolves to the official launcher; refusing",
+        # Refuse a disguised managed launcher: compare against both
+        # ~/.local/bin and PATH locations of either managed launcher name.
+        import shutil as _shutil
+
+        managed_paths: list[str] = []
+        for _stem in ("antigravity-acp-cli", "antigravity-acp-official"):
+            _name = _stem + ".cmd" if os.name == "nt" else _stem
+            _local = Path.home() / ".local" / "bin" / _name
+            if _local.is_file():
+                managed_paths.append(str(_local))
+            _found = _shutil.which(_name)
+            if _found:
+                managed_paths.append(_found)
+        if command and any(
+            os.path.realpath(command) == os.path.realpath(path) for path in managed_paths
+        ):
+            print("parked fake lane command resolves to a managed launcher; refusing",
                   file=sys.stderr)
             os.environ.update(scrubbed)
             return 2
     else:
-        command = args.command or parked_client._default_command()[0]
+        command = args.command or parked_launcher.resolve_launcher()[0]
     # Standalone client: isolate from ambient Hermes session keys so probes
     # never collide with a parent conversation.
     for var in ("HERMES_SESSION_KEY", "HERMES_SESSION_ID"):

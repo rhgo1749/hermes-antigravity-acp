@@ -218,6 +218,8 @@ def _load_replay_module(monkeypatch):
 @pytest.fixture()
 def replay_setup(monkeypatch, tmp_path):
     """Loaded plugin module + spy client class + pinned profile attributes."""
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
     module = _load_replay_module(monkeypatch)
 
     class SpyClient:

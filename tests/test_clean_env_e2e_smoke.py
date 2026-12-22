@@ -258,6 +258,7 @@ class _CleanEnv:
             monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("HERMES_HOME", raising=False)
         monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_COMMAND", raising=False)
+        monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", raising=False)
         monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_ARGS", raising=False)
         monkeypatch.delenv("GOOGLE_ACCESS_TOKEN", raising=False)
 
@@ -265,6 +266,10 @@ class _CleanEnv:
         self.home = tmp_path / "hermes-home"  # deliberately NOT created: empty env
         self.prefix = tmp_path / ".local" / "opt" / "antigravity-acp"
         self.bin_dir = tmp_path / ".local" / "bin"
+        # Isolate PATH as well: the unified launcher resolver searches PATH
+        # for managed launchers, so a host's real antigravity-acp-cli must
+        # never leak into a clean-environment resolution.
+        monkeypatch.setenv("PATH", os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]))
         self.log = tmp_path / f"fake-acp-{tag}.jsonl"
 
         if body == "ok":

@@ -42,7 +42,7 @@ except ImportError:
     from scripts.gateway_attestation import check_outputs as check_gateway_outputs
 
 FAST_LANES = ("fake-acp", "upstream-hermes-compat", "catalog-floor-gate")
-OS_LANES = ("acp-clean-room", "windows-x64", "macos-arm64")
+OS_LANES = ("acp-clean-room", "windows-x64", "macos-arm64", "cli-clean-room")
 ARM_LANES = ("windows-arm64", "linux-aarch64")
 
 

@@ -456,6 +456,162 @@ def status(
     }
 
 
+def _load_installed_plugin_launchers(plugin_dir: Path) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Load an installed plugin tree and read its profiles' launch pairs.
+
+    This exercises the code Hermes will actually import — including the
+    shared launcher resolver at profile-construction time — instead of
+    trusting the installer's own launcher calculation. A load failure is
+    a verification failure: a plugin that cannot be imported cannot be
+    trusted to spawn the right server.
+    """
+    import importlib.util
+    import types
+    import uuid
+
+    registered: list[object] = []
+
+    class _StubProfile:
+        def __init__(self, **kwargs: object) -> None:
+            self.__dict__.update(kwargs)
+
+    saved = {name: sys.modules.get(name) for name in ("providers", "providers.base")}
+    providers_mod = types.ModuleType("providers")
+    providers_mod.register_provider = registered.append  # type: ignore[attr-defined]
+    providers_mod.list_providers = lambda: []  # type: ignore[attr-defined]
+    providers_base_mod = types.ModuleType("providers.base")
+    providers_base_mod.ProviderProfile = _StubProfile  # type: ignore[attr-defined]
+    sys.modules["providers"] = providers_mod
+    sys.modules["providers.base"] = providers_base_mod
+
+    module_name = f"installed_antigravity_acp_verify_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        plugin_dir / "__init__.py",
+        submodule_search_locations=[str(plugin_dir)],
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"installed plugin launcher verification failed: cannot load {plugin_dir}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    previous_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # verify() is read-only: no __pycache__ writes
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 - any load failure fails verification
+        raise RuntimeError(
+            "installed plugin launcher verification failed: plugin import raised "
+            f"{type(exc).__name__} (re-run 'python3 scripts/install_acp.py install' "
+            "to redeploy the provider files)"
+        ) from exc
+    finally:
+        sys.dont_write_bytecode = previous_dont_write
+        for name in list(sys.modules):
+            if name == module_name or name.startswith(module_name + "."):
+                del sys.modules[name]
+        for name, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+
+    profiles: list[object] = list(registered)
+    replay = getattr(module, "antigravity_acp_replay", None)
+    if replay is not None and all(replay is not profile for profile in profiles):
+        profiles.append(replay)
+    launchers: list[tuple[str, str, tuple[str, ...]]] = []
+    for profile in profiles:
+        command = str(getattr(profile, "process_command", "") or "").strip()
+        args = getattr(profile, "process_args", ()) or ()
+        launchers.append(
+            (str(getattr(profile, "name", "") or "?"), command, tuple(str(a) for a in args))
+        )
+    return launchers
+
+
+def _resolve_executable(command: str) -> str | None:
+    """Resolve a launcher command to an existing file (PATH, then ~/.local/bin)."""
+    if not command:
+        return None
+    if os.path.isabs(command):
+        return command if Path(command).is_file() else None
+    found = shutil.which(command)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / command
+    return str(candidate) if candidate.is_file() else None
+
+
+def _installed_plugin_launcher_problems(
+    hermes_home: Path,
+    *,
+    runtime: str,
+    all_profiles: bool = False,
+) -> list[str]:
+    """Problems where the installed plugin's resolved launchers disagree with
+    the installer — the #272 shape (verify passed while Hermes resolved a
+    launcher that was never installed)."""
+    if os.environ.get("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "").strip() or os.environ.get(
+        "HERMES_ANTIGRAVITY_ACP_COMMAND", ""
+    ).strip():
+        return []  # An explicit operator override owns the launch target.
+    problems: list[str] = []
+    try:
+        targets = provider_installer.homes(hermes_home.expanduser(), all_profiles=all_profiles)
+    except (OSError, ValueError):
+        return problems
+    seen: set[str] = set()
+    expected_name = _launcher_name(runtime)
+    for _label, profile_home in targets:
+        plugin_dir = (
+            profile_home
+            / "plugins"
+            / "model-providers"
+            / provider_installer.PROVIDER
+        )
+        if not plugin_dir.is_dir() or not (plugin_dir / "__init__.py").is_file():
+            continue  # No installed plugin tree to check (registration check owns it).
+        key = str(plugin_dir.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        has_launch_config = (plugin_dir / provider_installer.LAUNCH_CONFIG_FILE).is_file()
+        try:
+            launchers = _load_installed_plugin_launchers(plugin_dir)
+        except RuntimeError as exc:
+            problems.append(str(exc))
+            continue
+        if not launchers:
+            problems.append(f"{plugin_dir}: no provider profile resolved a launch command")
+            continue
+        for name, command, _args in launchers:
+            resolved = _resolve_executable(command)
+            if not resolved:
+                problems.append(
+                    f"{plugin_dir}: profile {name} resolves process_command={command!r} "
+                    "but no such executable file exists; re-run "
+                    "'python3 scripts/install_acp.py install' or set "
+                    "HERMES_ANTIGRAVITY_ACP_COMMAND to the installed launcher"
+                )
+                continue
+            if os.name != "nt" and not os.access(resolved, os.X_OK):
+                problems.append(
+                    f"{plugin_dir}: profile {name} launcher {resolved} is not executable"
+                )
+            if not has_launch_config:
+                base = os.path.basename(command)
+                if base not in {expected_name, expected_name.removesuffix(".cmd")}:
+                    problems.append(
+                        f"{plugin_dir}: profile {name} resolves process_command={command!r} "
+                        f"but this install's {runtime} launcher is {expected_name!r} and "
+                        "no launch_config.json pins another launcher; the plugin and "
+                        "the installer disagree (issue #272)"
+                    )
+    return problems
+
+
 def verify(
     hermes_home: Path,
     prefix: Path,
@@ -497,6 +653,19 @@ def verify(
         raise RuntimeError(
             "pinned ACP_MUX_PAR verification failed: " + "; ".join(stale_pars[:5])
         )
+    # The installed plugin's own resolved process_command is the launch
+    # target Hermes will actually spawn: check it directly instead of
+    # trusting this installer's launcher calculation (#272).
+    plugin_problems = _installed_plugin_launcher_problems(
+        hermes_home, runtime=runtime, all_profiles=all_profiles
+    )
+    if plugin_problems:
+        raise RuntimeError(
+            "installed plugin launcher verification failed: "
+            + "; ".join(plugin_problems[:5])
+            + ". Re-run 'python3 scripts/install_acp.py install' to redeploy "
+            "the provider files"
+        )
     manual_probe = f"python3 {PROBE} --timeout {timeout} -- {official['launcher']}"
     try:
         result = subprocess.run(
@@ -532,6 +701,74 @@ def verify(
             "launcher yourself under your own control if raw server output is "
             "required"
         )
+    _probe_installed_plugin_launchers(
+        hermes_home, official_launcher=str(official["launcher"]), timeout=timeout,
+        all_profiles=all_profiles,
+    )
+
+
+def _probe_installed_plugin_launchers(
+    hermes_home: Path,
+    *,
+    official_launcher: str,
+    timeout: float,
+    all_profiles: bool = False,
+) -> None:
+    """Probe each distinct plugin-resolved launch target the official probe
+    did not already cover (stored-config pins, mux targets excluded — their
+    initialize handshake needs account state verify never reads)."""
+    if os.environ.get("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "").strip() or os.environ.get(
+        "HERMES_ANTIGRAVITY_ACP_COMMAND", ""
+    ).strip():
+        return
+    try:
+        targets = provider_installer.homes(hermes_home.expanduser(), all_profiles=all_profiles)
+    except (OSError, ValueError):
+        return
+    probed: set[tuple[str, tuple[str, ...]]] = {(official_launcher, ())}
+    seen_dirs: set[str] = set()
+    for _label, profile_home in targets:
+        plugin_dir = (
+            profile_home / "plugins" / "model-providers" / provider_installer.PROVIDER
+        )
+        if not plugin_dir.is_dir() or not (plugin_dir / "__init__.py").is_file():
+            continue
+        key = str(plugin_dir.resolve())
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        try:
+            launchers = _load_installed_plugin_launchers(plugin_dir)
+        except RuntimeError:
+            continue  # Already reported by the problems check above.
+        for _name, command, args in launchers:
+            if (command, args) in probed:
+                continue
+            probed.add((command, args))
+            if MUX_BASENAME_RE.search(os.path.basename(command).lower()):
+                continue  # Mux initialize needs account state; existence checked.
+            resolved = _resolve_executable(command)
+            if not resolved:
+                continue  # Already reported by the problems check above.
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(PROBE), "--timeout", str(timeout), "--", resolved, *args],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout + 5,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"installed plugin launcher {command!r} exceeded its {timeout + 5:.0f}s "
+                    "probe hard limit and was terminated (failure class: unresponsive "
+                    "server). This verify path never logs in or reads credentials"
+                ) from exc
+            if result.returncode:
+                raise RuntimeError(
+                    f"installed plugin launcher {command!r} failed the unauthenticated "
+                    f"ACP initialize probe: {_server_stderr_summary(result.stderr or '')}"
+                )
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -220,6 +220,12 @@ def _results(matrix, *, candidate=CANDIDATE, **overrides) -> dict:
         results.setdefault(
             lane, {"result": "success", "outputs": {"attested_sha": candidate}}
         )
+    # Native lanes the verification matrix does not own (e.g. the default
+    # CLI clean-install lane) still gate release certification.
+    for lane in gate_mod.NATIVE_LANES:
+        results.setdefault(
+            lane, {"result": "success", "outputs": {"attested_sha": candidate}}
+        )
     from scripts.gateway_e2e import REQUIRED_STAGES
     from scripts.gateway_attestation import stable_baseline
     stable_core = stable_baseline()["commit"]
@@ -715,7 +721,7 @@ def test_release_gate_job_wiring(ci: str) -> None:
     listed = {item.strip() for item in needs.group(1).split(",")}
     assert listed == {
         "candidate-identity", "change-scope", "fake-acp", "acp-clean-room",
-        "windows-x64", "windows-arm64", "macos-arm64", "linux-aarch64",
+        "windows-x64", "windows-arm64", "macos-arm64", "cli-clean-room", "linux-aarch64",
         "upstream-hermes-compat", "catalog-floor-gate", "ci-gate",
     }, listed
     assert "if: always() && github.event_name == 'workflow_dispatch' && inputs.candidate_sha != ''" in block
@@ -731,6 +737,7 @@ LANE_JOBS = (
     "windows-x64",
     "windows-arm64",
     "macos-arm64",
+    "cli-clean-room",
     "linux-aarch64",
     "upstream-hermes-compat",
     "catalog-floor-gate",
