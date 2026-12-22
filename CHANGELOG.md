@@ -4,6 +4,27 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.8 — 2026-12-22
+
+### Default CLI launcher resolution fixed; single launcher resolver
+
+- **#272 / #273 / #274:** A fresh default (CLI) install creates only
+  `antigravity-acp-cli` and no `launch_config.json`, but the plugin
+  resolved only `antigravity-acp-official`, so `create_client()` raised
+  `FileNotFoundError` and `discover_models()` came back empty. Launcher
+  resolution is now a single shared resolver
+  (`parked/launcher.py`) returning the paired `(command, args)` for both
+  engines: explicit env override, stored `launch_config.json`, absolute
+  pin, managed `antigravity-acp-cli`, then `antigravity-acp-official`.
+  Explicit commands no longer inherit another target's args, and
+  `install_acp.py verify` now checks the installed plugin's own resolved
+  `process_command` instead of only the installer's calculation. A
+  default-runtime `cli-clean-room` CI lane (install -> verify -> provider
+  probe with only `antigravity-acp-cli` present) guards the regression.
+  Users who worked around #272 in v0.13.7 by writing a temporary
+  `launch_config.json` pointing at `antigravity-acp-cli` can remove it
+  after upgrading; the resolver finds the managed CLI without one.
+
 ## v0.13.7 — 2026-12-21
 
 ### Unified CLI auto-update disabled for managed spawns
