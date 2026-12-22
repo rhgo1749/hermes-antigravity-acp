@@ -469,6 +469,60 @@ def _teardown_verdict(exited: list[bool]) -> str:
     return "pass" if all(exited) else "fail"
 
 
+def _surfaced_collides(usage: Any, reported: set) -> bool:
+    """Whether a surfaced ``completion.usage`` bucket equals a server-reported
+    prompt-result figure.
+
+    A ``prompt_tokens`` stamped ``prompt_tokens_source ==
+    "usage_update_occupancy"`` (#219 anchor) comes from a ``usage_update``
+    frame, not from the prompt-result breakdown this comparison reads.  The
+    server derives both from the same terminal snapshot, so the anchor can
+    legitimately equal the prompt result's ``totalTokens`` — that equality
+    is provenance, not consumption-sum contamination.  The anchor bucket is
+    therefore exempt; ``completion_tokens`` and ``total_tokens`` still
+    collide fail-closed.
+    """
+    if usage is None:
+        return False
+    buckets = {
+        getattr(usage, "completion_tokens", None),
+        getattr(usage, "total_tokens", None),
+    }
+    if getattr(usage, "prompt_tokens_source", None) != "usage_update_occupancy":
+        buckets.add(getattr(usage, "prompt_tokens", None))
+    return bool(buckets & reported)
+
+
+def _is_own_bridge_permission(tool_call: Any, mcp_server_names: set) -> bool:
+    """Whether a ``session/request_permission`` toolCall is this session's
+    MCP bridge tool (mirror of ``parked.permission.PermissionGate.decide``).
+
+    The ``_meta.is_mcp_tool_call`` form is authoritative.  The unified CLI
+    also emits meta-less eager frames named ``mcp_<server>_<tool>`` for a
+    declared bridge pair; those are ours only when no ``_meta`` is present
+    at all — an explicit-but-unverified ``_meta`` fails closed, exactly as
+    the production gate does.
+    """
+    if not isinstance(tool_call, dict):
+        return False
+    meta = tool_call.get("_meta")
+    if isinstance(meta, dict) and meta.get("is_mcp_tool_call") is True:
+        mcp = meta.get("mcp")
+        return (
+            isinstance(mcp, dict)
+            and str(mcp.get("server") or "") in mcp_server_names
+        )
+    if meta not in (None, {}):
+        return False
+    name = tool_call.get("name")
+    if not isinstance(name, str) or not name.startswith("mcp_"):
+        return False
+    return any(
+        name.startswith(f"mcp_{server}_") and len(name) > len(f"mcp_{server}_")
+        for server in mcp_server_names
+    )
+
+
 def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
     """Estimated-usage contract (issue #102 revision): ``completion.usage``
     carries ONLY the adapter-local estimate.  Two independent provenance
@@ -1610,10 +1664,11 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
             # Usage contract (issue #102 revision; #219-consistent): completion.usage
             # carries the adapter-local estimate or the gated occupancy anchor; no
             # surfaced bucket may equal a server-reported figure (plausible, inflated,
-            # or malformed shapes alike).  An anchored prompt value comes from a
-            # usage_update frame — a different channel than the result breakdown this
-            # comparison reads — so an exact-equality collision with a reported figure
-            # stays negligible and fail-closed: it is still worth a human look.
+            # or malformed shapes alike), except the ``usage_update_occupancy``
+            # anchor bucket itself — the server derives ``usage_update.used`` and
+            # the prompt result's ``totalTokens`` from the same terminal snapshot,
+            # so their equality is provenance, not contamination
+            # (see ``_surfaced_collides``).
             observations = getattr(third, "antigravity_usage_observations", None)
             prompt_ids = [entry["frame"].get("id")
                           for entry in out_frames("session/prompt")][:2]
@@ -1624,10 +1679,6 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                     (server_prompt_usage(pid) for pid in prompt_ids),
                     (turn1_completion, third), turn_locals):
                 usage = getattr(completion, "usage", None)
-                surfaced = set() if usage is None else {
-                    getattr(usage, "prompt_tokens", None),
-                    getattr(usage, "completion_tokens", None),
-                    getattr(usage, "total_tokens", None)}
                 reported = set()
                 if isinstance(raw_usage, dict):
                     reported = {v for v in raw_usage.values()
@@ -1638,7 +1689,10 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                 usage_turns.append({
                     "server_reported": raw_usage is not None,
                     "engine_surfaced_usage": usage is not None,
-                    "surfaced_matches_server_reading": bool(surfaced & reported),
+                    "surfaced_matches_server_reading": _surfaced_collides(
+                        usage, reported),
+                    "prompt_tokens_source": getattr(
+                        usage, "prompt_tokens_source", None),
                     # STRICT provenance marker: only the contract builder
                     # stamps ``estimated=True``; a truthy non-boolean is not
                     # the contract's stamp (round-2 review P2).
@@ -1687,14 +1741,7 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                     continue
                 params = frame.get("params") or {}
                 tool_call = params.get("toolCall") or {}
-                meta = tool_call.get("_meta") or {}
-                mcp_meta = meta.get("mcp") if isinstance(meta, dict) else None
-                is_ours = (
-                    isinstance(meta, dict) and meta.get("is_mcp_tool_call") is True
-                    and isinstance(mcp_meta, dict)
-                    and str(mcp_meta.get("server") or "") in mcp_server_names
-                )
-                if is_ours:
+                if _is_own_bridge_permission(tool_call, mcp_server_names):
                     continue
                 native_perm_observed += 1
                 opt_kinds = {
