@@ -854,42 +854,43 @@ _PUBLISHER_PINS: dict[tuple[str, str], _DistributionPin] = {
 
 # Opt-in unified-CLI runtime pins (issue #204), mirroring the registry's
 # ``_CLI_DISTRIBUTIONS`` table byte-for-byte (a parity test enforces it).
-# Sourced from the upstream ACP registry entry for antigravity-acp 1.5.32,
-# agentclientprotocol/registry@e4ac9cc3820abd999768de9a814d40b8ea8c9aae
-# (next/1.5.2/acp_next.json still served 1.5.29 on 2026-12-17).
-_CLI_PUBLISHER_VERSION = "1.5.32"
-_CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544"
+# Sourced from the upstream ACP registry entry for antigravity-acp 1.6.2,
+# agentclientprotocol/registry@606de07c92aa205a27284af2a1d8caa5aab7127b
+# (fetched 2026-12-23 and cross-checked digest-for-digest against the five
+# downloaded archives; next/1.5.2/acp_next.json still served 1.5.29).
+_CLI_PUBLISHER_VERSION = "1.6.2"
+_CLI_BASE_URL = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208"
 _CLI_ARGS = ("acp", "--process-per-session")
 
 _CLI_PUBLISHER_PINS: dict[tuple[str, str], _DistributionPin] = {
     ("linux", "x86_64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/linux-x64/cli_linux_x64.tar.gz",
         executable="antigravity",
-        sha256="e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
+        sha256="5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a",
         args=_CLI_ARGS,
     ),
     ("linux", "aarch64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/linux-arm/cli_linux_arm64.tar.gz",
         executable="antigravity",
-        sha256="81645d3773b58e47a172b714110cc86ac98ff3533d60bd6169b736234817fa32",
+        sha256="857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69",
         args=_CLI_ARGS,
     ),
     ("darwin", "arm64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/darwin-arm/cli_mac_arm64.tar.gz",
         executable="antigravity",
-        sha256="635d63a0ef40890a9f5ed2079278925e3de568ae543e777309ead23b33699c82",
+        sha256="4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a",
         args=_CLI_ARGS,
     ),
     ("windows", "amd64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/windows-x64/cli_windows_x64.exe",
         executable="cli_windows_x64.exe",
-        sha256="bf14c83056131bbb96e0c33ce2596483664cfe94cd3702744f1644f41280902a",
+        sha256="3f01a04dff7563f0d88090016de55a3efcbc30fce91b129b0e74565474eb1054",
         args=_CLI_ARGS,
     ),
     ("windows", "arm64"): _DistributionPin(
         url=f"{_CLI_BASE_URL}/windows-arm/cli_windows_arm64.exe",
         executable="cli_windows_arm64.exe",
-        sha256="04dcd41f2356e2ce9f63b1735ea1f2c325dace717b5c1bbaa5666030db88baa0",
+        sha256="ca742caff430143c711c7d8742351ec5a40683a6160f6b9649d47fb36ccc8e3e",
         args=_CLI_ARGS,
     ),
 }
