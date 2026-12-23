@@ -27,16 +27,17 @@ LOGIN_SCRIPT = ROOT / "hermes-plugin" / "antigravity-acp" / "login.py"
 MUX_SCRIPT = ROOT / "scripts" / "acp_mux.py"
 
 # Publisher digests from the upstream ACP registry entry for antigravity-acp
-# 1.5.32 (agentclientprotocol/registry@e4ac9cc3...; next/1.5.2/acp_next.json
-# still served 1.5.29 on 2026-12-17). These
+# 1.6.2 (agentclientprotocol/registry@606de07c...; fetched 2026-12-23 and
+# cross-checked digest-for-digest against the five downloaded archives;
+# next/1.5.2/acp_next.json still served 1.5.29). These
 # mirror antigravity_acp/registry.py ``_CLI_DISTRIBUTIONS`` and the login
 # driver's embedded pins; the parity tests below enforce all three agree.
 CLI_FEED_PINS = {
-    ("linux", "x86_64"): "e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
-    ("linux", "aarch64"): "81645d3773b58e47a172b714110cc86ac98ff3533d60bd6169b736234817fa32",
-    ("darwin", "arm64"): "635d63a0ef40890a9f5ed2079278925e3de568ae543e777309ead23b33699c82",
-    ("windows", "amd64"): "bf14c83056131bbb96e0c33ce2596483664cfe94cd3702744f1644f41280902a",
-    ("windows", "arm64"): "04dcd41f2356e2ce9f63b1735ea1f2c325dace717b5c1bbaa5666030db88baa0",
+    ("linux", "x86_64"): "5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a",
+    ("linux", "aarch64"): "857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69",
+    ("darwin", "arm64"): "4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a",
+    ("windows", "amd64"): "3f01a04dff7563f0d88090016de55a3efcbc30fce91b129b0e74565474eb1054",
+    ("windows", "arm64"): "ca742caff430143c711c7d8742351ec5a40683a6160f6b9649d47fb36ccc8e3e",
 }
 
 FAKE_RELAY_URL = (
@@ -86,7 +87,7 @@ def test_default_and_optin_cli_tables_are_separate():
     )
 
     assert VERSION == "1.5.2"
-    assert CLI_VERSION == "1.5.32"
+    assert CLI_VERSION == "1.6.2"
     # Same five supported targets; the opt-in table is additive only.
     assert set(_CLI_DISTRIBUTIONS) == set(_DISTRIBUTIONS)
     default = resolve_distribution("Linux", "x86_64")

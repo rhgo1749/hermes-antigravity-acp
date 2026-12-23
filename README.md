@@ -29,7 +29,7 @@ or emulates Google OAuth tokens.
 
 | Topic | Status |
 |---|---|
-| Current release | [v0.13.8](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.8), default unified CLI 1.5.32; standalone opt-out ACP server 1.5.2 |
+| Current release | [v0.13.8](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.8), default unified CLI 1.6.2; standalone opt-out ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v1.0.0 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
 | Catalog (checked 2026-12-18) | Listed for Linux, macOS, and Windows at 0.12.3; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
@@ -102,7 +102,7 @@ standalone lane both remain on ACP server 1.5.2; always follow the catalog
 SHA rather than guessing.
 
 Since v0.13.0 (issue #211) the **default official runtime for both routes is the
-unified CLI (`1.5.32`)** — fresh installs, login, and the mux spawn contract
+unified CLI (`1.6.2`)** — fresh installs, login, and the mux spawn contract
 select it by default; the pinned standalone server `1.5.2` survives as an
 explicit opt-out (`--runtime standalone`, `ACP_MUX_RUNTIME=standalone`). Full
 selection and rollback contract: [docs/opt-in-cli-runtime.md](docs/opt-in-cli-runtime.md).
