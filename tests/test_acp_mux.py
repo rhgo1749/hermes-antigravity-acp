@@ -3103,3 +3103,142 @@ def test_widening_preserves_rpc_axis_for_both_client_engines(
             {"sessionId": "s-a", "configId": "model", "value": "fake-model-b"},
         ),
     ]
+
+
+def test_antigravity_mux_fails_over_from_account_a_to_b_on_end_turn_quota_digest(
+    tmp_path,
+):
+    a = tmp_path / "account-a"
+    b = tmp_path / "account-b"
+    a.mkdir()
+    b.mkdir()
+    fake = tmp_path / "fake_acp_quota_failover.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "is_a = os.environ.get('HOME', '').endswith('account-a')\n"
+        "DIGEST = (\n"
+        "    '\\u26a0 Individual quota reached. Please upgrade your subscription '\n"
+        "    'to increase your limits. Resets in 44m55s.'\n"
+        ")\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    req = json.loads(raw)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-mux'}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        text = DIGEST if is_a else 'healthy-account-b'\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "            'sessionId': 's-mux',\n"
+        "            'update': {\n"
+        "                'sessionUpdate': 'agent_message_chunk',\n"
+        "                'content': {'type': 'text', 'text': text},\n"
+        "            },\n"
+        "        }}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    registry = tmp_path / "accounts.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(a), "label": "a", "priority": 0},
+                    {"home": str(b), "label": "b", "priority": 1},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state.json"
+    log = tmp_path / "mux.log"
+    proc_env = os.environ.copy()
+    proc_env.update(
+        {
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(log),
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_HOME": str(tmp_path / "default-home"),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+            "ACP_MUX_AFFINITY": "conv-end-turn-quota-failover",
+            "ACP_MUX_AFFINITY_PIN": "1",
+            "ACP_MUX_QUOTA_COOLDOWN": "900",
+        }
+    )
+    requests = (
+        "\n".join(
+            json.dumps(item)
+            for item in (
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(tmp_path), "mcpServers": []},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": "s-mux",
+                        "prompt": [{"type": "text", "text": "hi"}],
+                    },
+                },
+            )
+        )
+        + "\n"
+    )
+
+    first = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "antigravity-acp-mux.py")],
+        input=requests,
+        text=True,
+        capture_output=True,
+        env=proc_env,
+        timeout=15,
+        check=False,
+    )
+    assert first.returncode == 0, first.stderr
+    first_msgs = [json.loads(line) for line in first.stdout.splitlines() if line.strip()]
+    assert [m for m in first_msgs if m.get("method") == "session/update"] == []
+    first_reply = next(m for m in first_msgs if m.get("id") == 3)
+    assert "error" in first_reply
+    assert "resource_exhausted" in first_reply["error"]["message"]
+    persisted = json.loads(state.read_text(encoding="utf-8"))
+    rec_a = persisted["accounts"][_health_key("a", str(a))]
+    assert rec_a["reason"] == "quota"
+    assert rec_a["cooldown_until"] > rec_a["last_failure_at"]
+
+    second = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "antigravity-acp-mux.py")],
+        input=requests,
+        text=True,
+        capture_output=True,
+        env=proc_env,
+        timeout=15,
+        check=False,
+    )
+    assert second.returncode == 0, second.stderr
+    second_msgs = [json.loads(line) for line in second.stdout.splitlines() if line.strip()]
+    second_updates = [m for m in second_msgs if m.get("method") == "session/update"]
+    assert len(second_updates) == 1
+    assert (
+        second_updates[0]["params"]["update"]["content"]["text"]
+        == "healthy-account-b"
+    )
+    second_reply = next(m for m in second_msgs if m.get("id") == 3)
+    assert second_reply["result"]["stopReason"] == "end_turn"
+    selected = re.findall(r"selected (\S+) via ", log.read_text(encoding="utf-8"))
+    assert selected == ["a", "b"]
