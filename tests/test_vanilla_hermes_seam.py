@@ -356,6 +356,7 @@ def test_vanilla_upstream_end_turn_quota_digest_classifies_for_fallback(
         "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
         "    elif method == 'session/prompt':\n"
         "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "            'sessionId': 's-quota-1',\n"
         "            'update': {\n"
         "                'sessionUpdate': 'agent_message_chunk',\n"
         "                'content': {'type': 'text', 'text': DIGEST},\n"

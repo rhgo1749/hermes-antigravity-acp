@@ -3135,6 +3135,7 @@ def test_antigravity_mux_fails_over_from_account_a_to_b_on_end_turn_quota_digest
         "    elif method == 'session/prompt':\n"
         "        text = DIGEST if is_a else 'healthy-account-b'\n"
         "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "            'sessionId': 's-mux',\n"
         "            'update': {\n"
         "                'sessionUpdate': 'agent_message_chunk',\n"
         "                'content': {'type': 'text', 'text': text},\n"
