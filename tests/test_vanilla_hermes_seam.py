@@ -306,6 +306,119 @@ def test_vanilla_upstream_default_profile_seam_builds_parked_client(monkeypatch,
     assert client.HERMES_SKIP_ASYNC_WRAP is True
 
 
+def test_vanilla_upstream_end_turn_quota_digest_classifies_for_fallback(
+    monkeypatch, tmp_path
+) -> None:
+    """When Fake ACP returns ``end_turn`` + the unified-CLI quota digest with
+    ``max_failovers=0``, the installed default plugin raises ``RateLimited`` and
+    unmodified Hermes Core's ``classify_api_error`` marks it fallback-eligible
+    for ``fallback_providers`` without retrying the exhausted primary."""
+    _load_real_plugin(monkeypatch, tmp_path, "antigravity-acp")
+    assert providers is not None
+
+    for var in (
+        "HERMES_ANTIGRAVITY_ACP_MCP_COMMAND",
+        "HERMES_ANTIGRAVITY_ACP_COMMAND",
+        "HERMES_ANTIGRAVITY_ACP_ARGS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS", "0")
+
+    fake_acp = tmp_path / "fake_quota_acp.py"
+    fake_acp.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "DIGEST = (\n"
+        "    '\\u26a0 Individual quota reached. Please upgrade your subscription '\n"
+        "    'to increase your limits. Resets in 44m55s.'\n"
+        ")\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    req = json.loads(raw)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'protocolVersion': 1,\n"
+        "            'agentCapabilities': {'mcpCapabilities': {'http': True}},\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'sessionId': 's-quota-1',\n"
+        "            'models': {\n"
+        "                'currentModelId': 'fake-model-a',\n"
+        "                'availableModels': [{'modelId': 'fake-model-a', 'name': 'Fake Model A'}],\n"
+        "            },\n"
+        "        }}), flush=True)\n"
+        "    elif method in ('session/set_model', 'session/set_config_option'):\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "            'update': {\n"
+        "                'sessionUpdate': 'agent_message_chunk',\n"
+        "                'content': {'type': 'text', 'text': DIGEST},\n"
+        "            },\n"
+        "        }}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_acp.chmod(0o755)
+
+    upstream_dir = os.environ.get("UPSTREAM_HERMES_DIR")
+    upstream_path = Path(upstream_dir).resolve() if upstream_dir else None
+
+    from agent.agent_runtime_helpers import create_openai_client
+    from agent.error_classifier import (
+        RETRYABLE_CLIENT_REASONS,
+        FailoverReason,
+        classify_api_error,
+    )
+
+    _assert_genuine_core_provenance("agent.error_classifier", upstream_path)
+
+    agent = SimpleNamespace(
+        provider="antigravity-acp",
+        _client_log_context=lambda: "",
+        _build_keepalive_http_client=lambda *args, **kwargs: None,
+    )
+    client = create_openai_client(
+        agent,
+        {
+            "api_key": "antigravity-acp",
+            "base_url": "acp://antigravity",
+            "command": sys.executable,
+            "args": [str(fake_acp)],
+        },
+        reason="quota-fallback-seam-test",
+        shared=False,
+    )
+    try:
+        with pytest.raises(Exception) as exc_info:
+            client.chat.completions.create(
+                model="fake-model-a",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=False,
+            )
+    finally:
+        client.close()
+
+    exc = exc_info.value
+    assert type(exc).__name__ == "RateLimited"
+    assert "end_turn" in str(exc)
+
+    classified = classify_api_error(
+        exc, provider="antigravity-acp", model="fake-model-a"
+    )
+    assert classified.should_fallback is True
+    assert classified.reason in (FailoverReason.billing, FailoverReason.rate_limit)
+    assert classified.retryable is False
+    assert classified.reason not in RETRYABLE_CLIENT_REASONS
+    assert classified.should_compress is False
+    assert not (classified.error_context or {}).get("hook_declines_fallback")
+
+
 def test_core_provenance_oracle_rejects_substituted_core_modules(monkeypatch) -> None:
     """Negative contract, deliberately separate from the positive proof above:
     the provenance oracle must reject hand-built Core substitutes.
