@@ -27,14 +27,20 @@ harness-owned MCP tool (`canary_echo`) plus a throwaway cancellation probe.
    `call_<32hex>` ids. Uncalled or unechoed rounds are `inconclusive` (exit 3).
 4. **`follow_up_same_session`** — follow-up turn reuses the session without a
    second `session/new`.
-5. **`usage_contract`** — issue #102 semantics: the contract is that NO
-   server-reported consumption sum may surface on a completion. Per turn:
-   server reported usage and the engine suppressed it (`completion.usage`
-   is `None`) → `pass` (`suppressed`); any completion carrying usage →
-   `fail` (`surfaced_consumption_sum`); usage on a completion with no
-   server report → `fail` (`invented_usage`); nothing reported at all →
-   `inconclusive` (`unavailable`) — an unexercised condition is never a
-   PASS. A breach on any turn fails the whole run. `billing_claim: none`.
+5. **`usage_contract`** — issue #102 estimated-usage semantics:
+   `completion.usage` carries ONLY the adapter-local estimate, marked
+   `estimated=True`; a server-reported consumption figure never surfaces as a
+   measured value. Judged over all turns (`_usage_verdict`), first match wins:
+   a surfaced bucket equal to the server-reported reading → `fail`
+   (`surfaced_consumption_sum`); a turn with no surfaced usage → `fail`
+   (`usage_channel_missing`); surfaced usage without the estimate marker →
+   `fail` (`usage_provenance_unmarked`); a non-integer or negative total →
+   `fail` (`surfaced_total_not_numeric`); a surfaced total below the
+   transcript the canary independently observed → `fail`
+   (`estimate_below_observed_transcript`); no turns judged → `fail`
+   (`no_judged_turns`). Otherwise `pass` — `estimated_usage` when the server
+   reported usage, `estimated_no_server_report` when it did not. A breach on
+   any turn fails the whole run. `billing_claim: none`.
 6. **`containment`** — verifies `disabledTools` prefix on `session/new` matches
    `NATIVE_TOOLS` and fails if any non-MCP `session/request_permission` is
    allowed. (Active native permission refusal is exercised by fake-ACP tests;
