@@ -2965,18 +2965,22 @@ class Conversation:
                 self._drain_updates(gen)
                 if payload.stop_reason == "cancelled":
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
-                # Issue #201: the vendor's quota-exhaustion wall arrives as stop reason
-                # ``refusal`` whose whole text is the quota digest. Classify it BEFORE the
-                # finish-reason mapping so max_failovers / mux lane failover engage on
-                # RateLimited instead of a content-policy refusal (#201 impact 2). Tools
-                # already handed off this turn keep the existing content_filter shape — no
-                # automatic in-turn replay after tool execution — and every other refusal
-                # maps to content_filter unchanged.
-                if (payload.stop_reason == "refusal" and not self._turn_tool_activity
+                # Issues #201 / #241: the vendor's quota-exhaustion wall arrives either as
+                # stop reason ``refusal`` (legacy wall) or ``end_turn`` (unified-CLI in-band
+                # "Individual quota reached." digest) whose leading text is the quota digest.
+                # Classify it BEFORE the finish-reason mapping so max_failovers / mux lane
+                # failover (or Hermes fallback_providers) engage on RateLimited instead of
+                # surfacing the digest as content_filter or a normal assistant reply. Tools
+                # already handed off this turn keep the existing shape — no automatic
+                # in-turn replay after tool execution — and every other refusal or ordinary
+                # end_turn answer stays unchanged.
+                if (payload.stop_reason in ("refusal", "end_turn") and not self._turn_tool_activity
                         and vendor_turn_digest("".join(self.text)) == "quota"):
                     raise self._fail(
                         gen, "rate-limit",
-                        RateLimited("Antigravity provider quota exhaustion reported as a refusal stop reason"),
+                        RateLimited(
+                            f"Antigravity provider quota exhaustion reported as a {payload.stop_reason} stop reason"
+                        ),
                         drop_conn=True)
                 raw_result_usage = (
                     payload.result.get("usage") if isinstance(getattr(payload, "result", None), dict) else None

@@ -1,14 +1,14 @@
-"""Issue #201 engine behaviour: vendor quota refusal classifies as rate-limit (Parked-MCP lane).
+"""Issues #201 / #241 engine behaviour: vendor quota digest classifies as rate-limit (Parked-MCP lane).
 
-The unified-CLI runtime answers an exhausted account quota with stop reason ``refusal`` whose
-whole text is the vendor digest. The parked engine used to map every refusal to OpenAI's
-``content_filter``, so a quota wall reached the host as a content-policy refusal and the bounded
-``max_failovers`` / mux lane failover never engaged. Each fold now consults the shared strict-anchor
-classifier (parked/vendor_digest.py) BEFORE the finish-reason mapping:
+The unified-CLI runtime answers an exhausted account quota either with stop reason ``refusal``
+(legacy wall) or ``end_turn`` (in-band ``⚠ Individual quota reached.`` digest) whose leading
+text is the vendor digest. Each fold consults the shared strict-anchor classifier
+(parked/vendor_digest.py) BEFORE the finish-reason mapping:
 
-- ``refusal`` + quota digest, no tool activity handed off this turn → RateLimited through the
-  existing failure path (warm child dropped; run() retries on a fresh lane within budget);
-- tools already executed this turn → content_filter kept (no automatic in-turn replay after tool
+- ``refusal`` or ``end_turn`` + leading quota digest, no tool activity handed off this turn →
+  RateLimited through the existing failure path (warm child dropped; run() retries on a fresh
+  lane within budget, or surfaces RateLimited for Hermes fallback_providers);
+- tools already executed this turn → existing shape kept (no automatic in-turn replay after tool
   execution — the #81-class invariant);
 - every other refusal, and any ``end_turn`` text merely mentioning the wording → unchanged.
 
@@ -29,6 +29,10 @@ U1 = {"role": "user", "content": "check a"}
 QUOTA_TEXT = ("Usage Limit Reached\n\n"
               "You have reached your current quota for this period.\n"
               "Your limit will reset in 6 days, 2 hours.")
+UNIFIED_QUOTA_TEXT = (
+    "\u26a0 Individual quota reached. Please upgrade your subscription"
+    " to increase your limits. Resets in 44m55s."
+)
 
 
 def _make_tracked_conv(tmp_path: Path, script: list, **kw):
@@ -128,15 +132,64 @@ def test_end_turn_mentioning_the_wording_is_a_normal_answer(tmp_path):
         conv.close()
 
 
-def test_exact_signature_under_end_turn_is_not_intercepted(tmp_path):
-    """The intercept requires stop_reason == refusal; an end_turn carrying the digest verbatim
-    stays a completed answer (the classification gate is the stop reason, not the text alone)."""
+def test_end_turn_unified_quota_digest_fails_over_to_a_healthy_lane(tmp_path):
+    """Unified-CLI in-band quota digest arrives with default end_turn and must engage failover."""
+    conv, log, conns = _make_tracked_conv(tmp_path, [
+        [{"text": UNIFIED_QUOTA_TEXT}],                      # default end_turn result
+        [{"text": "healthy lane ok"}],                       # failover retry on a fresh session
+    ], max_failovers=1)
+    try:
+        r = conv.run([SYS, U1], TOOLS, "m")
+        assert r["text"] == "healthy lane ok"
+        assert len(_prompts(log)) == 2
+        assert len(conns) >= 2
+    finally:
+        conv.close()
+
+
+def test_end_turn_quota_digest_without_failover_budget_surfaces_rate_limited(tmp_path):
+    """With max_failovers=0, end_turn quota digests surface RateLimited for host fallback."""
+    import pytest
+    from antigravity_acp_mcp.conversation import RateLimited
+    for i, digest_text in enumerate((UNIFIED_QUOTA_TEXT, QUOTA_TEXT)):
+        case_dir = tmp_path / f"case_{i}"
+        case_dir.mkdir()
+        conv, log, _ = _make_tracked_conv(case_dir, [
+            [{"text": digest_text}],                         # default end_turn result
+        ], max_failovers=0)
+        try:
+            with pytest.raises(RateLimited, match="end_turn"):
+                conv.run([SYS, U1], TOOLS, "m")
+            assert len(_prompts(log)) == 1
+        finally:
+            conv.close()
+
+
+def test_end_turn_unified_quota_after_tools_keeps_stop(tmp_path):
+    """#81-class invariant: tools already executed this turn → no automatic in-turn failover."""
     conv, log, _ = _make_tracked_conv(tmp_path, [
-        [{"text": QUOTA_TEXT}],                               # default end_turn result
+        [{"call": {"name": "fetch", "arguments": {"k": "a"}}},
+         {"text": UNIFIED_QUOTA_TEXT}],
+    ], max_failovers=1)
+    try:
+        msgs = [SYS, U1]
+        r1 = conv.run(msgs, TOOLS, "m")
+        assert len(r1["tool_calls"]) == 1
+        msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], ["A"])]
+        r2 = conv.run(msgs, TOOLS, "m")
+        assert r2["finish_reason"] == "stop"
+        assert len(_prompts(log)) == 1
+    finally:
+        conv.close()
+
+
+def test_end_turn_mentioning_unified_quota_mid_text_is_a_normal_answer(tmp_path):
+    conv, _, _ = _make_tracked_conv(tmp_path, [
+        [{"text": f"The error message was: {UNIFIED_QUOTA_TEXT} My answer stands."}],
     ], max_failovers=0)
     try:
         r = conv.run([SYS, U1], TOOLS, "m")
         assert r["finish_reason"] == "stop"
-        assert r["text"] == QUOTA_TEXT                        # surfaced verbatim, no failover
+        assert "My answer stands." in r["text"]
     finally:
         conv.close()
