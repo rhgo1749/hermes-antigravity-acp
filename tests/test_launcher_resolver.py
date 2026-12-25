@@ -407,3 +407,106 @@ def test_profile_discover_models_resolves_cli_only_install(
     profile = _bare_profile(parked_entry)
     assert profile.discover_models() == [{"id": "fake-model-a", "label": "Fake A"}]
     assert captured == {"command": str(cli), "args": []}
+
+
+def test_path_agy_fallback_precedence_and_log(tmp_path, caplog) -> None:
+    import logging
+
+    launcher_mod = _load_launcher_module()
+    empty = tmp_path / "empty-home"
+    managed_name = "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
+
+    # 1. No managed launcher anywhere -> falls back to PATH `agy` with CLI args and logs it.
+    with caplog.at_level(logging.INFO):
+        resolved = launcher_mod.resolve_launcher(
+            home=empty,
+            which=lambda name: "/usr/bin/agy" if name == "agy" else None,
+        )
+    assert resolved == ("/usr/bin/agy", ["acp", "--process-per-session"])
+    assert any("unmanaged PATH agy" in rec.getMessage() for rec in caplog.records)
+
+    # 2. Managed launcher on PATH beats PATH `agy`.
+    assert launcher_mod.resolve_launcher(
+        home=empty,
+        which=lambda name: f"/usr/local/bin/{name}" if name in (managed_name, "agy") else None,
+    ) == (f"/usr/local/bin/{managed_name}", [])
+
+    # 3. Managed launcher in ~/.local/bin beats PATH `agy`.
+    local_official = _make_local_launcher(tmp_path, "antigravity-acp-official")
+    assert launcher_mod.resolve_launcher(
+        home=tmp_path,
+        which=lambda name: "/usr/bin/agy" if name == "agy" else None,
+    ) == (str(local_official), [])
+
+    # 4. Env override, stored config, and absolute pin all beat PATH `agy`.
+    assert launcher_mod.resolve_launcher(
+        home=empty,
+        source_env={"HERMES_ANTIGRAVITY_ACP_MCP_COMMAND": "/env/bin"},
+        which=lambda name: "/usr/bin/agy" if name == "agy" else None,
+    ) == ("/env/bin", [])
+    assert launcher_mod.resolve_launcher(
+        home=empty,
+        stored_command="/stored/bin",
+        stored_args=["--stored"],
+        which=lambda name: "/usr/bin/agy" if name == "agy" else None,
+    ) == ("/stored/bin", ["--stored"])
+    assert launcher_mod.resolve_launcher(
+        home=empty,
+        pinned_command="/pinned/bin",
+        pinned_args=["--pinned"],
+        which=lambda name: "/usr/bin/agy" if name == "agy" else None,
+    ) == ("/pinned/bin", ["--pinned"])
+
+
+def test_profile_create_client_and_discover_use_path_agy_fallback(
+    parked_entry, monkeypatch, tmp_path
+) -> None:
+    import importlib
+    import shutil as _shutil
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(
+        _shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None
+    )
+
+    profile = _bare_profile(parked_entry)
+    client = profile.create_client()
+    assert client._command == "/usr/bin/agy"
+    assert client._args == ["acp", "--process-per-session"]
+
+    captured: dict = {}
+
+    class FakeConnection:
+        def __init__(self, command, args, cwd, **kwargs):
+            captured["command"] = command
+            captured["args"] = list(args)
+            self.cwd = cwd
+
+        def start(self):
+            pass
+
+        def initialize(self, **_kwargs):
+            pass
+
+        def request(self, _method, _params, **_kwargs):
+            return {
+                "sessionId": "sid-agy",
+                "models": {"availableModels": [{"modelId": "fake-model-a", "name": "Fake A"}]},
+            }
+
+        def close_session(self, _sid):
+            pass
+
+        def close(self):
+            pass
+
+    acp_connection = importlib.import_module("antigravity_acp_resolver_entry.acp_connection")
+    monkeypatch.setattr(acp_connection, "AcpConnection", FakeConnection)
+    monkeypatch.setattr(parked_entry, "_profile_raw_env", lambda: {})
+    monkeypatch.setattr(
+        parked_entry,
+        "_capture_turn_env",
+        lambda *, command, args, raw_env: (raw_env, "", "", {}),
+    )
+    assert profile.discover_models() == [{"id": "fake-model-a", "label": "Fake A"}]
+    assert captured == {"command": "/usr/bin/agy", "args": ["acp", "--process-per-session"]}
