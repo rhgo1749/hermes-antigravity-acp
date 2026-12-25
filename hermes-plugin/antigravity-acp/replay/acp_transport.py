@@ -371,6 +371,25 @@ def build_subprocess_env(
         # overrides the container home-mode=auto policy on purpose (#182).
         env["HOME"] = isolated_home
         env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
+        if os.name == "nt":
+            # Issue #286: the unified CLI on Windows reads settings from
+            # %USERPROFILE%\.gemini\antigravity-cli\settings.json instead of
+            # HOME/GEMINI_HOME. Pin USERPROFILE (and HOMEDRIVE/HOMEPATH only
+            # for drive-letter paths; UNC/drive-less paths clear them so host
+            # values cannot leak). APPDATA/LOCALAPPDATA remain untouched.
+            env["USERPROFILE"] = isolated_home
+            drive, tail = os.path.splitdrive(isolated_home)
+            if (
+                len(drive) == 2
+                and drive[1] == ":"
+                and drive[0].isascii()
+                and drive[0].isalpha()
+            ):
+                env["HOMEDRIVE"] = drive
+                env["HOMEPATH"] = tail or "\\"
+            else:
+                env.pop("HOMEDRIVE", None)
+                env.pop("HOMEPATH", None)
     # Issue #267: force-disable the unified CLI's in-place self-updater so a
     # pinned binary cannot be overwritten by a newer release. Injected here,
     # after the allowlist filter (never admitted from the parent env), so a

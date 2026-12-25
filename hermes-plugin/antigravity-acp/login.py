@@ -207,6 +207,23 @@ def _child_env(*, isolated_home: str | None = None) -> dict[str, str]:
     if home:
         env["HOME"] = home
         env["GEMINI_HOME"] = str(Path(home) / ".gemini")
+        if os.name == "nt":
+            # Issue #286: keep Windows profile roots aligned with the isolated
+            # home (clear HOMEDRIVE/HOMEPATH for UNC/drive-less paths).
+            # APPDATA/LOCALAPPDATA remain untouched.
+            env["USERPROFILE"] = home
+            drive, tail = os.path.splitdrive(home)
+            if (
+                len(drive) == 2
+                and drive[1] == ":"
+                and drive[0].isascii()
+                and drive[0].isalpha()
+            ):
+                env["HOMEDRIVE"] = drive
+                env["HOMEPATH"] = tail or "\\"
+            else:
+                env.pop("HOMEDRIVE", None)
+                env.pop("HOMEPATH", None)
     return env
 
 

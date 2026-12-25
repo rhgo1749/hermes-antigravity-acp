@@ -610,6 +610,34 @@ def pinned_gemini_home(home: str) -> str:
     return os.path.join(home, ".gemini")
 
 
+def _pin_lane_home_env(env: dict[str, str], home: str) -> None:
+    """Pin HOME, GEMINI_HOME, and (on Windows) USERPROFILE/HOMEDRIVE/HOMEPATH.
+
+    Issue #286: on Windows the unified CLI reads settings from
+    ``%USERPROFILE%\\.gemini\\antigravity-cli\\settings.json`` instead of
+    HOME/GEMINI_HOME, so leaving host profile roots in a lane child env leaks
+    host settings across lanes. Drive-less and UNC paths clear HOMEDRIVE and
+    HOMEPATH instead of leaving host values behind; APPDATA/LOCALAPPDATA stay
+    untouched.
+    """
+    env["HOME"] = home
+    env["GEMINI_HOME"] = pinned_gemini_home(home)
+    if os.name == "nt":
+        env["USERPROFILE"] = home
+        drive, tail = os.path.splitdrive(home)
+        if (
+            len(drive) == 2
+            and drive[1] == ":"
+            and drive[0].isascii()
+            and drive[0].isalpha()
+        ):
+            env["HOMEDRIVE"] = drive
+            env["HOMEPATH"] = tail or "\\"
+        else:
+            env.pop("HOMEDRIVE", None)
+            env.pop("HOMEPATH", None)
+
+
 def mcp_config_violation(gemini_home: str) -> str | None:
     """Fail-closed check of the global MCP config the server will merge.
 
@@ -3995,8 +4023,7 @@ def _probe_lane_model_surfaces(
     child_env = {
         k: v for k, v in base_env.items() if not k.startswith("ACP_MUX_")
     }
-    child_env["HOME"] = home
-    child_env["GEMINI_HOME"] = pinned_gemini_home(home)
+    _pin_lane_home_env(child_env, home)
     # Issue #267: force-disable the unified CLI's in-place self-updater so a
     # pinned binary cannot be overwritten by a newer release.
     child_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
@@ -4554,8 +4581,7 @@ def main(relay_guard: Any = None) -> int:
         # affinity controls, session ownership/GC markers, and F3/F4 acks)
         # so none of them leak into the official vendor child environment.
         env = {k: v for k, v in os.environ.items() if not k.startswith("ACP_MUX_")}
-        env["HOME"] = home
-        env["GEMINI_HOME"] = pinned_gemini_home(home)
+        _pin_lane_home_env(env, home)
         # Issue #267: force-disable the unified CLI's in-place self-updater so
         # a pinned binary cannot be overwritten by a newer release.
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
