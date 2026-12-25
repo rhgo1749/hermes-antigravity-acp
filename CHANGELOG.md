@@ -4,6 +4,31 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.9 — 2026-12-25
+
+### Unified CLI 1.6.2 pin, Parked `end_turn` quota failover fix, and CI/upstream sync
+
+- **#280:** Bumped the default unified Antigravity CLI pin from `1.5.32`
+  to `1.6.2` across the runtime registry, documentation, and verification
+  contracts.
+- **#281 (thanks @Mu4096) / #282:** In the default Parked-MCP engine
+  (single-account setups), unified CLI quota-exhaustion digests returned
+  under `stopReason: "end_turn"` were not classified as `RateLimited`,
+  preventing `max_failovers` and Hermes `fallback_providers` from
+  activating. In-band quota digests under `end_turn` (when no tool
+  activity occurred in the turn) now raise `RateLimited`, backed by
+  end-to-end regression tests across the unmodified Hermes Core fallback
+  seam and `antigravity-acp-mux` multi-account failover.
+- **#276 / #283:** Fixed live-canary judge false positives for meta-less
+  bridge permissions and `#219` occupancy anchors, and aligned the
+  live-canary `usage_contract` verdict documentation with the judge.
+- **#277:** Added `CONTRIBUTING.md` and a pull-request checklist template.
+- **#278 / #279 / #284:** Stabilized CI and synced upstream Hermes
+  `main` compatibility: accepted `main`'s digest-named provider snapshot
+  slot, synchronized the `design_c` child-spawn-after-close regression
+  test on spawn entry, and added the new top-level `hermes_sdk` package
+  to `HERMES_TOP_LEVEL_SNAPSHOT`.
+
 ## v0.13.8 — 2026-12-22
 
 ### Default CLI launcher resolution fixed; single launcher resolver
