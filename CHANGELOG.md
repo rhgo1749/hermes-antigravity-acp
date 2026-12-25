@@ -4,6 +4,37 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.10 — 2026-12-25
+
+### Windows isolated-home profile pinning and concurrent auxiliary guest routing
+
+- **#286 (thanks @kieuanhson) / #288:** On Windows (`os.name == "nt"`),
+  isolated-home and mux lane env builders pinned `HOME` and `GEMINI_HOME`
+  while leaving `USERPROFILE`/`HOMEDRIVE`/`HOMEPATH` pointing at the host
+  profile, causing the unified CLI (`1.6.2`) to read personal
+  `settings.json` (e.g., `toolPermission: always-proceed`), bypass
+  `session/request_permission`, and trip the `#81` native-tool
+  cancellation gate on Hermes MCP calls. `parked/_upstream.py`,
+  `replay/acp_transport.py`, `login.py`, `parked/account_usage_fetch.py`,
+  and `scripts/acp_mux.py` (via shared `_pin_lane_home_env`) now pin
+  `USERPROFILE` and `HOMEDRIVE`/`HOMEPATH` for drive-letter paths (and
+  clear `HOMEDRIVE`/`HOMEPATH` for UNC/drive-less paths), while keeping
+  `APPDATA`/`LOCALAPPDATA` and `#81` fail-closed behavior untouched.
+  Backed by a cross-surface poisoned-env regression test that runs on
+  both Linux and Windows CI.
+- **#287 (thanks @kieuanhson) / #289:** Concurrent auxiliary calls (such
+  as parallel `vision_analyze` invocations) shared one
+  `auxiliary:<task>` affinity slot and retired each other with
+  `superseded by a newer request`. `Conversation.begin()` now routes
+  overlapping auxiliary calls (`get_auxiliary_call_task()`) on a live,
+  non-stateless conversation to a stateless guest (`{"guest": True}`)
+  instead of retiring the live generation — preserving `#144`/`#159`
+  warm-slot reuse for sequential calls, keeping `resume_held`
+  continuations on the owner, and preserving main-session
+  cancel/supersede semantics. `Registry.guest()` now forwards a
+  defensive copy of `self._env_source` to preserve active-profile env
+  scoping.
+
 ## v0.13.9 — 2026-12-25
 
 ### Unified CLI 1.6.2 pin, Parked `end_turn` quota failover fix, and CI/upstream sync
