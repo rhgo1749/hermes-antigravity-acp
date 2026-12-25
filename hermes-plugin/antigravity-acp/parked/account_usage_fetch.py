@@ -332,6 +332,23 @@ def _child_env(home: str | None, base: Mapping[str, str] | None = None) -> dict[
     if home:
         env["HOME"] = home
         env["GEMINI_HOME"] = os.path.join(home, ".gemini")
+        if os.name == "nt":
+            # Issue #286: keep Windows profile roots aligned with the lane or
+            # isolated home even if declared_launch_env supplied them (clear
+            # HOMEDRIVE/HOMEPATH for UNC/drive-less paths).
+            env["USERPROFILE"] = home
+            drive, tail = os.path.splitdrive(home)
+            if (
+                len(drive) == 2
+                and drive[1] == ":"
+                and drive[0].isascii()
+                and drive[0].isalpha()
+            ):
+                env["HOMEDRIVE"] = drive
+                env["HOMEPATH"] = tail or "\\"
+            else:
+                env.pop("HOMEDRIVE", None)
+                env.pop("HOMEPATH", None)
     return env
 
 
