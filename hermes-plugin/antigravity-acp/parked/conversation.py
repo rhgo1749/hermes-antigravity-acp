@@ -1813,6 +1813,18 @@ class Conversation:
                 raise ProviderError("duplicate tool-result request while the step it answers is still running")
             if decision.kind == "resume_held" and (self.session is None or not self.handed):
                 decision.kind = "replay"  # no session, or the held calls were already answered
+            if (
+                self.view.live
+                and not self.stateless
+                and decision.kind not in ("guest", "resume_held")
+                and get_auxiliary_call_task()
+            ):
+                # Issue #287: concurrent auxiliary calls (e.g. parallel
+                # vision_analyze) share one auxiliary:<task> slot. Route the
+                # overlapping call through a stateless guest instead of retiring
+                # the live generation so sequential calls keep warm-slot reuse
+                # and tool-result continuations (resume_held) stay on the owner.
+                decision.kind, why = "guest", "concurrent auxiliary call"
             if decision.kind == "replay" and self.view.consumed and not why:
                 why = ("session retired (" + self.retire_reason + ")" if self.view.retired
                        else "history prefix drifted; replay required" if self.view.prefix_drifted
@@ -3165,7 +3177,15 @@ class Registry:
         return conv
 
     def guest(self) -> Conversation:
-        return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
+        with self._lock:
+            env_source = dict(self._env_source) if self._env_source is not None else None
+        return Conversation(
+            "",
+            self._spawn,
+            stateless=True,
+            max_failovers=self._max_failovers,
+            env_source=env_source,
+        )
 
     def close_all(self) -> None:
         with self._lock:
