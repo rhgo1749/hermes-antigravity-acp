@@ -340,3 +340,162 @@ def test_carry_forward_non_monotonic_rebase_suppresses_then_recovers(tmp_path):
         assert u.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
     finally:
         conv.close()
+
+
+# ---- issue #293: per-session/prompt reset on continue / switch (not resume_held) -----------
+
+
+def test_continue_resets_hop_watermark_across_user_turns(tmp_path):
+    """Two consecutive ``continue`` user turns on one warm session: Turn 1 accumulates
+    multiple hops up to ``cachedReadTokens = 1_000_000``, and Turn 2 restarts
+    ``turnUsage`` from zero at a smaller snapshot (``257_266``). Turn 2's first hop
+    must measure cleanly as ``hop_delta_ratio_projection`` (not ``_hop_dirty``), and
+    its following ``resume_held`` hop must keep accumulating from that new baseline."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import CACHE_SOURCE_HOP_DELTA_PROJECTION
+    from ._support import events
+
+    t1_s1 = {"inputTokens": 25_000, "cachedReadTokens": 450_000}
+    t1_s2 = {"inputTokens": 30_000, "cachedReadTokens": 1_000_000}
+    t2_s1 = {"inputTokens": 2_641, "cachedReadTokens": 257_266}
+    t2_s2 = {"inputTokens": 5_500, "cachedReadTokens": 520_000}
+    script = [
+        [
+            _hop_step(250_000, t1_s1), {"call": {"name": "fetch", "arguments": {"k": "t1"}}},
+            _hop_step(260_000, t1_s2), {"text": "turn 1 done"},
+        ],
+        [
+            _hop_step(265_000, t2_s1), {"call": {"name": "fetch", "arguments": {"k": "t2"}}},
+            _hop_step(270_000, t2_s2), {"text": "turn 2 done"},
+        ],
+    ]
+    conv, log = make_conv(tmp_path, script)
+    try:
+        msgs = [SYS, {"role": "user", "content": "first"}]
+        r1a = conv.run(msgs, TOOLS, "m")
+        u1a = _completion(r1a, "m").usage
+        assert u1a.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        msgs += [asst(r1a["tool_calls"]), *tool_rows(r1a["tool_calls"], ["R1"])]
+        r1b = conv.run(msgs, TOOLS, "m")
+        u1b = _completion(r1b, "m").usage
+        r1b_ratio = (1_000_000 - 450_000) / ((30_000 - 25_000) + (1_000_000 - 450_000))
+        assert u1b.prompt_tokens == 260_000
+        assert _bucket(u1b) == min(260_000, round(r1b_ratio * 260_000))
+        assert u1b.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+
+        # Turn 2 starts a new session/prompt on the SAME warm native session (continue).
+        msgs += [{"role": "assistant", "content": r1b["text"]},
+                 {"role": "user", "content": "second"}]
+        r2a = conv.run(msgs, TOOLS, "m")
+        u2a = _completion(r2a, "m").usage
+        r2a_ratio = 257_266 / (2_641 + 257_266)
+        assert u2a.prompt_tokens == 265_000
+        assert _bucket(u2a) == min(265_000, round(r2a_ratio * 265_000))
+        assert u2a.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        with conv.lock:
+            assert not conv._hop_dirty
+            assert conv._last_hop_ratio is not None
+            assert abs(conv._last_hop_ratio - r2a_ratio) < 1e-12
+
+        # resume_held inside Turn 2 must NOT reset the watermark: delta is t2_s2 - t2_s1.
+        msgs += [asst(r2a["tool_calls"]), *tool_rows(r2a["tool_calls"], ["R2"])]
+        r2b = conv.run(msgs, TOOLS, "m")
+        u2b = _completion(r2b, "m").usage
+        r2b_ratio = (520_000 - 257_266) / ((5_500 - 2_641) + (520_000 - 257_266))
+        assert u2b.prompt_tokens == 270_000
+        assert _bucket(u2b) == min(270_000, round(r2b_ratio * 270_000))
+        assert u2b.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+
+        ev = events(log)
+        assert len([e for e in ev if e["ev"] == "new"]) == 1
+        prompt_evs = [e for e in ev if e["ev"] == "prompt"]
+        assert len(prompt_evs) == 2
+        assert prompt_evs[0]["sid"] == prompt_evs[1]["sid"]
+    finally:
+        conv.close()
+
+
+def test_intra_prompt_non_monotonic_still_fails_closed_after_continue(tmp_path):
+    """After a clean ``continue`` restart, a genuine non-monotonic decrease WITHIN the
+    same ``session/prompt`` must still fail closed (``_hop_dirty = True``,
+    ``_last_hop_ratio = None``, absent cache bucket)."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import CACHE_SOURCE_HOP_DELTA_PROJECTION
+
+    t1_end = {"inputTokens": 30_000, "cachedReadTokens": 1_000_000}
+    t2_s1 = {"inputTokens": 2_641, "cachedReadTokens": 257_266}
+    t2_bad = {"inputTokens": 2_000, "cachedReadTokens": 257_266}   # input decreased in-prompt
+    script = [
+        [_hop_step(260_000, t1_end), {"text": "turn 1 done"}],
+        [
+            _hop_step(265_000, t2_s1), {"call": {"name": "fetch", "arguments": {"k": "a"}}},
+            _hop_step(268_000, t2_bad), {"text": "turn 2 done"},
+        ],
+    ]
+    conv, _ = make_conv(tmp_path, script)
+    try:
+        msgs = [SYS, {"role": "user", "content": "first"}]
+        r1 = conv.run(msgs, TOOLS, "m")
+        msgs += [{"role": "assistant", "content": r1["text"]},
+                 {"role": "user", "content": "second"}]
+        r2a = conv.run(msgs, TOOLS, "m")
+        u2a = _completion(r2a, "m").usage
+        assert u2a.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        msgs += [asst(r2a["tool_calls"]), *tool_rows(r2a["tool_calls"], ["A"])]
+        r2b = conv.run(msgs, TOOLS, "m")
+        u2b = _completion(r2b, "m").usage
+        assert not hasattr(u2b, "prompt_tokens_details")
+        with conv.lock:
+            assert conv._last_hop_ratio is None
+
+        # Directly verify _observe_usage_frame marks _hop_dirty = True and clears _last_hop_ratio.
+        _observe_frame(conv, 269_000, {"inputTokens": 3_000, "cachedReadTokens": 300_000})
+        assert _bucket(_fold(conv)) is not None
+        _observe_frame(conv, 269_500, {"inputTokens": 2_500, "cachedReadTokens": 300_000})
+        with conv.lock:
+            assert conv._hop_dirty is True
+            assert conv._last_hop_ratio is None
+    finally:
+        conv.close()
+
+
+def test_switch_resets_last_hop_ratio_and_watermark(tmp_path):
+    """An in-place model ``switch`` starts a new ``session/prompt`` via ``_start_prompt()``
+    and clears ``_last_hop_ratio`` as well as the watermark, so a zero-counter frame on the
+    new model cannot carry forward the previous model's cache ratio."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import CACHE_SOURCE_HOP_DELTA_PROJECTION
+    from ._support import events
+
+    models = [{"modelId": "fake-model-a-medium"}, {"modelId": "fake-model-a-high"}]
+    script = [
+        [_hop_step(20_000, CF_SA), {"text": "one"}],
+        [_hop_step(20_000, {"inputTokens": 0, "cachedReadTokens": 0}), {"text": "two"}],
+    ]
+    conv, log = make_conv(
+        tmp_path, script,
+        behaviour_extra={"available_models": models, "config_options": []},
+    )
+    try:
+        msgs = [SYS, {"role": "user", "content": "q1"}]
+        r1 = conv.run(msgs, TOOLS, "fake-model-a-medium", thinking="medium")
+        u1 = _completion(r1, "fake-model-a-medium").usage
+        assert u1.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+        with conv.lock:
+            assert conv._last_hop_ratio is not None
+
+        msgs += [{"role": "assistant", "content": r1["text"]},
+                 {"role": "user", "content": "q2"}]
+        r2 = conv.run(msgs, TOOLS, "fake-model-a-high", thinking="medium")
+        u2 = _completion(r2, "fake-model-a-high").usage
+        assert not hasattr(u2, "prompt_tokens_details")
+        with conv.lock:
+            assert conv._last_hop_ratio is None
+
+        ev = events(log)
+        assert len({e["sid"] for e in ev if e["ev"] == "prompt"}) == 1
+        assert [e.get("modelId") for e in ev if e["ev"] == "set_model"] == [
+            "fake-model-a-medium", "fake-model-a-high",
+        ]
+    finally:
+        conv.close()
