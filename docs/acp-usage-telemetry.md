@@ -42,8 +42,9 @@ never exceed the anchor, so a >100% hit rate is impossible before consumer-side 
 
 Issue #225 evolves that single exception from one terminal ratio into a measured per-hop
 chain: the runtime's `usage_update` frames may carry `_meta.antigravity.turnUsage` —
-cumulative per-model-call counters, monotonic within a native session series and equal to
-the prompt's RESULT breakdown at its last snapshot. Each fold then projects its own
+cumulative per-model-call counters, monotonic within a `session/prompt` (user turn)
+series and equal to the prompt's RESULT breakdown at its last snapshot. Each fold then
+projects its own
 consumed deltas (Δcached/(Δinput+Δcached), same cap and marker channel, stamped
 `hop_delta_ratio_projection`) instead of sharing one terminal ratio across N folds — the
 r/N session dilution measured after #223 ends. An intermediate fold whose next frame has not
@@ -141,7 +142,7 @@ different verified occupancy source is likewise a design change to
   anchor; buckets sum back to it). Every gate miss keeps today's absent-bucket behaviour.
 - **issue #225 (measured per-hop delta projection):** the preserved hop-probe evidence on
   unified-CLI 1.5.29 showed `usage_update` frames carrying `_meta.antigravity.turnUsage` —
-  cumulative per-model-call counters, monotonic within a native session series, one snapshot
+  cumulative per-model-call counters, monotonic within a `session/prompt` (user turn) series, one snapshot
   right before each handoff, and the last prompt's final snapshot equal to its RESULT
   breakdown. Each fold now projects ITS OWN consumed deltas (Δcached/(Δinput+Δcached) onto
   the anchor, capped, stamped `hop_delta_ratio_projection`) instead of sharing one terminal
@@ -155,8 +156,10 @@ different verified occupancy source is likewise a design change to
   observations rebase the chain fail-closed (that segment's bucket stays absent); a cold
   first hop with zero cache reads projects nothing; meta absence anywhere falls back to the
   bounded #222 terminal projection unchanged, so the Replay lane and the 1.5.2 standalone
-  keep exactly their previous behaviour. The chain resets with the native session identity
-  only — handoff resumes keep measuring across hops (the dilution fix depends on it).
+  keep exactly their previous behaviour. The chain resets on each new `session/prompt` in
+  `_start_prompt()` (issue #293 — including `continue` and in-place model `switch`, also
+  clearing the carried ratio) and on `_retire()` — handoff resumes (`resume_held`) continue
+  the same in-flight prompt and keep measuring across hops (the dilution fix depends on it).
 
 ### Why: the 2026-11-26 production samples (anonymized S1–S4)
 

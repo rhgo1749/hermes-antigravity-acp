@@ -1635,26 +1635,30 @@ class Conversation:
         # (adapter-local telemetry scope). Only its BOUNDED RATIO may reach completion.usage,
         # through the single-owner gate in parked/usage_contract.py — never the raw sums.
         self._turn_prompt_usage: dict[str, Any] | None = None
-        # Issue #225: measured per-hop cache-projection chain. ``_hop_wm`` is the last valid
-        # cumulative turnUsage snapshot consumed in this native session series; ``_hop_seg_base``
-        # is the baseline of the segment being collected (None reads as a zero baseline — the
-        # first measured hop). Both advance under self.lock at frame consumption and at each
-        # fold, so one snapshot pair never projects twice. A non-monotonic observation rebases
-        # the chain and marks ``_hop_dirty`` (that segment's bucket stays absent). The chain is
-        # reset with the session identity in _retire ONLY: a tool-handoff resume (resume_held)
-        # and a mid-session prompt continuation keep the same cumulative series, so resetting
-        # there would re-baseline every hop to zero and reintroduce the dilution.
+        # Issue #225 / #293: measured per-hop cache-projection chain. ``_hop_wm`` is the last
+        # valid cumulative turnUsage snapshot consumed in this ``session/prompt`` (user turn)
+        # series; ``_hop_seg_base`` is the baseline of the segment being collected (None reads
+        # as a zero baseline — the first measured hop of that prompt). Both advance under
+        # self.lock at frame consumption and at each fold, so one snapshot pair never projects
+        # twice. A non-monotonic observation within the same prompt rebases the chain and marks
+        # ``_hop_dirty`` (that segment's bucket stays absent). The chain is reset on every new
+        # ``session/prompt`` in ``_start_prompt()`` and with session identity in ``_retire()``:
+        # ``turnUsage`` restarts from zero per ``session/prompt`` (continue/switch/replay/nudge),
+        # whereas a tool-handoff resume (``resume_held``) continues the same in-flight prompt
+        # and never calls ``_start_prompt()``, keeping the cumulative series intact across hops.
         self._hop_wm: dict[str, int] | None = None
         self._hop_seg_base: dict[str, int] | None = None
         self._hop_dirty = False
-        # Issue #225 carry-forward: the last MEASURED positive hop ratio of this session series.
-        # A fold whose usage_update frame has not landed yet sees an unchanged cumulative series
-        # (``_hop_seg_base == _hop_wm``, Δinput == 0 and Δcached == 0) — dropping its cache bucket
-        # to absent there dragged the dashboard hit share down while frames were merely in flight.
-        # Such a fold now projects ``min(anchor, round(_last_hop_ratio * anchor))`` under the
-        # carry-forward marker instead. The ratio is stored under self.lock whenever a valid
-        # measurement lands and reset to None on retire, non-monotonic rebase, and a measured
-        # TRUE MISS (Δinput > 0, Δcached == 0) so no stale shape ever projects over a real miss.
+        # Issue #225 carry-forward: the last MEASURED positive hop ratio of this
+        # ``session/prompt`` series. A fold whose usage_update frame has not landed yet sees an
+        # unchanged cumulative series (``_hop_seg_base == _hop_wm``, Δinput == 0 and Δcached == 0)
+        # — dropping its cache bucket to absent there dragged the dashboard hit share down while
+        # frames were merely in flight. Such a fold now projects
+        # ``min(anchor, round(_last_hop_ratio * anchor))`` under the carry-forward marker instead.
+        # The ratio is stored under self.lock whenever a valid measurement lands and reset to None
+        # on new ``session/prompt`` (``_start_prompt()`` — including in-place model ``switch``),
+        # retire, non-monotonic rebase, and a measured TRUE MISS (Δinput > 0, Δcached == 0) so no
+        # stale shape ever projects over a new turn, a new model, or a real miss.
         self._last_hop_ratio: float | None = None
         self.images = _Images()  # image numbering of the current ACP session
         self._seen_sys_msgs: set[str] = set()  # sha256 of large <system-message> blocks already sent in this session
@@ -2515,6 +2519,16 @@ class Conversation:
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
         self._turn_prompt_usage = None
+        # Issue #293: _meta.antigravity.turnUsage restarts at zero on every new
+        # session/prompt (continue, in-place switch, replay part, nudge). Reset the
+        # per-turn hop chain here; resume_held continues the same in-flight prompt
+        # without calling _start_prompt(), so multi-hop deltas stay intact.
+        # Clearing _last_hop_ratio also prevents a stale ratio from carrying over
+        # across a zero-counter frame or an in-place model switch.
+        self._hop_wm = None
+        self._hop_seg_base = None
+        self._hop_dirty = False
+        self._last_hop_ratio = None
         self.last_activity = time.monotonic()
 
         def worker() -> None:
