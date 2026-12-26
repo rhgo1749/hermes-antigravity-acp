@@ -72,7 +72,7 @@ def test_duplicate_kinds_collapse_to_one_type():
 
 def test_existing_any_of_survives_a_type_union_in_either_key_order():
     new_union = {"anyOf": [{"type": "number"}, {"type": "string"}]}
-    expected = {"allOf": [{"anyOf": [{"type": "object"}]}, new_union]}
+    expected = {"allOf": [{"anyOf": [{"type": "object", "additionalProperties": True}]}, new_union]}
     assert _schema({"type": ["number", "string"], "anyOf": [{"type": "object"}]}) == expected
     assert _schema({"anyOf": [{"type": "object"}], "type": ["number", "string"]}) == expected
 
@@ -80,7 +80,8 @@ def test_existing_any_of_survives_a_type_union_in_either_key_order():
 def test_existing_any_of_and_all_of_are_both_extended():
     out = _schema({"type": ["number", "string"], "anyOf": [{"type": "object"}],
                    "allOf": [{"minLength": 1}]})
-    assert out == {"allOf": [{"minLength": 1}, {"anyOf": [{"type": "object"}]},
+    assert out == {"allOf": [{"minLength": 1},
+                             {"anyOf": [{"type": "object", "additionalProperties": True}]},
                              {"anyOf": [{"type": "number"}, {"type": "string"}]}]}
 
 
@@ -102,7 +103,57 @@ def test_input_is_never_mutated():
     params = {"type": "object", "properties": {
         "x": {"type": ["array", "string"], "items": {"type": ["array", "null"]}},
         "y": {"type": ["number", "string"], "anyOf": [{"type": "object"}],
-              "allOf": [{"minLength": 1}]}}}
+              "allOf": [{"minLength": 1}]},
+        "m": {"type": "object", "properties": {}, "required": []}}}
     before = copy.deepcopy(params)
     _schema(params)
     assert params == before
+
+
+def test_freeform_objects_emit_additional_properties_true():
+    assert _schema({"type": "object"}) == {"type": "object", "additionalProperties": True}
+    assert _schema({"type": "object", "properties": {}}) == {
+        "type": "object", "properties": {}, "additionalProperties": True}
+    assert _schema({"type": "object", "properties": {}, "required": []}) == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": True}
+    assert _schema({"type": ["object", "null"]}) == {
+        "type": "object", "additionalProperties": True}
+
+
+def test_nested_freeform_objects_in_properties_and_items():
+    params = {
+        "type": "object",
+        "properties": {
+            "metadata": {"type": "object", "properties": {}, "required": []},
+            "entries": {"type": "array", "items": {"type": "object"}},
+            "nullable_bag": {"type": ["object", "null"]},
+        },
+    }
+    before = copy.deepcopy(params)
+    out = _schema(params)
+    assert params == before
+    assert "additionalProperties" not in out
+    assert out["properties"]["metadata"] == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": True}
+    assert out["properties"]["entries"]["items"] == {
+        "type": "object", "additionalProperties": True}
+    assert out["properties"]["nullable_bag"] == {
+        "type": "object", "additionalProperties": True}
+
+
+def test_explicit_or_constrained_objects_are_preserved():
+    cases = [
+        {"type": "object", "additionalProperties": False},
+        {"type": "object", "additionalProperties": {"type": "string"}},
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        {"type": "object", "properties": {"a": {"type": "string"}}},
+        {"type": "object", "patternProperties": {"^x-": {"type": "string"}}},
+        {"type": "object", "allOf": [{"minProperties": 1}]},
+        {"type": "object", "anyOf": [{"required": ["a"]}, {"required": ["b"]}]},
+        {"type": "object", "oneOf": [{"required": ["a"]}, {"required": ["b"]}]},
+    ]
+    for case in cases:
+        before = copy.deepcopy(case)
+        out = _schema(case)
+        assert case == before
+        assert out == case
