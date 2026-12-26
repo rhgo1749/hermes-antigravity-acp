@@ -4,6 +4,29 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.11 — 2026-12-26
+
+### Unmanaged `PATH` `agy` fallback and opt-in prompt-limit canary probe
+
+- **#271 (thanks @forgegod):** `parked/launcher.py:resolve_launcher()`
+  now falls back to an unmanaged `agy` binary found on `PATH`, as
+  `(path, ["acp", "--process-per-session"])`, after the managed
+  `antigravity-acp-cli` / `antigravity-acp-official` launchers and
+  before the bare-name fallback, logging an `INFO` notice when the
+  fallback is used. All provider surfaces (Parked, Replay,
+  `discover_models`, `fetch_account_usage`) share the single fallback
+  decision. Backed by precedence, logging, and `ProviderProfile`
+  integration tests in `tests/test_launcher_resolver.py`.
+- **#270 (thanks @forgegod):** Added the opt-in, head+tail canary
+  probe `scripts/probe_prompt_limit.py` to measure an ACP server's
+  single-prompt UTF-8 byte ceiling and detect silent tail clipping
+  (a `stopReason: end_turn` reply with the tail dropped). It never
+  runs during normal Hermes startup or model discovery, reuses
+  `process_teardown.terminate_process_tree` and
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`, drains no stderr pipe, and
+  handles agent-to-client requests. Backed by regression tests in
+  `tests/test_probe_prompt_limit.py`.
+
 ## v0.13.10 — 2026-12-25
 
 ### Windows isolated-home profile pinning and concurrent auxiliary guest routing
