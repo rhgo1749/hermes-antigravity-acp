@@ -134,6 +134,10 @@ def _extract_sig_keys(tool_name: str, raw_input: Any) -> tuple[bytes, ...]:
 _CLI_LAZY_TOOL_NAME = "call_mcp_tool"
 _EAGER_TOOL_PREFIX = "mcp_"
 _PLANNER_MAX_STEPS = 256
+_PLANNER_MODE_KEYS = {
+    "exit_plan_mode": "plan",
+    "enter_plan_mode": "reason",
+}
 
 
 def _bridge_envelope(tool_call: dict[str, Any]) -> dict[str, Any] | None:
@@ -270,6 +274,43 @@ def _vendor_planner_update_steps(update: dict[str, Any]) -> bool:
         if not isinstance(step.get("status"), str) or not isinstance(step.get("title"), str):
             return False
     return True
+
+
+def _vendor_planner_mode_transition(update: dict[str, Any]) -> bool:
+    """Strict structural proof that a frame is the vendor orchestrator's internal
+    planner mode-transition notification (issue #298) — captured live on unified-CLI 1.6.4:
+
+        {"name": "exit_plan_mode", "kind": "other", "status": in_progress|completed,
+         "rawInput"/"args": {"plan": str}, locations absent/None/[], no content}
+        {"name": "enter_plan_mode", "kind": "other", "status": in_progress|completed,
+         "rawInput"/"args": {"reason": str}, locations absent/None/[], no content}
+
+    Both are side-effect-free mode toggles (no permission prompt, no workspace writes,
+    no shell/network payload). Every deviation fails closed: extra envelope keys
+    (Path/Command/...), missing or non-string payload field, populated locations/content,
+    split-brain rawInput/args carriers, and any other name/kind return ``False`` so the
+    foreign tripwire fires as before (#81 invariant). The caller's meta-absence gate has
+    already run; this helper only proves the frame shape.
+    """
+    name = update.get("name")
+    if not isinstance(name, str):
+        return False
+    required_key = _PLANNER_MODE_KEYS.get(name)
+    if required_key is None:
+        return False
+    if str(update.get("kind") or "") != "other":
+        return False
+    locations = update.get("locations")
+    if locations is not None and locations != []:
+        return False  # any real file-path carrier rejects — planner frames carry none
+    if update.get("content"):
+        return False  # absent/None/empty ok; any truthy payload rejects
+    envelope = _bridge_envelope(update)
+    if not isinstance(envelope, dict):
+        return False
+    if set(envelope.keys()) != {required_key}:
+        return False  # Path/Command/Content or any other surplus/missing key → manipulation
+    return isinstance(envelope.get(required_key), str)
 
 
 def _bridge_schema_read(update: dict[str, Any], root: str, server_name: str, tool_names: Collection[str]) -> bool:
@@ -501,7 +542,10 @@ class PermissionGate:
         * the lazy schema ``read_file`` of exactly ``<child home>/.gemini/antigravity-cli/mcp/
           <server>/<declared-tool>.json`` (see :func:`_bridge_schema_read`), at any status;
         * the vendor planner bookkeeping frame ``update_steps`` in its exact captured shape
-          (:func:`_vendor_planner_update_steps`) — pure planning metadata, exempt at any status.
+          (:func:`_vendor_planner_update_steps`) — pure planning metadata, exempt at any status;
+        * the vendor orchestrator mode-transition frames ``exit_plan_mode`` / ``enter_plan_mode``
+          in their exact captured shapes (:func:`_vendor_planner_mode_transition`) — exempt at
+          any status, never allowed through :meth:`decide`.
 
         Everything else keeps firing immediately: unapproved ``completed`` frames, native tools,
         foreign servers/tools, explicit-but-unverified ``_meta``, escape paths (#81 invariant).
@@ -511,6 +555,8 @@ class PermissionGate:
             return False  # explicit-but-unverified _meta → same fail-closed contract as decide() (#206)
         if _vendor_planner_update_steps(update):
             return True  # issue #209 — vendor planner bookkeeping frame, log-only (caller warns above)
+        if _vendor_planner_mode_transition(update):
+            return True  # issue #298 — vendor planner mode toggle, log-only (caller warns above)
         if str(update.get("status") or "") == "in_progress":
             call_id = str(update.get("toolCallId") or "")
             if call_id and _cli_1529_match(update, self.server_name, self.tool_names) is not None:
