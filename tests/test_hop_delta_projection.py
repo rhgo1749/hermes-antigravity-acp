@@ -41,9 +41,73 @@ def _meta(snap):
 
 def test_parser_extracts_the_two_projection_fields():
     assert UC.parse_turn_usage_snapshot(_meta(S2)) == dict(S2)
-    # Extra vendor keys are ignored, never projected.
-    wide = {"inputTokens": 5, "cachedReadTokens": 7, "outputTokens": 99, "totalTokens": 104}
-    assert UC.parse_turn_usage_snapshot(_meta(wide)) == {"inputTokens": 5, "cachedReadTokens": 7}
+    # Issue #292: optional outputTokens / thoughtTokens pass through when valid,
+    # while totalTokens and other unknown vendor keys remain ignored.
+    wide = {"inputTokens": 5, "cachedReadTokens": 7, "outputTokens": 99, "thoughtTokens": 40, "totalTokens": 104}
+    assert UC.parse_turn_usage_snapshot(_meta(wide)) == {
+        "inputTokens": 5,
+        "cachedReadTokens": 7,
+        "outputTokens": 99,
+        "thoughtTokens": 40,
+    }
+    # Invalid optional outputTokens/thoughtTokens are omitted without failing the #225 cache chain.
+    bad_opt = {"inputTokens": 5, "cachedReadTokens": 7, "outputTokens": -3, "thoughtTokens": True}
+    assert UC.parse_turn_usage_snapshot(_meta(bad_opt)) == {"inputTokens": 5, "cachedReadTokens": 7}
+
+
+def test_hop_delta_output_tokens_gates():
+    assert UC.COMPLETION_SOURCE_LOCAL_ESTIMATE == "local_estimate"
+    assert UC.COMPLETION_SOURCE_HOP_DELTA == "hop_delta_output"
+    # First hop (prev=None): zero baseline, thoughtTokens subset of outputTokens
+    assert UC.hop_delta_output_tokens(None, {"outputTokens": 293, "thoughtTokens": 232}) == (293, 232)
+    # Subsequent hop: monotonic deltas
+    assert UC.hop_delta_output_tokens(
+        {"outputTokens": 293, "thoughtTokens": 232},
+        {"outputTokens": 364, "thoughtTokens": 256},
+    ) == (71, 24)
+    # Zero delta thoughtTokens stays 0 (not None)
+    assert UC.hop_delta_output_tokens(
+        {"outputTokens": 100, "thoughtTokens": 50},
+        {"outputTokens": 120, "thoughtTokens": 50},
+    ) == (20, 0)
+    # Missing thoughtTokens returns None for the reasoning sub-field only
+    assert UC.hop_delta_output_tokens(None, {"outputTokens": 120}) == (120, None)
+    assert UC.hop_delta_output_tokens(
+        {"outputTokens": 100}, {"outputTokens": 120, "thoughtTokens": 10}
+    ) == (20, None)
+    # thoughtTokens delta exceeding outputTokens delta is clamped to delta_output
+    assert UC.hop_delta_output_tokens(None, {"outputTokens": 50, "thoughtTokens": 80}) == (50, 50)
+    # Non-monotonic thoughtTokens decrease falls back to None on reasoning sub-field only
+    assert UC.hop_delta_output_tokens(
+        {"outputTokens": 100, "thoughtTokens": 60},
+        {"outputTokens": 140, "thoughtTokens": 55},
+    ) == (40, None)
+    # Zero delta, decrease, missing baseline outputTokens, or invalid shapes fail closed to None
+    assert UC.hop_delta_output_tokens(
+        {"outputTokens": 100, "thoughtTokens": 50},
+        {"outputTokens": 100, "thoughtTokens": 50},
+    ) is None
+    assert UC.hop_delta_output_tokens(
+        {"outputTokens": 100, "thoughtTokens": 50},
+        {"outputTokens": 90, "thoughtTokens": 40},
+    ) is None
+    assert UC.hop_delta_output_tokens(
+        {"inputTokens": 10, "cachedReadTokens": 0},
+        {"inputTokens": 20, "cachedReadTokens": 5, "outputTokens": 99},
+    ) is None
+    assert UC.hop_delta_output_tokens(None, {"outputTokens": 0}) is None
+    assert UC.hop_delta_output_tokens(None, {"inputTokens": 10, "cachedReadTokens": 5}) is None
+    assert UC.hop_delta_output_tokens(None, "bad") is None
+    assert UC.hop_delta_output_tokens(7, {"outputTokens": 50}) is None
+    # Builder stamps completion_tokens_source
+    u_local = UC.estimated_completion_usage(1000, 50, 10)
+    assert u_local.completion_tokens_source == UC.COMPLETION_SOURCE_LOCAL_ESTIMATE
+    u_hop = UC.estimated_completion_usage(1000, 293, 232, completion_source=UC.COMPLETION_SOURCE_HOP_DELTA)
+    assert u_hop.completion_tokens_source == UC.COMPLETION_SOURCE_HOP_DELTA
+    assert u_hop.completion_tokens == 293
+    assert u_hop.completion_tokens_details.reasoning_tokens == 232
+    assert u_hop.total_tokens == 1293
+    assert u_hop.estimated is True
 
 
 def test_parser_fails_closed_on_missing_chain_links():

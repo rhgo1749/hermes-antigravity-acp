@@ -160,6 +160,25 @@ different verified occupancy source is likewise a design change to
   `_start_prompt()` (issue #293 — including `continue` and in-place model `switch`, also
   clearing the carried ratio) and on `_retire()` — handoff resumes (`resume_held`) continue
   the same in-flight prompt and keep measuring across hops (the dilution fix depends on it).
+- **issue #292 (per-hop output/thought delta on thinking models):** live wire captures on
+  unified-CLI 1.6.2 (thinking models, multi-hop tool calls across two consecutive
+  `session/prompt` turns) confirmed `_meta.antigravity.turnUsage` carries cumulative
+  `outputTokens` and `thoughtTokens` (with `outputTokens` inclusive of `thoughtTokens`),
+  monotonic within a `session/prompt`, resetting to zero on each new `session/prompt`
+  (`continue`), arriving 0.6–3.3 ms before each tool handoff and before `end_turn`, and
+  matching `prompt_result.usage` at the terminal snapshot. Because streamed
+  `agent_thought_chunk` / `agent_message_chunk` text under-counts thinking tokens (~4–5x in
+  the probe), Parked-MCP now derives `completion_tokens` from `ΔoutputTokens` (and
+  `reasoning_tokens` from `ΔthoughtTokens` when cleanly present and monotonic) on the same
+  `#225`/`#293` `_hop_wm` / `_hop_seg_base` chain, stamping
+  `completion_tokens_source = "hop_delta_output"`. Missing fields, zero deltas, and
+  non-monotonic decreases (`_hop_dirty`) fail closed to `estimate_tokens(...)` under
+  `completion_tokens_source = "local_estimate"`. The `#102`/`#219` prompt-side occupancy
+  anchor, cache projection, local `_gen_output_est`, and `estimated=True` marker are
+  unchanged; `scripts/acp_live_canary.py::_surfaced_collides` exempts the
+  provenance-marked `hop_delta_output` bucket mirroring `#219`'s
+  `usage_update_occupancy` exemption while keeping `total_tokens` and unmarked buckets
+  fail-closed.
 
 ### Why: the 2026-11-26 production samples (anonymized S1–S4)
 

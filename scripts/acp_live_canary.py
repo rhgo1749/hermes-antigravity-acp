@@ -478,18 +478,21 @@ def _surfaced_collides(usage: Any, reported: set) -> bool:
     frame, not from the prompt-result breakdown this comparison reads.  The
     server derives both from the same terminal snapshot, so the anchor can
     legitimately equal the prompt result's ``totalTokens`` — that equality
-    is provenance, not consumption-sum contamination.  The anchor bucket is
-    therefore exempt; ``completion_tokens`` and ``total_tokens`` still
-    collide fail-closed.
+    is provenance, not consumption-sum contamination.  Likewise, a
+    ``completion_tokens`` stamped ``completion_tokens_source ==
+    "hop_delta_output"`` (#292) is derived from the per-hop
+    ``usage_update._meta.antigravity.turnUsage`` delta chain and legitimately
+    equals the prompt result's ``outputTokens`` on a single-hop turn.  Those
+    provenance-marked buckets are exempt; ``total_tokens`` (and unmarked
+    buckets) still collide fail-closed.
     """
     if usage is None:
         return False
-    buckets = {
-        getattr(usage, "completion_tokens", None),
-        getattr(usage, "total_tokens", None),
-    }
+    buckets: set[Any] = {getattr(usage, "total_tokens", None)}
     if getattr(usage, "prompt_tokens_source", None) != "usage_update_occupancy":
         buckets.add(getattr(usage, "prompt_tokens", None))
+    if getattr(usage, "completion_tokens_source", None) != "hop_delta_output":
+        buckets.add(getattr(usage, "completion_tokens", None))
     return bool(buckets & reported)
 
 
@@ -1693,6 +1696,8 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                         usage, reported),
                     "prompt_tokens_source": getattr(
                         usage, "prompt_tokens_source", None),
+                    "completion_tokens_source": getattr(
+                        usage, "completion_tokens_source", None),
                     # STRICT provenance marker: only the contract builder
                     # stamps ``estimated=True``; a truthy non-boolean is not
                     # the contract's stamp (round-2 review P2).

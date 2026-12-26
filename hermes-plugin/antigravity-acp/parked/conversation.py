@@ -61,12 +61,15 @@ from .usage_contract import (
     CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD,
     CACHE_SOURCE_HOP_DELTA_PROJECTION,
     CACHE_SOURCE_RATIO_PROJECTION,
+    COMPLETION_SOURCE_HOP_DELTA,
+    COMPLETION_SOURCE_LOCAL_ESTIMATE,
     PROMPT_SOURCE_LOCAL_ESTIMATE,
     PROMPT_SOURCE_USAGE_UPDATE,
     cache_ratio_tokens,
     estimate_tokens,
     estimated_completion_usage,
     hop_delta_measured_ratio,
+    hop_delta_output_tokens,
     hop_delta_ratio_tokens,
     image_estimate_tokens,
     occupancy_anchor_tokens,
@@ -104,7 +107,8 @@ from .vendor_digest import vendor_turn_digest
 logger = logging.getLogger(__name__)
 
 STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
-COLLECT_WINDOW_SECONDS = 0.3  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
+COLLECT_WINDOW_SECONDS = _plugin_config.COLLECT_WINDOW_SECONDS_DEFAULT  # 0.3s: gather near-simultaneous tools/call into one tool_calls
+COLLECT_WINDOW_MAX_SECONDS = _plugin_config.COLLECT_WINDOW_SECONDS_MAX
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
 MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
 # agy_acp_server 1.5.2 spawns a localharness_external (~180 MiB) per session/new and session/close does not reap it.
@@ -112,6 +116,7 @@ MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a wa
 MAX_SESSIONS_PER_CONN = 3
 DEFAULT_MAX_FAILOVERS = 1
 STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
+COLLECT_WINDOW_ENV = _plugin_config.COLLECT_WINDOW_SECONDS_ENV
 IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
@@ -1547,7 +1552,7 @@ class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
-                 collect_window: float = COLLECT_WINDOW_SECONDS,
+                 collect_window: float | None = None,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
@@ -1573,7 +1578,11 @@ class Conversation:
         self._step_deadline_override = float(step_deadline) if step_deadline is not None else None
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
-        self.collect_window = max(0.0, float(collect_window))
+        self._collect_window_override: float | None = (
+            None
+            if collect_window is None
+            else max(0.0, min(float(collect_window), COLLECT_WINDOW_MAX_SECONDS))
+        )
         # Issue #116 bounded in-turn account failover (see run()).  The cap is
         # a hard contract: a mux pool is small and every failover is a full
         # replay (fresh spawn, prompt-cache miss, re-armed duplicate-tool guard).
@@ -2334,6 +2343,20 @@ class Conversation:
         self._step_deadline_override = float(value) if value is not None else None
 
     @property
+    def collect_window(self) -> float:
+        if self._collect_window_override is not None:
+            return self._collect_window_override
+        return _plugin_config.collect_window_seconds(source_env=self._env_source)
+
+    @collect_window.setter
+    def collect_window(self, value: float | None) -> None:
+        self._collect_window_override = (
+            None
+            if value is None
+            else max(0.0, min(float(value), COLLECT_WINDOW_MAX_SECONDS))
+        )
+
+    @property
     def max_failovers(self) -> int:
         if self._max_failovers_override is not None:
             return self._max_failovers_override
@@ -2655,7 +2678,9 @@ class Conversation:
                 if wm is None:
                     self._hop_wm = dict(snap)
                 elif (snap["inputTokens"] >= wm["inputTokens"]
-                        and snap["cachedReadTokens"] >= wm["cachedReadTokens"]):
+                        and snap["cachedReadTokens"] >= wm["cachedReadTokens"]
+                        and ("outputTokens" not in snap or "outputTokens" not in wm
+                             or snap["outputTokens"] >= wm["outputTokens"])):
                     self._hop_wm = dict(snap)
                 else:
                     # Non-monotonic series: fail closed for this segment (no hop projection)
@@ -2844,17 +2869,36 @@ class Conversation:
         gate miss.  Without a valid anchor the prompt side falls back
         to the adapter-local estimate exactly as before #219.
         """
-        reasoning_est = estimate_tokens("".join(self.reasoning))
-        output_est = estimate_tokens("".join(self.text)) + reasoning_est
+        text_reasoning_est = estimate_tokens("".join(self.reasoning))
+        text_output_est = estimate_tokens("".join(self.text)) + text_reasoning_est
         for call in calls:
-            output_est += (estimate_tokens(str(getattr(call, "name", "") or ""))
-                           + estimate_tokens(canonical_args(getattr(call, "arguments", None))))
+            text_output_est += (estimate_tokens(str(getattr(call, "name", "") or ""))
+                                + estimate_tokens(canonical_args(getattr(call, "arguments", None))))
         anchor = self._occupancy_anchor
         if anchor is not None:
             prompt_est, prompt_source = anchor, PROMPT_SOURCE_USAGE_UPDATE
         else:
             prompt_est = self._sent_est + self._gen_output_est
             prompt_source = PROMPT_SOURCE_LOCAL_ESTIMATE
+        # Issue #292: derive completion_tokens (and reasoning_tokens when cleanly
+        # present and monotonic) from per-hop turnUsage deltas when the chain is
+        # clean; missing fields, zero delta, and non-monotonic decreases fall back
+        # fail-closed to estimate_tokens(...). Keep prompt occupancy, _gen_output_est,
+        # cache projection, and estimated=True untouched.
+        completion_tokens = text_output_est
+        reasoning_tokens = text_reasoning_est
+        completion_source = COMPLETION_SOURCE_LOCAL_ESTIMATE
+        if not self._hop_dirty and self._hop_wm is not None:
+            out_delta = hop_delta_output_tokens(self._hop_seg_base, self._hop_wm)
+            if out_delta is not None:
+                delta_out, delta_thought = out_delta
+                completion_tokens = delta_out
+                reasoning_tokens = (
+                    delta_thought
+                    if delta_thought is not None
+                    else min(text_reasoning_est, delta_out)
+                )
+                completion_source = COMPLETION_SOURCE_HOP_DELTA
         # Issue #225 first: when the measured hop-delta chain is clean, THIS segment's own
         # consumed deltas project its bucket (the multi-hop dilution fix). Every gate miss —
         # dirty chain, absent snapshots, cold zero-read hop — falls through to the bounded
@@ -2902,10 +2946,13 @@ class Conversation:
             self._hop_seg_base = dict(self._hop_wm)
         self._hop_dirty = False
         usage = estimated_completion_usage(
-            prompt_est, output_est, reasoning_est, prompt_source=prompt_source,
-            cache_read_projection=cache_projection, cache_source=cache_source,
+            prompt_est, completion_tokens, reasoning_tokens,
+            prompt_source=prompt_source,
+            cache_read_projection=cache_projection,
+            cache_source=cache_source,
+            completion_source=completion_source,
         )
-        self._gen_output_est += output_est  # the server keeps this output in context for later turns
+        self._gen_output_est += text_output_est  # the server keeps this output in context for later turns
         # A late frame for the next fold must discard this completed fold's output.
         self._gen_output_fold_base = self._gen_output_est
         return usage
@@ -3129,6 +3176,7 @@ class Registry:
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
+                 collect_window: float | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = ""):
@@ -3136,6 +3184,7 @@ class Registry:
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
+        self._collect_window = collect_window
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
@@ -3151,7 +3200,9 @@ class Registry:
 
     def get(self, key: str) -> Conversation:
         if not key:
-            return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
+            return Conversation("", self._spawn, stateless=True,
+                                max_failovers=self._max_failovers,
+                                collect_window=self._collect_window)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
@@ -3171,13 +3222,16 @@ class Registry:
                 # reaped; the next turn gets a fresh one carrying the same fence so
                 # the rendered replay prefix stays byte-identical across the stop.
                 conv = Conversation(key, self._spawn, fence=conv.fence,
-                                  max_failovers=self._max_failovers, env_source=self._env_source,
+                                  max_failovers=self._max_failovers,
+                                  collect_window=self._collect_window,
+                                  env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
                                   resume_scope=self._resume_scope)
                 self._conversations[key] = conv
             elif conv is None:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
                                                             max_failovers=self._max_failovers,
+                                                            collect_window=self._collect_window,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
                                                             resume_scope=self._resume_scope)
@@ -3198,6 +3252,7 @@ class Registry:
             self._spawn,
             stateless=True,
             max_failovers=self._max_failovers,
+            collect_window=self._collect_window,
             env_source=env_source,
         )
 

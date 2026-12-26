@@ -661,12 +661,14 @@ def test_surfaced_collides_anchor_exception(canary):
     from the same terminal snapshot — provenance, not contamination."""
     import types
 
-    def usage(prompt, completion, total, source=None):
+    def usage(prompt, completion, total, source=None, completion_source=None):
         obj = types.SimpleNamespace(
             prompt_tokens=prompt, completion_tokens=completion,
             total_tokens=total)
         if source is not None:
             obj.prompt_tokens_source = source
+        if completion_source is not None:
+            obj.completion_tokens_source = completion_source
         return obj
 
     reported = {2197, 36, 10932, 0, 18, 13165}
@@ -678,6 +680,14 @@ def test_surfaced_collides_anchor_exception(canary):
         usage(13165, 36, 13201, "usage_update_occupancy"), reported) is True
     assert canary._surfaced_collides(
         usage(13165, 13, 13165, "usage_update_occupancy"), reported) is True
+    # Issue #292: hop_delta_output completion_tokens == reported outputTokens is exempt,
+    # while total_tokens collision and unmarked/local_estimate completion still fail.
+    assert canary._surfaced_collides(
+        usage(13165, 36, 13201, "usage_update_occupancy", "hop_delta_output"), reported) is False
+    assert canary._surfaced_collides(
+        usage(13165, 36, 13165, "usage_update_occupancy", "hop_delta_output"), reported) is True
+    assert canary._surfaced_collides(
+        usage(13165, 36, 13201, "usage_update_occupancy", "local_estimate"), reported) is True
     # local-estimate prompt bucket is NOT exempt
     assert canary._surfaced_collides(
         usage(13165, 13, 13178, "local_estimate"), reported) is True
