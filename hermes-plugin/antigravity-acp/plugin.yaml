@@ -67,7 +67,7 @@ config_schema:
     description: "Seconds without ACP activity before a Parked-MCP model step times out (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS."
   collect_window_seconds:
     type: float
-    default: 0.3
+    default: 0.05
     label: "Parked tool-call collect window (seconds)"
     description: "Seconds to gather near-simultaneous Parked-MCP tools/call requests into one tool_calls turn (clamped 0.0 to 5.0). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS."
   initialize_timeout_seconds:

@@ -371,7 +371,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert parked_conv.Registry(lambda k, c: None)._limits() == (1800.0, 4)
     assert conv._max_sessions_per_conn() == 3
     assert conv.step_deadline == 300.0
-    assert conv.collect_window == 0.3
+    assert conv.collect_window == 0.05
     assert parked_entry._discovery_ttl() == 86400.0
     assert conv.max_failovers == 2
     assert client_mod._effective_warm_max_total() == 6

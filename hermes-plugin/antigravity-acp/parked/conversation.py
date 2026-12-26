@@ -107,7 +107,7 @@ from .vendor_digest import vendor_turn_digest
 logger = logging.getLogger(__name__)
 
 STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
-COLLECT_WINDOW_SECONDS = _plugin_config.COLLECT_WINDOW_SECONDS_DEFAULT  # 0.3s: gather near-simultaneous tools/call into one tool_calls
+COLLECT_WINDOW_SECONDS = _plugin_config.COLLECT_WINDOW_SECONDS_DEFAULT  # 0.05s: gather near-simultaneous tools/call into one tool_calls
 COLLECT_WINDOW_MAX_SECONDS = _plugin_config.COLLECT_WINDOW_SECONDS_MAX
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
 MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
