@@ -607,6 +607,32 @@ def resolve_bool_flag(
     return default
 
 
+COLLECT_WINDOW_SECONDS_DEFAULT = 0.3
+COLLECT_WINDOW_SECONDS_MAX = 5.0
+COLLECT_WINDOW_SECONDS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS"
+
+
+def collect_window_seconds(
+    *,
+    default: float = COLLECT_WINDOW_SECONDS_DEFAULT,
+    maximum: float = COLLECT_WINDOW_SECONDS_MAX,
+    source_env: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve Parked-MCP tool-call collect window via ``env > config.yaml > default``.
+
+    Finite values are clamped into ``[0.0, maximum]`` (default ``0.0``..``5.0``);
+    non-finite or invalid entries fall back to ``default``.
+    """
+    raw = resolve_float(
+        "collect_window_seconds",
+        COLLECT_WINDOW_SECONDS_ENV,
+        default,
+        maximum_clamp=maximum,
+        source_env=source_env,
+    )
+    return max(0.0, min(raw, maximum))
+
+
 def collapse_effort_models() -> bool:
     """Opt-out (default on, issue #185): present ``<base>-<level>`` sibling model ids as one ``<base>`` row.
 

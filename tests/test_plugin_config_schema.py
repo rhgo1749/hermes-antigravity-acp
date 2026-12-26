@@ -216,6 +216,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
         "        idle_ttl_seconds: 45.5\n"
         "        max_sessions_per_conn: 5\n"
         "        step_deadline_seconds: 42.5\n"
+        "        collect_window_seconds: 0.75\n"
         "        initialize_timeout_seconds: 12.5\n"
         "        discovery_ttl_seconds: 123.0\n"
         "        max_failovers: 2\n"
@@ -239,6 +240,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     conv = parked_conv.Conversation("k1", lambda k, c: None, cwd=str(tmp_path))
     assert conv._max_sessions_per_conn() == 5
     assert conv.step_deadline == 42.5
+    assert conv.collect_window == 0.75
     assert conv.max_failovers == 2
     assert parked_client.max_failovers() == 2
     assert parked_entry._discovery_ttl() == 123.0
@@ -281,14 +283,20 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
 
     # 2. Explicit args override config.yaml.
     explicit_conv = parked_conv.Conversation(
-        "k-exp", lambda k, c: None, step_deadline=11.0, max_failovers=0, max_sessions_per_conn=8, cwd=str(tmp_path)
+        "k-exp", lambda k, c: None, step_deadline=11.0, collect_window=0.2,
+        max_failovers=0, max_sessions_per_conn=8, cwd=str(tmp_path)
     )
     assert explicit_conv.step_deadline == 11.0
+    assert explicit_conv.collect_window == 0.2
     assert explicit_conv.max_failovers == 0
     assert explicit_conv._max_sessions_per_conn() == 8
-    explicit_reg = parked_conv.Registry(lambda k, c: None, idle_ttl=5.0, max_idle_warm=1, max_failovers=0)
+    explicit_reg = parked_conv.Registry(
+        lambda k, c: None, idle_ttl=5.0, max_idle_warm=1, max_failovers=0, collect_window=0.15
+    )
     assert explicit_reg._limits() == (5.0, 1)
     assert explicit_reg.get("k2").max_failovers == 0
+    assert explicit_reg.get("k2").collect_window == 0.15
+    assert explicit_reg.guest().collect_window == 0.15
     assert client_mod.AntigravityACPClient(acp_cwd=str(tmp_path), rate_limit_retries=0)._rate_limit_retries == 0
 
     # 3. Environment variables override config.yaml.
@@ -298,6 +306,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS", "99.0")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN", "7")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS", "88.0")
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS", "1.25")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS", "12.0")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS", "0")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL", "10")
@@ -315,6 +324,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert parked_conv.Registry(lambda k, c: None)._limits() == (99.0, 9)
     assert conv._max_sessions_per_conn() == 7
     assert conv.step_deadline == 88.0
+    assert conv.collect_window == 1.25
     assert conv.max_failovers == 0
     assert parked_entry._discovery_ttl() == 12.0
     assert client_mod._effective_warm_max_total() == 10
@@ -340,6 +350,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
         "        idle_ttl_seconds: .nan\n"
         "        max_sessions_per_conn: 1.5\n"
         "        step_deadline_seconds: 0.5\n"
+        "        collect_window_seconds: .nan\n"
         "        initialize_timeout_seconds: false\n"
         "        discovery_ttl_seconds: 9999999\n"
         "        max_failovers: 99\n"
@@ -360,6 +371,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert parked_conv.Registry(lambda k, c: None)._limits() == (1800.0, 4)
     assert conv._max_sessions_per_conn() == 3
     assert conv.step_deadline == 300.0
+    assert conv.collect_window == 0.3
     assert parked_entry._discovery_ttl() == 86400.0
     assert conv.max_failovers == 2
     assert client_mod._effective_warm_max_total() == 6
@@ -371,6 +383,31 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert limit_state_mod.NativeLimitRegistry._ttl_seconds() == 604800
     assert trace_mod.trace_enabled() is False
     assert trace_mod.silence_seconds() == 60.0
+
+    # 4b. Clamping bounds [0.0, 5.0] for both config.yaml and env overrides (issue #292).
+    _bump_write(
+        cfg,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        collect_window_seconds: -2.0\n",
+    )
+    assert conv.collect_window == 0.0
+    _bump_write(
+        cfg,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        collect_window_seconds: 99.0\n",
+    )
+    assert conv.collect_window == 5.0
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS", "-1.5")
+    assert conv.collect_window == 0.0
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS", "12.0")
+    assert conv.collect_window == 5.0
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS")
 
     # 5. "auto" thinking_level leaves request reasoning_effort in charge.
     _bump_write(

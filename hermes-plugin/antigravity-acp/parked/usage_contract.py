@@ -124,7 +124,22 @@ CACHE_SOURCE_HOP_DELTA_PROJECTION = "hop_delta_ratio_projection"
 CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD = "hop_delta_ratio_carry_forward"
 
 
+# Issue #292: provenance markers for completion_tokens (additive
+# ``completion_tokens_source`` field beside ``completion_tokens``; mirrors the
+# #219 ``prompt_tokens_source`` convention).  Unified CLI 1.6.2 delivers
+# cumulative ``outputTokens`` (inclusive of ``thoughtTokens``) inside
+# ``usage_update._meta.antigravity.turnUsage`` before each handoff and before
+# ``end_turn``, monotonic within a ``session/prompt`` and reset to zero on every
+# new ``session/prompt``.  When clean positive per-hop deltas are available,
+# ``completion_tokens`` (and ``reasoning_tokens`` when ``thoughtTokens`` is
+# clean) ride under ``hop_delta_output``; every miss falls back fail-closed to
+# ``local_estimate`` (``estimate_tokens(...)``).
+COMPLETION_SOURCE_LOCAL_ESTIMATE = "local_estimate"
+COMPLETION_SOURCE_HOP_DELTA = "hop_delta_output"
+
+
 _TURN_USAGE_FIELDS = ("inputTokens", "cachedReadTokens")
+_OPTIONAL_TURN_USAGE_FIELDS = ("outputTokens", "thoughtTokens")
 
 
 def _turn_usage_field(value: Any) -> int | None:
@@ -139,18 +154,20 @@ def _turn_usage_field(value: Any) -> int | None:
 
 
 def parse_turn_usage_snapshot(update: Any) -> dict[str, int] | None:
-    """Validate one frame's ``_meta.antigravity.turnUsage`` cumulative readings (#225).
+    """Validate one frame's ``_meta.antigravity.turnUsage`` cumulative readings (#225/#292).
 
     The unified-CLI runtime attaches per-model-call consumption counters to
     ``usage_update`` frames under the vendor-namespaced meta key (measured on
-    1.5.29: monotonic within a native session series, one snapshot per model
+    1.5.29 and re-verified on 1.6.2: monotonic within a ``session/prompt``
+    series, reset to zero on each new ``session/prompt``, one snapshot per model
     call right before its handoff, and the last snapshot of a prompt equals
-    that prompt's RESULT breakdown).  Exactly two fields feed any projection —
-    ``inputTokens`` and ``cachedReadTokens`` — each passing :func:`_turn_usage_field`
-    (rejects bool/negative/NaN/non-finite/non-integral anything else); every other
-    meta key is ignored.  Fail-closed ``None`` on a non-dict update, any missing
-    link of the meta chain, or an invalid field: callers then keep the
-    absent-bucket behaviour exactly as before issue #225.
+    that prompt's RESULT breakdown).  ``inputTokens`` and ``cachedReadTokens``
+    are required (rejects bool/negative/NaN/non-finite/non-integral values);
+    ``outputTokens`` and ``thoughtTokens`` (#292) are optional and included
+    only when present and valid so a missing or malformed optional counter never
+    disrupts the #225 cache chain.  Every other meta key is ignored.
+    Fail-closed ``None`` on a non-dict update, any missing link of the meta
+    chain, or an invalid required field.
     """
     if not isinstance(update, dict):
         return None
@@ -165,7 +182,66 @@ def parse_turn_usage_snapshot(update: Any) -> dict[str, int] | None:
         if value is None:
             return None
         out[field] = value
+    for field in _OPTIONAL_TURN_USAGE_FIELDS:
+        if field in snap:
+            value = _turn_usage_field(snap.get(field))
+            if value is not None:
+                out[field] = value
     return out
+
+
+def hop_delta_output_tokens(prev_snapshot: Any, cur_snapshot: Any) -> tuple[int, int | None] | None:
+    """Per-hop ``(delta_output, delta_thought)`` from ``turnUsage`` snapshots (#292).
+
+    Measured on unified-CLI 1.6.2 (thinking models, multi-hop tool calls):
+    ``outputTokens`` is cumulative per ``session/prompt``, includes
+    ``thoughtTokens``, arrives before each tool handoff and before ``end_turn``,
+    and resets to zero on every new ``session/prompt``.
+
+    ``prev_snapshot`` may be ``None`` (the zero baseline at the start of a
+    ``session/prompt``).  When ``prev_snapshot`` is present it must also carry a
+    valid ``outputTokens`` baseline — otherwise the delta is undefined and fails
+    closed to ``None`` so an earlier unmeasured hop is never dumped onto a later
+    fold.  Zero deltas, negative deltas, non-dict inputs, and invalid counters
+    also return ``None`` (callers fall back to ``estimate_tokens(...)``).
+
+    ``delta_thought`` is ``int`` in ``[0, delta_output]`` when ``thoughtTokens``
+    is cleanly present and non-decreasing on both sides (or ``None`` to signal
+    caller fallback to clamped ``reasoning_est``).
+    """
+    if not isinstance(cur_snapshot, dict):
+        return None
+    cur_out = _turn_usage_field(cur_snapshot.get("outputTokens"))
+    if cur_out is None:
+        return None
+    if prev_snapshot is None:
+        prev_out = 0
+        prev_thought: int | None = 0
+    else:
+        if not isinstance(prev_snapshot, dict):
+            return None
+        prev_out = _turn_usage_field(prev_snapshot.get("outputTokens"))
+        if prev_out is None:
+            return None
+        prev_thought = (
+            _turn_usage_field(prev_snapshot.get("thoughtTokens"))
+            if "thoughtTokens" in prev_snapshot
+            else None
+        )
+    delta_out = cur_out - prev_out
+    if delta_out <= 0:
+        return None
+    cur_thought = (
+        _turn_usage_field(cur_snapshot.get("thoughtTokens"))
+        if "thoughtTokens" in cur_snapshot
+        else None
+    )
+    delta_thought: int | None = None
+    if cur_thought is not None and prev_thought is not None:
+        raw_thought_delta = cur_thought - prev_thought
+        if raw_thought_delta >= 0:
+            delta_thought = min(raw_thought_delta, delta_out)
+    return delta_out, delta_thought
 
 
 def hop_delta_ratio_tokens(prompt_anchor: Any, prev_snapshot: Any, cur_snapshot: Any) -> int | None:
@@ -410,7 +486,8 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
                                reasoning_tokens: int = 0, *,
                                prompt_source: str = PROMPT_SOURCE_LOCAL_ESTIMATE,
                                cache_read_projection: int | None = None,
-                               cache_source: str = CACHE_SOURCE_RATIO_PROJECTION) -> SimpleNamespace:
+                               cache_source: str = CACHE_SOURCE_RATIO_PROJECTION,
+                               completion_source: str = COMPLETION_SOURCE_LOCAL_ESTIMATE) -> SimpleNamespace:
     """Build the one ``completion.usage`` object shape both engines may return.
 
     Every field is an adapter-local :func:`estimate_tokens` reading over text
@@ -449,6 +526,7 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
         estimated=True,
     )
     usage.prompt_tokens_source = str(prompt_source or PROMPT_SOURCE_LOCAL_ESTIMATE)
+    usage.completion_tokens_source = str(completion_source or COMPLETION_SOURCE_LOCAL_ESTIMATE)
     if reasoning:
         usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
     if cache_read_projection is not None and int(cache_read_projection) > 0:

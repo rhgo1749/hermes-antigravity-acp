@@ -499,3 +499,139 @@ def test_switch_resets_last_hop_ratio_and_watermark(tmp_path):
         ]
     finally:
         conv.close()
+
+
+# ---- issue #292: per-hop outputTokens / thoughtTokens delta on thinking models ------------
+
+
+def test_output_and_thought_hop_deltas_accumulate_and_reset_on_continue(tmp_path):
+    """Unified-CLI 1.6.2 wire shape: cumulative ``outputTokens`` (inclusive of
+    ``thoughtTokens``) arrives before each tool handoff and before ``end_turn``,
+    monotonic within a ``session/prompt``, and restarts at zero on ``continue``.
+    Prompt occupancy (``prompt_tokens``), ``estimated=True``, and cache projection
+    stay untouched; ``completion_tokens`` / ``reasoning_tokens`` report per-hop deltas."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import (
+        CACHE_SOURCE_HOP_DELTA_PROJECTION,
+        COMPLETION_SOURCE_HOP_DELTA,
+        PROMPT_SOURCE_USAGE_UPDATE,
+    )
+
+    t1_s1 = {"inputTokens": 12_042, "cachedReadTokens": 0, "outputTokens": 293, "thoughtTokens": 232}
+    t1_s2 = {"inputTokens": 14_692, "cachedReadTokens": 9_769, "outputTokens": 364, "thoughtTokens": 256}
+    t1_s3 = {"inputTokens": 16_841, "cachedReadTokens": 20_139, "outputTokens": 452, "thoughtTokens": 297}
+    t2_s1 = {"inputTokens": 2_349, "cachedReadTokens": 10_587, "outputTokens": 95, "thoughtTokens": 48}
+    t2_s2 = {"inputTokens": 4_523, "cachedReadTokens": 21_474, "outputTokens": 174, "thoughtTokens": 81}
+    script = [
+        [
+            _hop_step(12_335, t1_s1), {"call": {"name": "fetch", "arguments": {"k": "a"}}},
+            _hop_step(12_490, t1_s2), {"call": {"name": "fetch", "arguments": {"k": "b"}}},
+            _hop_step(12_607, t1_s3), {"text": "turn 1 done"},
+        ],
+        [
+            _hop_step(13_031, t2_s1), {"call": {"name": "fetch", "arguments": {"k": "c"}}},
+            _hop_step(13_140, t2_s2), {"text": "turn 2 done"},
+        ],
+    ]
+    conv, _ = make_conv(tmp_path, script)
+    try:
+        msgs = [SYS, {"role": "user", "content": "q1"}]
+        r1a = conv.run(msgs, TOOLS, "m")
+        u1a = _completion(r1a, "m").usage
+        assert u1a.prompt_tokens == 12_335
+        assert u1a.prompt_tokens_source == PROMPT_SOURCE_USAGE_UPDATE
+        assert u1a.completion_tokens == 293
+        assert u1a.completion_tokens_details.reasoning_tokens == 232
+        assert u1a.completion_tokens_source == COMPLETION_SOURCE_HOP_DELTA
+        assert u1a.total_tokens == 12_335 + 293
+        assert u1a.estimated is True
+
+        msgs += [asst(r1a["tool_calls"]), *tool_rows(r1a["tool_calls"], ["A"])]
+        r1b = conv.run(msgs, TOOLS, "m")
+        u1b = _completion(r1b, "m").usage
+        assert u1b.prompt_tokens == 12_490
+        assert u1b.completion_tokens == 364 - 293
+        assert u1b.completion_tokens_details.reasoning_tokens == 256 - 232
+        assert u1b.completion_tokens_source == COMPLETION_SOURCE_HOP_DELTA
+        assert u1b.cache_tokens_source == CACHE_SOURCE_HOP_DELTA_PROJECTION
+
+        msgs += [asst(r1b["tool_calls"]), *tool_rows(r1b["tool_calls"], ["B"])]
+        r1c = conv.run(msgs, TOOLS, "m")
+        u1c = _completion(r1c, "m").usage
+        assert u1c.completion_tokens == 452 - 364
+        assert u1c.completion_tokens_details.reasoning_tokens == 297 - 256
+        assert u1c.completion_tokens_source == COMPLETION_SOURCE_HOP_DELTA
+
+        # Turn 2 (`continue`): turnUsage restarts at zero (smaller outputTokens 95 < 452)
+        msgs += [{"role": "assistant", "content": r1c["text"]},
+                 {"role": "user", "content": "q2"}]
+        r2a = conv.run(msgs, TOOLS, "m")
+        u2a = _completion(r2a, "m").usage
+        assert u2a.prompt_tokens == 13_031
+        assert u2a.completion_tokens == 95
+        assert u2a.completion_tokens_details.reasoning_tokens == 48
+        assert u2a.completion_tokens_source == COMPLETION_SOURCE_HOP_DELTA
+
+        msgs += [asst(r2a["tool_calls"]), *tool_rows(r2a["tool_calls"], ["C"])]
+        r2b = conv.run(msgs, TOOLS, "m")
+        u2b = _completion(r2b, "m").usage
+        assert u2b.prompt_tokens == 13_140
+        assert u2b.completion_tokens == 174 - 95
+        assert u2b.completion_tokens_details.reasoning_tokens == 81 - 48
+        assert u2b.completion_tokens_source == COMPLETION_SOURCE_HOP_DELTA
+    finally:
+        conv.close()
+
+
+def test_output_delta_falls_back_on_non_monotonic_zero_delta_and_missing(tmp_path):
+    """Same-prompt non-monotonic ``outputTokens`` decrease marks ``_hop_dirty`` and
+    falls back to ``local_estimate``; zero delta (no new snapshot) and frames lacking
+    ``outputTokens`` also fall back fail-closed to ``estimate_tokens(...)``."""
+    from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import (
+        COMPLETION_SOURCE_HOP_DELTA,
+        COMPLETION_SOURCE_LOCAL_ESTIMATE,
+        estimate_tokens,
+    )
+
+    s1 = {"inputTokens": 10_000, "cachedReadTokens": 0, "outputTokens": 200, "thoughtTokens": 150}
+    s_bad = {"inputTokens": 12_000, "cachedReadTokens": 8_000, "outputTokens": 180, "thoughtTokens": 100}
+    s_same = {"inputTokens": 12_000, "cachedReadTokens": 8_000, "outputTokens": 180, "thoughtTokens": 100}
+    s_no_out = {"inputTokens": 13_000, "cachedReadTokens": 10_000}
+    script = [
+        [
+            _hop_step(12_000, s1), {"call": {"name": "fetch", "arguments": {"k": "a"}}},
+            _hop_step(12_500, s_bad), {"call": {"name": "fetch", "arguments": {"k": "b"}}},
+            _hop_step(12_600, s_same), {"call": {"name": "fetch", "arguments": {"k": "c"}}},
+            _hop_step(12_700, s_no_out), {"text": "fallback ok"},
+        ],
+    ]
+    conv, _ = make_conv(tmp_path, script)
+    try:
+        msgs = [SYS, {"role": "user", "content": "q"}]
+        r1 = conv.run(msgs, TOOLS, "m")
+        u1 = _completion(r1, "m").usage
+        assert u1.completion_tokens == 200
+        assert u1.completion_tokens_source == COMPLETION_SOURCE_HOP_DELTA
+
+        # Non-monotonic outputTokens decrease inside the same prompt -> fail closed
+        msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], ["A"])]
+        r2 = conv.run(msgs, TOOLS, "m")
+        u2 = _completion(r2, "m").usage
+        assert u2.completion_tokens_source == COMPLETION_SOURCE_LOCAL_ESTIMATE
+        assert not hasattr(u2, "prompt_tokens_details")
+
+        # Zero delta (repeated snapshot) -> fail closed to local estimate
+        msgs += [asst(r2["tool_calls"]), *tool_rows(r2["tool_calls"], ["B"])]
+        r3 = conv.run(msgs, TOOLS, "m")
+        u3 = _completion(r3, "m").usage
+        assert u3.completion_tokens_source == COMPLETION_SOURCE_LOCAL_ESTIMATE
+
+        # Frame lacking outputTokens -> fail closed to exact text estimate
+        msgs += [asst(r3["tool_calls"]), *tool_rows(r3["tool_calls"], ["C"])]
+        r4 = conv.run(msgs, TOOLS, "m")
+        u4 = _completion(r4, "m").usage
+        assert u4.completion_tokens_source == COMPLETION_SOURCE_LOCAL_ESTIMATE
+        assert u4.completion_tokens == estimate_tokens("fallback ok")
+    finally:
+        conv.close()

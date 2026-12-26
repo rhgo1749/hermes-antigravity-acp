@@ -81,6 +81,10 @@ CONTRACT_NAMES = {
     # marker distinguishing a carried gap fold from a measured projection.
     "hop_delta_measured_ratio",
     "CACHE_SOURCE_HOP_DELTA_CARRY_FORWARD",
+    # Issue #292: per-hop output/thought delta owner and completion provenance markers.
+    "hop_delta_output_tokens",
+    "COMPLETION_SOURCE_LOCAL_ESTIMATE",
+    "COMPLETION_SOURCE_HOP_DELTA",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 
