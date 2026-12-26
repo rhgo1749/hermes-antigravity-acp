@@ -4,6 +4,38 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.12 — 2026-12-26
+
+### Multi-turn cache bucket recovery, per-hop output/thought deltas, and configurable collect window
+
+- **#293 / #294 (reported by @BMnandu):** In the Parked-MCP engine,
+  `_meta.antigravity.turnUsage` restarts from `0` on each new
+  `session/prompt` (user turn) rather than accumulating across the entire
+  native session. `_start_prompt()` now resets `_hop_wm`, `_hop_seg_base`,
+  `_hop_dirty`, and `_last_hop_ratio` while leaving `resume_held`
+  continuations untouched, preventing false non-monotonic resets from
+  dropping projected cache buckets on `continue` turns.
+- **#292 / #295 (reported by @BMnandu):** Verified on unified
+  Antigravity CLI `1.6.2` that `usage_update._meta.antigravity.turnUsage`
+  reports monotonic per-hop `outputTokens` and `thoughtTokens` before
+  tool handoffs and `end_turn`, resetting on new `session/prompt` turns.
+  `parked/usage_contract.py` and `parked/conversation.py` now compute
+  `completion_tokens` (and `reasoning_tokens`) from per-hop deltas under
+  `completion_tokens_source = "hop_delta_output"`, falling back
+  fail-closed to `estimate_tokens(...)` (`"local_estimate"`) when fields
+  are missing, zero-delta, or non-monotonic. Preserves `#102`/`#219`
+  prompt occupancy, `estimated=True`, and cache-projection contracts;
+  `scripts/acp_live_canary.py` exempts only the explicit
+  `hop_delta_output` provenance marker from exact-collision failure.
+- **#292 / #295 / #296:** Added `collect_window_seconds`
+  (`type: float`, clamped `0.0`..`5.0`, overridden by
+  `HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS`) to `plugin.yaml`,
+  `parked/plugin_config.py`, and `parked/conversation.py`, and lowered
+  its default from `0.3` to `0.05` seconds after live CLI `1.6.2`
+  measurements showed strictly sequential `tools/call` dispatch (6/6
+  trials) and `usage_update` arriving `1.55–5.32 ms` ahead of
+  `tools/call` (0/50 inversions), saving `250 ms` per tool-call hop.
+
 ## v0.13.11 — 2026-12-26
 
 ### Unmanaged `PATH` `agy` fallback and opt-in prompt-limit canary probe
