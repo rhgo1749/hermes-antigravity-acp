@@ -4,6 +4,30 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.13 — 2026-12-26
+
+### Vendor orchestrator planner mode-transition frames (`exit_plan_mode` / `enter_plan_mode`)
+
+- **#298 / #299:** Two-phase orchestrator models (for example
+  `gemini-pro-orchestrator-neon`) emit vendor-internal planner
+  mode-transition frames (`exit_plan_mode` and, on re-plan,
+  `enter_plan_mode`) that previously tripped the Parked-MCP `#81`
+  native-tool tripwire, dropping the connection and triggering repeated
+  cold-replay retry loops that burned 5-hour quota. Live wire captures
+  against unified Antigravity CLI (`1.6.2` launcher directory,
+  `agentInfo.version: "1.6.4"`) verified both frames are side-effect-free
+  `tool_call`/`tool_call_update` notifications (`kind: "other"`, no
+  `session/request_permission`, no `_meta`/`locations`/`content`/`rawOutput`,
+  no workspace writes). `parked/permission.py` now adds
+  `_vendor_planner_mode_transition()` alongside `_vendor_planner_update_steps()`
+  (`#209`) inside `PermissionGate._suppresses_tripwire()` only (below the
+  explicit-`_meta` rejection gate), allowing exact `{"plan": str}` for
+  `exit_plan_mode` and `{"reason": str}` for `enter_plan_mode` while
+  failing closed on any surplus/swapped/non-string key, populated
+  `locations`/`content`, `_meta`, or split-brain `rawInput`/`args`.
+  `decide()` remains untouched and keeps rejecting permission requests
+  for both names (`#81` invariant preserved).
+
 ## v0.13.12 — 2026-12-26
 
 ### Multi-turn cache bucket recovery, per-hop output/thought deltas, and configurable collect window
