@@ -17,11 +17,21 @@ import pytest
 from agent.context_compressor import ContextCompressor
 from agent.model_metadata import estimate_request_tokens_rough
 from agent.turn_context import _preflight_request_tokens
-from agent.usage_anchor import anchored_context_tokens, capture_usage_anchor
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 from test_vanilla_hermes_seam import _load_real_plugin
+
+try:
+    from agent.compaction.usage_anchor import (
+        anchored_context_tokens,
+        capture_usage_anchor,
+    )
+except ModuleNotFoundError as _exc:
+    # Hermes releases prior to the agent/compaction refactor expose it at agent.usage_anchor.
+    if _exc.name not in {"agent.compaction", "agent.compaction.usage_anchor"}:
+        raise
+    from agent.usage_anchor import anchored_context_tokens, capture_usage_anchor
 
 
 def _load_client(monkeypatch, tmp_path):

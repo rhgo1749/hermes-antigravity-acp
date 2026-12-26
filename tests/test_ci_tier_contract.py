@@ -142,7 +142,7 @@ def test_cli_clean_room_uses_default_runtime_without_standalone(ci: str) -> None
 
 
 def test_native_runner_labels(ci: str) -> None:
-    assert "runs-on: macos-15" in _job_block(ci, "macos-arm64")
+    assert "runs-on: macos-latest" in _job_block(ci, "macos-arm64")
     assert "runs-on: ubuntu-24.04-arm" in _job_block(ci, "linux-aarch64")
     assert "runs-on: windows-11-arm" in _job_block(ci, "windows-arm64")
     assert "runs-on: windows-2022" in _job_block(ci, "windows-x64")
