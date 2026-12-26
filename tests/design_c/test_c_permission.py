@@ -836,3 +836,84 @@ def test_vendor_planner_update_steps_grace_and_fail_closed():
     bad_str = planner_frame()
     bad_str["args"] = "not-a-dict"
     fires(bad_str, "non-dict args carrier")
+
+
+def planner_mode_frame(name="exit_plan_mode", status="in_progress", cid="m1",
+                       kind_field="other", envelope=None, split_args=None):
+    """A vendor exit_plan_mode / enter_plan_mode frame in the live-measured 1.6.4 shape (#298)."""
+    if envelope is None:
+        envelope = {"plan": "1. Read note.\n2. Update note."} if name == "exit_plan_mode" else {"reason": "Verify mismatch"}
+    return {"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
+            "toolCallId": cid, "name": name, "kind": kind_field, "status": status,
+            "title": f"Run {name}", "rawInput": envelope,
+            "args": split_args if split_args is not None else dict(envelope)}
+
+
+def test_vendor_planner_mode_transition_grace_and_fail_closed():
+    # Live 1.6.4 capture shape: exit_plan_mode and enter_plan_mode toggle mode at any status (#298).
+    foreign, completed = [], []
+    g = gate_with_root("/tmp/canary-child-home", on_foreign_tool_call=foreign.append,
+                       on_our_tool_completed=lambda t, s: completed.append((t, len(s))))
+    for name in ("exit_plan_mode", "enter_plan_mode"):
+        for status in ("in_progress", "completed"):
+            g.observe_update(planner_mode_frame(name=name, status=status))
+        empty_loc = planner_mode_frame(name=name, status="completed")
+        empty_loc["locations"] = []
+        g.observe_update(empty_loc)
+        none_loc = planner_mode_frame(name=name, status="completed")
+        none_loc["locations"] = None
+        g.observe_update(none_loc)
+    assert foreign == [] and completed == []
+
+    # Permission requests for mode transitions must STILL be rejected by decide().
+    for name in ("exit_plan_mode", "enter_plan_mode"):
+        res = g.decide({
+            "toolCall": planner_mode_frame(name=name),
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        })
+        assert res == {"outcome": {"outcome": "selected", "optionId": "deny"}}
+
+    def fires(frame, label):
+        got = []
+        gate(on_foreign_tool_call=got.append).observe_update(frame)
+        assert len(got) == 1, f"{label} must fire the tripwire"
+
+    # Explicit unverified _meta blocks grace at the meta gate before any shape proof (#206 parity).
+    meta_frame = planner_mode_frame()
+    meta_frame["_meta"] = {"is_mcp_tool_call": False}
+    fires(meta_frame, "explicit meta")
+    # Any kind other than "other", and any name other than the two mode toggles, keep firing.
+    fires(planner_mode_frame(kind_field="execute"), "kind=execute")
+    fires(planner_mode_frame(kind_field=""), "empty kind")
+    fires(planner_mode_frame(name="write_file"), "native name with plan shape")
+    fires(planner_mode_frame(name="exit_plan_modez"), "near-miss exit name")
+    fires(planner_mode_frame(name="enter_plan_modez"), "near-miss enter name")
+    bad_name = planner_mode_frame()
+    bad_name["name"] = 123
+    fires(bad_name, "non-str name")
+    # Populated locations / content reject — mode transition frames carry none.
+    loc = planner_mode_frame()
+    loc["locations"] = [{"path": "/tmp/probe.txt"}]
+    fires(loc, "locations carrier")
+    cont = planner_mode_frame(status="completed")
+    cont["content"] = [{"type": "content", "content": {"type": "text", "text": "hello"}}]
+    fires(cont, "content payload")
+    # Envelope shape: wrong/swapped/empty/surplus keys and non-str payload values.
+    fires(planner_mode_frame(name="exit_plan_mode", envelope={"reason": "wrong key"}), "swapped key on exit")
+    fires(planner_mode_frame(name="enter_plan_mode", envelope={"plan": "wrong key"}), "swapped key on enter")
+    fires(planner_mode_frame(envelope={}), "empty envelope")
+    fires(planner_mode_frame(envelope={"plan": "ok", "Path": "/tmp/x"}), "surplus Path key")
+    fires(planner_mode_frame(envelope={"plan": "ok", "Command": "rm -rf /"}), "surplus Command key")
+    fires(planner_mode_frame(name="enter_plan_mode", envelope={"reason": "ok", "Command": "id"}), "surplus Command key on enter")
+    for bad_val in (None, 1, True, ["step"], {"nested": "v"}):
+        fires(planner_mode_frame(envelope={"plan": bad_val}), f"non-str plan ({type(bad_val).__name__})")
+        fires(planner_mode_frame(name="enter_plan_mode", envelope={"reason": bad_val}),
+              f"non-str reason ({type(bad_val).__name__})")
+    # Split-brain carriers: args disagrees with rawInput → envelope None → fire.
+    fires(planner_mode_frame(split_args={"plan": "ok", "Command": "rm -rf /"}), "split-brain args carrier")
+    bad_str = planner_mode_frame()
+    bad_str["args"] = "not-a-dict"
+    fires(bad_str, "non-dict args carrier")
