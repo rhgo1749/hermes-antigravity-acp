@@ -20,7 +20,8 @@ Priority:
    ``process_command``), paired with its ``pinned_args``.
 4. Managed ``antigravity-acp-cli`` (``~/.local/bin``, then ``PATH``).
 5. Managed ``antigravity-acp-official`` (``~/.local/bin``, then ``PATH``).
-6. Bare ``antigravity-acp-cli`` name fallback (the default runtime).
+6. Unmanaged ``agy`` on ``PATH`` → ``(path, ["acp", "--process-per-session"])``.
+7. Bare ``antigravity-acp-cli`` name fallback (the default runtime).
 
 Managed launcher tiers return ``[]`` args: the installer bakes the
 distribution's launch args (``acp --process-per-session`` for the CLI
@@ -30,10 +31,13 @@ launcher body itself, so appending them again would double-apply them.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _ENV_OVERRIDE_VARS = (
     "HERMES_ANTIGRAVITY_ACP_MCP_COMMAND",
@@ -43,6 +47,7 @@ _ENV_OVERRIDE_VARS = (
 # Default-runtime launcher first (issue #211 / #272): a fresh install writes
 # only ``antigravity-acp-cli`` and no ``launch_config.json``.
 _MANAGED_STEMS = ("antigravity-acp-cli", "antigravity-acp-official")
+_PATH_AGY_ARGS = ("acp", "--process-per-session")
 
 
 def configured_command(
@@ -113,5 +118,14 @@ def resolve_launcher(
         found = resolve_which(name)
         if found:
             return found, []
+
+    path_agy = resolve_which("agy")
+    if path_agy:
+        logger.info(
+            "No managed launcher (%s) found; falling back to unmanaged PATH agy binary: %s",
+            " or ".join(_MANAGED_STEMS),
+            path_agy,
+        )
+        return path_agy, list(_PATH_AGY_ARGS)
 
     return _launcher_name(_MANAGED_STEMS[0]), []
