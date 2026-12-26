@@ -322,8 +322,13 @@ def _normalize_schema_types(node: Any) -> Any:
     ``anyOf`` already on the node, BOTH constraints are kept under ``allOf``
     (appended to an existing ``allOf``) regardless of key order.  A sibling
     ``items`` moves into the union's ``{"type": "array"}`` branch, since
-    JSON-Schema applies ``items`` to array instances only.  Input containers
-    are never mutated.
+    JSON-Schema applies ``items`` to array instances only.  Free-form object
+    nodes (``"type": "object"`` with no non-empty ``properties``, no explicit
+    ``additionalProperties``, and no ``patternProperties``/``allOf``/``anyOf``/
+    ``oneOf``) also receive ``"additionalProperties": True`` because
+    ``agy_acp_server`` / unified Antigravity CLI validates empty-``properties``
+    object schemas (as emitted by Hermes' schema sanitizer) as closed (issue
+    #301).  Input containers are never mutated.
     """
     if isinstance(node, dict):
         out: dict[str, Any] = {}
@@ -356,6 +361,13 @@ def _normalize_schema_types(node: Any) -> Any:
                 out["allOf"] = combined
             else:
                 out["anyOf"] = branches
+        if (
+            out.get("type") == "object"
+            and "additionalProperties" not in out
+            and not out.get("properties")
+            and not any(k in out for k in ("patternProperties", "allOf", "anyOf", "oneOf"))
+        ):
+            out["additionalProperties"] = True
         return out
     if isinstance(node, list):
         return [_normalize_schema_types(item) for item in node]
