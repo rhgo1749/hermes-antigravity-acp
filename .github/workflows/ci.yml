@@ -635,7 +635,7 @@ jobs:
     # clean_room_provider_probe.py contract as the Linux clean room, minus
     # the dedicated-UID isolation, which remains NOT EXECUTED here. This
     # lane never authenticates.
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 35
     needs: change-scope
     if: needs.change-scope.outputs.os_lanes == 'true'

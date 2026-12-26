@@ -228,7 +228,7 @@
     {
       "id": "macos-arm64",
       "lane": "macos-arm64",
-      "runner": "macos-15",
+      "runner": "macos-latest",
       "stages": {
         "binary_publisher_pin_sha256": {
           "required": true,
