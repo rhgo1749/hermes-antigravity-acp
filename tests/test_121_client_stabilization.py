@@ -22,6 +22,11 @@ QUOTA_HEAD = (
     "Usage Limit Reached\n\n"
     "You have reached your current quota for this period."
 )
+# Issue #307: observed third-party (server-side model) end_turn quota digest.
+THIRD_PARTY_TEXT = (
+    "\u26a0 Third-party quota reached. Please switch to Gemini models or upgrade"
+    " your subscription to increase your limits. Resets in 121h57m12s."
+)
 
 
 def _load_client(monkeypatch, *, args: list[str], cwd: str, retries: int = 0):
@@ -113,7 +118,16 @@ for line in sys.stdin:
         session_id = f"s-{spawn_index or 1}" if mode == "quota-error" else "s-1"
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": session_id}})
     elif method == "session/prompt":
-        if mode == "digest-quota":
+        if mode == "digest-third-party":
+            # Issue #307: the first spawn hits the third-party quota wall
+            # (end_turn digest); later spawns answer normally. Without a
+            # counter spawn_index stays 0, so a no-retry run sees the wall.
+            if spawn_index <= 1:
+                text_update(THIRD_PARTY_TEXT)
+            else:
+                text_update("recovered")
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif mode == "digest-quota":
             text_update(QUOTA_TEXT)
             emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
         elif mode == "refusal":
@@ -182,6 +196,7 @@ def _fake_server(tmp_path: Path, mode: str, spawn_count: Path | None = None) -> 
     script = tmp_path / "fake_acp.py"
     header = (
         f"QUOTA_TEXT = {QUOTA_HEAD!r}\n"
+        f"THIRD_PARTY_TEXT = {THIRD_PARTY_TEXT!r}\n"
         f"MODE = {mode!r}\n"
         f"COUNTER = {str(spawn_count) if spawn_count is not None else ''!r}\n"
     )
@@ -210,6 +225,35 @@ def test_quota_digest_returned_as_answer_is_suppressed(monkeypatch, tmp_path, no
         )
     # Must be classified as a quota failure (retryable next turn), not an answer.
     assert "resource_exhausted" in str(excinfo.value)
+
+
+def test_third_party_quota_digest_returned_as_answer_is_suppressed(monkeypatch, tmp_path, no_slash_env) -> None:
+    # Issue #307: the third-party digest must classify as a quota failure
+    # (retryable next turn), not an answer.
+    client = _load_client(
+        monkeypatch, args=_fake_server(tmp_path, "digest-third-party"), cwd=str(tmp_path)
+    )
+    with pytest.raises(Exception) as excinfo:
+        client.chat.completions.create(
+            model="antigravity-acp", messages=[{"role": "user", "content": "hi"}],
+            timeout=10,
+        )
+    assert "resource_exhausted" in str(excinfo.value)
+
+
+def test_third_party_quota_digest_replays_once_to_a_healthy_spawn(monkeypatch, tmp_path, no_slash_env) -> None:
+    counter = tmp_path / "spawns"
+    client = _load_client(
+        monkeypatch,
+        args=_fake_server(tmp_path, "digest-third-party", counter),
+        cwd=str(tmp_path), retries=1,
+    )
+    reply = client.chat.completions.create(
+        model="antigravity-acp", messages=[{"role": "user", "content": "hi"}],
+        timeout=10,
+    )
+    assert reply.choices[0].message.content == "recovered"
+    assert counter.read_text(encoding="utf-8").count("spawn") == 2
 
 
 def test_refusal_and_cancelled_stop_reasons_are_not_silent_success(monkeypatch, tmp_path, no_slash_env) -> None:

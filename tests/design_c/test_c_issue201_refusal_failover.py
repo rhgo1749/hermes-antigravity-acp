@@ -33,6 +33,10 @@ UNIFIED_QUOTA_TEXT = (
     "\u26a0 Individual quota reached. Please upgrade your subscription"
     " to increase your limits. Resets in 44m55s."
 )
+THIRD_PARTY_QUOTA_TEXT = (
+    "\u26a0 Third-party quota reached. Please switch to Gemini models or upgrade"
+    " your subscription to increase your limits. Resets in 121h57m12s."
+)
 
 
 def _make_tracked_conv(tmp_path: Path, script: list, **kw):
@@ -186,6 +190,48 @@ def test_end_turn_unified_quota_after_tools_keeps_stop(tmp_path):
 def test_end_turn_mentioning_unified_quota_mid_text_is_a_normal_answer(tmp_path):
     conv, _, _ = _make_tracked_conv(tmp_path, [
         [{"text": f"The error message was: {UNIFIED_QUOTA_TEXT} My answer stands."}],
+    ], max_failovers=0)
+    try:
+        r = conv.run([SYS, U1], TOOLS, "m")
+        assert r["finish_reason"] == "stop"
+        assert "My answer stands." in r["text"]
+    finally:
+        conv.close()
+
+
+def test_end_turn_third_party_quota_digest_fails_over_to_a_healthy_lane(tmp_path):
+    """Issue #307: server-side (third-party) model quota digest, end_turn."""
+    conv, log, conns = _make_tracked_conv(tmp_path, [
+        [{"text": THIRD_PARTY_QUOTA_TEXT}],                   # default end_turn result
+        [{"text": "healthy lane ok"}],                        # failover retry on a fresh session
+    ], max_failovers=1)
+    try:
+        r = conv.run([SYS, U1], TOOLS, "m")
+        assert r["text"] == "healthy lane ok"
+        assert len(_prompts(log)) == 2
+        assert len(conns) >= 2
+    finally:
+        conv.close()
+
+
+def test_end_turn_third_party_quota_digest_without_failover_budget_surfaces_rate_limited(tmp_path):
+    """Issue #307: max_failovers=0 surfaces RateLimited for host fallback."""
+    import pytest
+    from antigravity_acp_mcp.conversation import RateLimited
+    conv, log, _ = _make_tracked_conv(tmp_path, [
+        [{"text": THIRD_PARTY_QUOTA_TEXT}],                   # default end_turn result
+    ], max_failovers=0)
+    try:
+        with pytest.raises(RateLimited, match="end_turn"):
+            conv.run([SYS, U1], TOOLS, "m")
+        assert len(_prompts(log)) == 1
+    finally:
+        conv.close()
+
+
+def test_end_turn_mentioning_third_party_quota_mid_text_is_a_normal_answer(tmp_path):
+    conv, _, _ = _make_tracked_conv(tmp_path, [
+        [{"text": f"The error message was: {THIRD_PARTY_QUOTA_TEXT} My answer stands."}],
     ], max_failovers=0)
     try:
         r = conv.run([SYS, U1], TOOLS, "m")

@@ -127,6 +127,44 @@ def test_unified_variants_never_false_positive():
         assert VQ.vendor_turn_digest(text) is None, text[:40]
 
 
+# ---- issue #307: third-party (server-side model) quota digest variants ----
+
+THIRD_PARTY_WIRED = (
+    "\u26a0 Third-party quota reached. Please switch to Gemini models or upgrade"
+    " your subscription to increase your limits. Resets in 121h57m12s."
+)
+THIRD_PARTY_VS16_WIRED = (
+    "\u26a0\ufe0f Third-party quota reached. Please switch to Gemini models or upgrade"
+    " your subscription to increase your limits. Resets in 3h 4m."
+)
+THIRD_PARTY_BARE_HEAD = "Third-party quota reached."
+
+
+def test_third_party_quota_variants_classify_quota():
+    for text in (
+        THIRD_PARTY_WIRED,
+        THIRD_PARTY_VS16_WIRED,
+        THIRD_PARTY_BARE_HEAD,
+        "   \n" + THIRD_PARTY_WIRED + "\n",
+        THIRD_PARTY_WIRED.replace("Resets", "resets"),  # tail casing is irrelevant past the anchor
+    ):
+        assert VQ.vendor_turn_digest(text) == "quota", text[:40]
+
+
+def test_third_party_variants_never_false_positive():
+    misses = [
+        "Note:\n\n" + THIRD_PARTY_WIRED,                          # mid-text mention
+        "```text\n" + THIRD_PARTY_VS16_WIRED + "\n```",           # code block
+        "\u26a0\ufe0f Third-Party Quota Reached.",                 # case drift on the anchor
+        "third-party quota reached.",                             # lowercase head
+        "Third-party quotas reached.",                            # plural near-miss
+        "Third-party quota reached",                              # missing anchor period
+        "\u26a0 Third-party quota reached .",                     # space before the period
+    ]
+    for text in misses:
+        assert VQ.vendor_turn_digest(text) is None, text[:40]
+
+
 def test_historical_signature_seam_stays_byte_exact():
     # Import/monkeypatch seams (replay aliases, client re-exports) bind the legacy wall.
     assert VQ.VENDOR_QUOTA_SIGNATURE == (

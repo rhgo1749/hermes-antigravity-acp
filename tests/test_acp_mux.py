@@ -67,6 +67,39 @@ def _write_session_bundle(home: Path, session_id: str, mtime: float) -> list[Pat
     return paths
 
 
+def _load_antigravity_mux_entrypoint():
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    spec = importlib.util.spec_from_file_location(
+        "antigravity_acp_mux_entrypoint", ROOT / "scripts" / "antigravity-acp-mux.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_antigravity_mux_classifies_third_party_quota_digest():
+    """Issue #307: the mux entrypoint mirrors the plugin digest heads."""
+    entry = _load_antigravity_mux_entrypoint()
+    for text in (
+        "\u26a0 Third-party quota reached. Please switch to Gemini models or upgrade"
+        " your subscription to increase your limits. Resets in 121h57m12s.",
+        "\u26a0\ufe0f Third-party quota reached. Resets in 3h.",
+        "Third-party quota reached.",
+    ):
+        classified = entry._classify_inband_turn_head(text)
+        assert classified is not None and classified[0] == "quota", text[:40]
+    # Partial heads can still extend into a digest (buffering must hold).
+    assert entry._could_extend_into_digest("\u26a0 Third-party quota rea")
+    # Strict anchoring: mid-text mentions and near-misses stay ordinary.
+    assert entry._classify_inband_turn_head(
+        "Note: \u26a0 Third-party quota reached. Resets in 3h.") is None
+    assert entry._classify_inband_turn_head("Third-party quota reached") is None
+    assert entry._classify_inband_turn_head("\u26a0\ufe0f Third-Party Quota Reached.") is None
+
+
 def test_no_registry_falls_back_to_default_home(env):
     home, label, reason = acp_mux._pick_account(now=100.0)
     assert reason == "no-registry"

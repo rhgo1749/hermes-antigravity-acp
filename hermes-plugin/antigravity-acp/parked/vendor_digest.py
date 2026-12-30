@@ -38,6 +38,11 @@ UNIFIED_CLI_QUOTA_SIGNATURES = (
     "\u26a0 Individual quota reached.",
     "\u26a0\ufe0f Individual quota reached.",
     "Individual quota reached.",
+    # Issue #307: third-party (server-side model) quota wall, same strict
+    # prefix anchor; observed on claude-opus-5-5 with a "Resets in ..." tail.
+    "\u26a0 Third-party quota reached.",
+    "\u26a0\ufe0f Third-party quota reached.",
+    "Third-party quota reached.",
 )
 VENDOR_CONNECTION_PREFIX = (
     "Agent connection was lost and could not be re-established:"
