@@ -4,6 +4,15 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.15 — 2026-12-30
+
+- **#307 / #308:** Third-party (server-side model) quota digests
+  (`⚠ Third-party quota reached.`, `⚠︎ Third-party quota reached.`, and
+  the bare `Third-party quota reached.`) are now classified as quota
+  exhaustion in `parked/vendor_digest.py` and `scripts/antigravity-acp-mux.py`,
+  so Parked surfaces `RateLimited`/fails over, Replay recovers on retry,
+  and mux lanes fail over instead of returning the digest as a normal answer.
+
 ## v0.13.14 — 2026-12-30
 
 - **#301 / #302:** `_normalize_schema_types()` now emits
