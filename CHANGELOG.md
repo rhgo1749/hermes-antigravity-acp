@@ -4,6 +4,22 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.14 — 2026-12-30
+
+- **#301 / #302:** `_normalize_schema_types()` now emits
+  `"additionalProperties": true` for free-form `object` schemas, so
+  `agy_acp_server` tool-argument validation no longer rejects them.
+- **#304 / #305:** Multimodal tool results (`vision_analyze`,
+  `browser_exec`, and similar) or attached `steer_messages` carrying inline
+  images now promote `resume_held` to `"replay"`, bypassing `agy 1.6.4` MCP
+  image offloading; `render_replay` `role == "tool"` trimming uses
+  `_trim_content_with_images` so oversized multimodal tool results keep
+  their images; `discover_models()` declares per-model
+  `supports_vision: true` for vision-capable models the server actually
+  offers, including collapsed base ids.
+- **#303:** CI `macOS arm64` lane moved to `macos-latest` and upstream
+  `agent.compaction.usage_anchor` compatibility was followed.
+
 ## v0.13.13 — 2026-12-26
 
 ### Vendor orchestrator planner mode-transition frames (`exit_plan_mode` / `enter_plan_mode`)
