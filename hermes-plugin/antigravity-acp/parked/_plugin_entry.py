@@ -264,6 +264,7 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         With ``collapse_effort_models`` on, effort sibling ids are listed as one base-id row.
         """
         rows = self._server_model_rows()
+        out_rows = _collapse_effort_rows(rows) if (rows and _plugin_config.collapse_effort_models()) else rows
         if rows:
             # Issue #304: declare supports_vision for the vision-capable
             # families among the ids the server actually offered, via the
@@ -272,13 +273,15 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             # (operator/user overrides) are never clobbered.
             caps = getattr(self, "model_capabilities", None)
             if isinstance(caps, dict):
-                for row in rows:
-                    mid = str(row.get("id") or "").strip()
-                    if mid and _is_vision_capable_model_id(mid):
-                        caps.setdefault(mid, {"supports_vision": True})
-        if rows and _plugin_config.collapse_effort_models():
-            return _collapse_effort_rows(rows)
-        return rows
+                # Register BOTH the raw sibling ids and the collapsed base
+                # ids: with collapse on, Hermes resolves the base id, so a
+                # sibling-only declaration misses the picker-visible model.
+                for source in (rows, out_rows or ()):
+                    for row in source:
+                        mid = str(row.get("id") or "").strip()
+                        if mid and _is_vision_capable_model_id(mid):
+                            caps.setdefault(mid, {"supports_vision": True})
+        return out_rows
 
     def _server_model_rows(self) -> list[dict[str, Any]] | None:
         try:

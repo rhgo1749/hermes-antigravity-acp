@@ -76,6 +76,28 @@ def test_discovery_failure_declares_nothing(monkeypatch):
     assert profile.model_capabilities == {}
 
 
+def test_discovery_declares_vision_for_collapsed_base_id(monkeypatch):
+    # With collapse on, effort siblings collapse to one base-id row; the
+    # base id Hermes actually resolves must be declared too, not only the
+    # raw sibling ids. Synthetic ids mirror the real shape
+    # (base-low/base-high -> base) without using a real vendor model id.
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS", "1")
+    entry = _load_entry(monkeypatch)
+    profile = _profile(entry, monkeypatch)
+    monkeypatch.setattr(profile, "_server_model_rows", lambda: [
+        {"id": "gemini-fake-low"},
+        {"id": "gemini-fake-high"},
+        {"id": "fake-model-a"},
+    ])
+    rows = profile.discover_models()
+    assert [r["id"] for r in rows] == ["gemini-fake", "fake-model-a"]
+    assert profile.model_capabilities == {
+        "gemini-fake-low": {"supports_vision": True},
+        "gemini-fake-high": {"supports_vision": True},
+        "gemini-fake": {"supports_vision": True},
+    }
+
+
 def test_discovery_preserves_existing_capability_patch(monkeypatch):
     entry = _load_entry(monkeypatch)
     profile = _profile(entry, monkeypatch)
