@@ -104,6 +104,56 @@ def test_conversation_begin_steer_appends_to_last_parked_call(
     class FakeSession:
         effective_model = "fake-model-a"
 
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    conv = Conversation("k-test", lambda k, c: None, cwd=str(tmp_path))  # type: ignore[arg-type]
+    try:
+        base = [SYS_MAIN, U1]
+        conv.session = FakeSession()  # type: ignore[assignment]
+        conv.tools_fp = '[{"name":"terminal"}]'
+        conv.view = view_after(base, handed_out=("c1", "c2"), live=True)
+        conv.handed = [FakeCall("c1"), FakeCall("c2")]  # type: ignore[list-item]
+        msgs = [*base, _asst_calls("c1", "c2"), _tool("c1", "out1"), _tool("c2", "out2"),
+                _steer("Also check sibling service")]
+        with caplog.at_level(logging.INFO):
+            started = conv.begin(msgs, TOOLS, "fake-model-a")
+        assert started["need_open"] is False  # text-only steer stays on resume_held
+        assert conv.handed == []
+        assert len(answered) == 2
+        assert answered[0] == ("c1", "out1", [])
+        assert answered[1][0] == "c2"
+        assert "out2" in answered[1][1] and "Also check sibling service" in answered[1][1]
+        assert any("absorbing 1 out-of-band /steer message" in rec.message for rec in caplog.records)
+    finally:
+        conv.session = None
+        conv.close()
+
+
+def test_conversation_begin_image_steer_promotes_to_replay(tmp_path: Path) -> None:
+    """Issue #304: a /steer carrying inline images must promote resume_held to
+    replay so the pixels ride ACP session/prompt instead of the MCP answer."""
+    answered: list[tuple[str, str, list[tuple[str, str]]]] = []
+
+    class FakeCall:
+        def __init__(self, cid: str) -> None:
+            self.id = cid
+
+        def answer(self, text: str, images: list[tuple[str, str]] | None = None, is_error: bool = False) -> None:
+            answered.append((self.id, text, list(images or ())))
+
+    class FakeSession:
+        effective_model = "fake-model-a"
+
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
     conv = Conversation("k-test", lambda k, c: None, cwd=str(tmp_path))  # type: ignore[arg-type]
     try:
         base = [SYS_MAIN, U1]
@@ -123,17 +173,9 @@ def test_conversation_begin_steer_appends_to_last_parked_call(
             ],
         }
         msgs = [*base, _asst_calls("c1", "c2"), _tool("c1", "out1"), _tool("c2", "out2"), steer_with_img]
-        with caplog.at_level(logging.INFO):
-            started = conv.begin(msgs, TOOLS, "fake-model-a")
-        assert started["need_open"] is False
-        assert conv.handed == []
-        assert len(answered) == 2
-        assert answered[0] == ("c1", "out1", [])
-        assert answered[1][0] == "c2"
-        assert "out2" in answered[1][1]
-        assert "Look at this" in answered[1][1]
-        assert answered[1][2] == [("image/png", b64_png)]
-        assert any("absorbing 1 out-of-band /steer message" in rec.message for rec in caplog.records)
+        started = conv.begin(msgs, TOOLS, "fake-model-a")
+        assert started["need_open"] is True  # promoted: fresh session replays the image natively
+        assert conv.handed == [] and answered == []  # no MCP answer on the retired session
     finally:
         conv.session = None
         conv.close()

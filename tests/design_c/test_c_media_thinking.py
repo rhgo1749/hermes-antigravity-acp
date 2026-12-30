@@ -69,7 +69,10 @@ def test_image_change_is_a_prefix_mismatch_reported_without_content():
 
 
 def test_images_reach_agy_in_the_prompt_and_in_tool_results(tmp_path):
-    conv, log = make_conv(tmp_path, [[{"call": {"name": "fetch", "arguments": {"k": "shot"}}}, {"text": "done"}]])
+    # Issue #304: a tool-result image promotes resume_held to a replay, so
+    # the image reaches agy as a native prompt block instead of an MCP answer.
+    conv, log = make_conv(tmp_path, [[{"call": {"name": "fetch", "arguments": {"k": "shot"}}}],
+                                     [{"text": "done"}]])
     try:
         msgs = [SYS, user_with(img(PNG_A))]
         r1 = conv.run(msgs, TOOLS, "m")
@@ -78,9 +81,10 @@ def test_images_reach_agy_in_the_prompt_and_in_tool_results(tmp_path):
                   "content": [{"type": "text", "text": "screenshot"}, img(PNG_B, "image/webp")]}]
         assert conv.run(msgs, TOOLS, "m")["text"] == "done"
         ev = events(log)
-        assert [e["images"] for e in ev if e["ev"] == "prompt"] == [["image/png"]]
-        (answer,) = [e for e in ev if e["ev"] == "answer"]
-        assert answer["text"] == "screenshot\n[image]" and answer["images"] == ["image/webp"]
+        prompts = [e for e in ev if e["ev"] == "prompt"]
+        assert len(prompts) == 2 and prompts[1]["sid"] != prompts[0]["sid"]
+        assert [e["images"] for e in prompts] == [["image/png"], ["image/png", "image/webp"]]
+        assert all("error" in e for e in ev if e["ev"] == "answer")
     finally:
         conv.close()
 
@@ -610,6 +614,28 @@ def test_replay_budget_shrinks_historical_tool_outputs_before_dropping_turns():
     assert "HEAD-" in full_text and "-TAIL" in full_text
     assert "truncated" in full_text and "earlier historical messages omitted" not in full_text
     assert "<ACTIVE_REQUEST>\nsecond question\n</ACTIVE_REQUEST>" in full_text
+
+
+def test_replay_trimmed_tool_output_keeps_its_image():
+    # Issue #304: the role == "tool" trim branch dropped image registrations
+    # (it trimmed _text() instead of _trim_content_with_images), so a long
+    # multimodal tool result lost its pixels on replay.
+    msgs = [
+        SYS,
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "fetch", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": [
+            {"type": "text", "text": "HEAD-" + ("Z" * 20_000) + "-TAIL"}, img(PNG_B)]},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second question"},
+    ]
+    blocks = render_replay(msgs, max_bytes=12_000)
+    full_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert len(full_text.encode("utf-8")) <= 12_000
+    assert "HEAD-" in full_text and "-TAIL" in full_text and "truncated" in full_text
+    assert image_blocks(blocks) == [("image/png", PNG_B)]
+    assert "[image #1]" in full_text
 
 
 def test_replay_budget_handles_oversized_system_and_cjk_safely():

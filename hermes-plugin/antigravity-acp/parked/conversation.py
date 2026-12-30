@@ -838,7 +838,7 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             raw_imgs = images(raw_content) if isinstance(raw_content, list) else []
             raw_auds = audios(raw_content) if isinstance(raw_content, list) else []
             if eff_cap is not None and _utf8_bytes(_text(raw_content)) + (len(raw_imgs) + len(raw_auds)) * 24 > eff_cap:
-                body_text = _trim_utf8_middle(_text(raw_content), eff_cap, "tool output")
+                body_text = _trim_content_with_images(raw_content, img_sink, eff_cap, "tool output")
             else:
                 body_text = img_sink.text(raw_content)
             return header + body_text + footer
@@ -1850,6 +1850,17 @@ class Conversation:
                 # the live generation so sequential calls keep warm-slot reuse
                 # and tool-result continuations (resume_held) stay on the owner.
                 decision.kind, why = "guest", "concurrent auxiliary call"
+            if decision.kind == "resume_held" and (
+                any(images(result) for result in decision.tool_results.values())
+                or any(images(m.get("content")) for m in decision.steer_messages or ())
+            ):
+                # Issue #304: agy 1.6.4 offloads MCP ImageContent above ~10 KB to
+                # disk, so a held answer carrying inline images would reach the
+                # model as a text placeholder. Replay instead: the image rides
+                # ACP session/prompt as a native block. Text-only turns keep
+                # the fast resume_held path. _retire() clears self.handed on
+                # the replay branch below.
+                decision.kind, why = "replay", "tool-result image replay"
             if decision.kind == "replay" and self.view.consumed and not why:
                 why = ("session retired (" + self.retire_reason + ")" if self.view.retired
                        else "history prefix drifted; replay required" if self.view.prefix_drifted

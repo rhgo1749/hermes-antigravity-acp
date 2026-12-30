@@ -958,69 +958,51 @@ def test_degenerate_nudge_clears_completed_cache_before_reissue(tmp_path):
         conv.close()
 
 
-def test_resume_held_tool_result_images_are_priced_exactly_once(tmp_path):
-    """Round-2 review P1 (round-3 P3 hardening): resume_held answers handed
-    calls directly (no ``_start_prompt`` on that branch), so tool-result
-    images must be priced at that point — and priced EXACTLY ONCE.  Two-run
-    differencing (identical scenario with / without the image part) isolates
-    the image cost from the round's prompt text, so a double charge cannot
-    hide behind a ``>=``."""
-    from antigravity_acp_mcp.conversation import tool_answer
-    from antigravity_acp_mcp.usage_contract import estimate_tokens, image_estimate_tokens
-
-    image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
-
-    def run_round(dir_name: str, with_image: bool) -> int:
-        base = tmp_path / dir_name
-        base.mkdir()
-        conv, _log = _make_m3_conv(base, [[
-            {"call": {"name": "fetch", "arguments": {"k": "r1"}}, "retry_on_error": False},
-            {"call": {"name": "fetch", "arguments": {"k": "r2"}}, "retry_on_error": True},
-            {"call": {"name": "fetch", "arguments": {"k": "r1"}}},
-            {"echo_last": True},
-        ]])
-        try:
-            msgs = [SYS, U1]
-            r1 = conv.run(msgs, TOOLS, "m")
-            assert [c.arguments for c in r1["tool_calls"]] == [{"k": "r1"}]
-            _inject_drop_on_sends(conv.server, {1, 2})
-            content: object = "frame"
-            if with_image:
-                content = [
-                    {"type": "text", "text": "frame"},
-                    {"type": "image_url", "image_url": {"url": image_url}},
-                ]
-            tool_row = {
-                "role": "tool",
-                "tool_call_id": r1["tool_calls"][0].id,
-                "content": content,
-            }
-            before = conv._sent_est
-            msgs += [asst(r1["tool_calls"]), tool_row]
-            conv.run(msgs, TOOLS, "m")
-            return conv._sent_est - before
-        finally:
-            conv.close()
-
-    with_image = run_round("with_image", True)
-    text_only = run_round("text_only", False)
-    # The image part also contributes its [image] placeholder text (charged
-    # via the answer text); the IMAGE cost itself must appear EXACTLY ONCE.
-    img_text, img_parts = tool_answer([
-        {"type": "text", "text": "frame"},
-        {"type": "image_url", "image_url": {"url": image_url}},
+def test_image_tool_result_promotes_resume_held_to_replay(tmp_path):
+    """Issue #304: agy 1.6.4 offloads MCP ImageContent > ~10 KB to disk, so a
+    resume_held answer carrying inline images must promote to a fresh-session
+    replay whose ACP session/prompt carries native image blocks."""
+    conv, log = make_conv(tmp_path, [
+        [{"call": {"name": "fetch", "arguments": {"k": "shot"}}}],
+        [{"text": "seen it"}],
     ])
-    txt_text, _ = tool_answer("frame")
-    expected = (
-        estimate_tokens(img_text)
-        + image_estimate_tokens(len(img_parts))
-        - estimate_tokens(txt_text)
-    )
-    assert with_image - text_only == expected, (
-        "resume_held must price a handed tool-result image exactly once: "
-        f"with_image delta={with_image}, text-only delta={text_only}, "
-        f"expected diff={expected}"
-    )
+    try:
+        msgs = [SYS, U1]
+        r1 = conv.run(msgs, TOOLS, "m")
+        assert [c.arguments for c in r1["tool_calls"]] == [{"k": "shot"}]
+        msgs += [asst(r1["tool_calls"]), {
+            "role": "tool", "tool_call_id": r1["tool_calls"][0].id,
+            "content": [{"type": "text", "text": "screenshot"},
+                        {"type": "image_url",
+                         "image_url": {"url": "data:image/png;base64,QUFBQQ=="}}],
+        }]
+        assert conv.run(msgs, TOOLS, "m")["text"] == "seen it"
+        ev = events(log)
+        prompts = [e for e in ev if e["ev"] == "prompt"]
+        assert len(prompts) == 2 and prompts[1]["sid"] != prompts[0]["sid"]  # replay, not resume_held
+        assert prompts[1]["images"] == ["image/png"]  # pixels ride the native prompt block
+        # The held call is dropped with the retired session (never answered
+        # via MCP); the image arrives only through the replay prompt.
+        assert all("error" in e for e in ev if e["ev"] == "answer")
+    finally:
+        conv.close()
+
+
+def test_text_only_tool_result_stays_on_resume_held(tmp_path):
+    """Issue #304: text-only tool turns keep the fast resume_held path."""
+    conv, log = make_conv(tmp_path, [
+        [{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "done"}],
+    ])
+    try:
+        msgs = [SYS, U1]
+        r1 = conv.run(msgs, TOOLS, "m")
+        msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], ["A"])]
+        assert conv.run(msgs, TOOLS, "m")["text"] == "done"
+        ev = events(log)
+        assert [e["n"] for e in ev if e["ev"] == "prompt"] == [0]
+        assert [e["text"] for e in ev if e["ev"] == "answer"] == ["A"]
+    finally:
+        conv.close()
 
 
 def test_resume_held_clears_prior_round_cache_while_preserving_handed_round(tmp_path):
