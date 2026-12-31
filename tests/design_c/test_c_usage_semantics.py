@@ -60,6 +60,50 @@ def test_image_estimate_prices_blocks_at_core_image_cost(monkeypatch):
     assert uc.image_estimate_tokens(2) == 1554
 
 
+def test_image_estimate_prefers_compaction_cost_module(monkeypatch):
+    """Current main moved the cost table to ``agent.compaction``; when both
+    paths exist the compaction module wins over the legacy shim path."""
+    import sys as _sys
+    import types as _types
+
+    from antigravity_acp_mcp import usage_contract as uc
+
+    if "agent" not in _sys.modules:
+        agent_pkg = _types.ModuleType("agent")
+        agent_pkg.__path__ = []  # type: ignore[attr-defined]
+        monkeypatch.setitem(_sys.modules, "agent", agent_pkg)
+    compaction_pkg = _types.ModuleType("agent.compaction")
+    compaction_pkg.__path__ = []  # type: ignore[attr-defined]
+    monkeypatch.setitem(_sys.modules, "agent.compaction", compaction_pkg)
+    new_stub = _types.ModuleType("agent.compaction.image_token_cost")
+    new_stub.current_image_token_cost = lambda: 999  # type: ignore[attr-defined]
+    monkeypatch.setitem(_sys.modules, "agent.compaction.image_token_cost", new_stub)
+    legacy_stub = _types.ModuleType("agent.image_token_cost")
+    legacy_stub.current_image_token_cost = lambda: 777  # type: ignore[attr-defined]
+    monkeypatch.setitem(_sys.modules, "agent.image_token_cost", legacy_stub)
+    assert uc.image_estimate_tokens(2) == 1998
+
+
+def test_image_estimate_falls_back_when_compaction_module_absent(monkeypatch):
+    """Cores below the compaction move (incl. the v0.21.6 floor) ship only
+    ``agent.image_token_cost``; the lookup must fall back to it."""
+    import sys as _sys
+    import types as _types
+
+    from antigravity_acp_mcp import usage_contract as uc
+
+    if "agent" not in _sys.modules:
+        agent_pkg = _types.ModuleType("agent")
+        agent_pkg.__path__ = []  # type: ignore[attr-defined]
+        monkeypatch.setitem(_sys.modules, "agent", agent_pkg)
+    monkeypatch.delitem(_sys.modules, "agent.compaction", raising=False)
+    monkeypatch.delitem(_sys.modules, "agent.compaction.image_token_cost", raising=False)
+    stub = _types.ModuleType("agent.image_token_cost")
+    stub.current_image_token_cost = lambda: 555  # type: ignore[attr-defined]
+    monkeypatch.setitem(_sys.modules, "agent.image_token_cost", stub)
+    assert uc.image_estimate_tokens(2) == 1110
+
+
 def test_image_blocks_are_priced_into_the_sent_estimate(tmp_path):
     """Core treats a valid prompt_tokens anchor as authoritative and skips its
     own image-aware rough estimate — so image blocks must be priced at Core's

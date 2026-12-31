@@ -539,7 +539,8 @@ def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
 
 
 # Hermes Core's flat per-image price for rough estimates when nothing has been
-# learned for the model@host (agent/image_token_cost.DEFAULT_IMAGE_TOKEN_COST).
+# learned for the model@host (`agent.compaction.image_token_cost` on current
+# main, `agent.image_token_cost` on cores below the compaction move).
 _DEFAULT_IMAGE_TOKEN_COST = 1500
 
 
@@ -557,7 +558,10 @@ def image_estimate_tokens(count: int) -> int:
     if count <= 0:
         return 0
     try:
-        from agent.image_token_cost import current_image_token_cost
+        try:
+            from agent.compaction.image_token_cost import current_image_token_cost
+        except ImportError:  # cores below the compaction move (incl. v0.21.6 floor)
+            from agent.image_token_cost import current_image_token_cost
 
         cost = int(current_image_token_cost())
     except Exception:  # noqa: BLE001 - standalone/test contexts have no Core

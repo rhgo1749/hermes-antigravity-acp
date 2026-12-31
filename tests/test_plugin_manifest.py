@@ -211,7 +211,9 @@ def test_no_secret_environment_reads_outside_declared_surface() -> None:
 # plus the two newly reported Hermes-owned names (one root package, one root
 # module) at main@5601d5b8 on 2026-12-17,
 # plus the one newly reported root package (`hermes_sdk`) at main@1e24bd8c on
-# 2026-12-25.
+# 2026-12-25,
+# plus the one newly reported root module (`home_retirement`) at
+# main@63f1117c on 2026-12-31.
 # The credential-free lane has no Core checkout, so the sync check lives in
 # tests/test_upstream_hermes_runtime_contracts.py: in both upstream CI lanes
 # the installed Core's own namespaces must stay inside this snapshot. A new
@@ -244,6 +246,7 @@ HERMES_TOP_LEVEL_SNAPSHOT = frozenset({
     "hermes_state_tool_retries", "hermes_state_usage", "hermes_state_user_copy", "hermes_state_wal",
     "hermes_state_worker_compression", "hermes_state_worker_context", "hermes_state_worker_lifecycle", "hermes_state_write",
     "hermes_time",
+    "home_retirement",
     "hermes_yaml", "mcp_serve", "mini_swe_runner", "model_tools",
     # v0.23.3 storage/session reorganisation additions, stamped at the
     # 2026-11-21 baseline promotion.  Each was reviewed by its module
