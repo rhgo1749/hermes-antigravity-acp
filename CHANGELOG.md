@@ -4,6 +4,24 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.16 — 2026-12-31
+
+- **#310:** `disk_resume` checkpoints now preserve a deterministic
+  `mcp_server_name` (`hermes-<8hex>`), preventing MCP tool-prefix mismatch
+  against the prior trajectory and orphan schema-cache accumulation on
+  resume; tampered checkpoints fail closed and guest random names are
+  preserved.
+- **#312 / #313:** Added opt-in `detach_long_calls` (default `false`;
+  `HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS=1`). For tool calls over
+  170s, only the native prompt is cancelled instead of retiring the whole
+  warm session, and a subsequent `session/prompt` delivers text and native
+  image results; if cancellation does not settle or the connection drops,
+  it falls back fail-closed to retire + cold replay.
+- **#314:** Upstream `NousResearch/hermes-agent` `main` compatibility sync:
+  `home_retirement` snapshot, priority import of
+  `agent.compaction.image_token_cost` with legacy-path fallback, and seam
+  test false-positive updates.
+
 ## v0.13.15 — 2026-12-30
 
 - **#307 / #308:** Third-party (server-side model) quota digests
