@@ -400,5 +400,3 @@ def test_core_provenance_oracle_rejects_substituted_core_modules(monkeypatch) ->
         monkeypatch.setitem(sys.modules, symbol, substitute)
         with pytest.raises(AssertionError, match="hand-built"):
             _assert_genuine_core_provenance(symbol, None)
-
-
