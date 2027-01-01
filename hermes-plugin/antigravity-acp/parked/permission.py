@@ -386,6 +386,7 @@ class PermissionGate:
         self._our_sig_keys: dict[str, tuple[bytes, ...]] = {}  # toolCallId -> candidate sig_keys
         self._completed_ours: set[str] = set()  # toolCallIds already reported completed
         self._titles: dict[str, str] = {}  # foreign toolCallId -> title (for the log line only)
+        self._bridge_frames: set[str] = set()  # declared bridge callIds whose routine frames log at DEBUG
 
     def _store_sig_keys_locked(self, call_id: str, sig_keys: tuple[bytes, ...]) -> None:
         if call_id in self._completed_ours or not sig_keys:
@@ -527,9 +528,37 @@ class PermissionGate:
         if completed_tool and self._on_our_completed:
             self._on_our_completed(completed_tool, completed_sigs)
         if foreign:
-            log.warning("acp-mcp: native tool_call %s status=%s title=%s", kind, status or "-", log_title)
+            # Routine pre-permission lifecycle frames of our own declared bridge calls
+            # (and tripwire-exempt vendor bookkeeping frames) log at DEBUG so WARNING
+            # stays a real signal for actual native tool activity or failures.
+            # The #81 tripwire and decide() behavior are completely unchanged.
+            suppressed = self._suppresses_tripwire(update)
+            raw_meta = update.get("_meta")
+            declared_pending = (
+                status == "pending"
+                and (raw_meta is None or raw_meta == {})
+                and bool(self.server_name)
+                and bool(self.tool_names)
+                and log_title.startswith(f"Run mcp_{self.server_name}_")
+                and log_title[len(f"Run mcp_{self.server_name}_") :] in self.tool_names
+            )
+            with self._lock:
+                if (suppressed or declared_pending) and call_id:
+                    self._bridge_frames.add(call_id)
+                routine = (
+                    suppressed
+                    or declared_pending
+                    or (call_id in self._bridge_frames and status in ("", "pending"))
+                )
+            log.log(
+                logging.DEBUG if routine and status != "failed" else logging.WARNING,
+                "acp-mcp: native tool_call %s status=%s title=%s",
+                kind,
+                status or "-",
+                log_title,
+            )
             if status in ("in_progress", "completed") and self._on_foreign:
-                if not self._suppresses_tripwire(update):
+                if not suppressed:
                     self._on_foreign(update)
 
     def _suppresses_tripwire(self, update: dict[str, Any]) -> bool:

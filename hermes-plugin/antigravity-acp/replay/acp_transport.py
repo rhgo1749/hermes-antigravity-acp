@@ -14,6 +14,7 @@ import itertools
 import json
 import logging
 import os
+import sys
 import queue
 import re
 import subprocess
@@ -188,6 +189,8 @@ _ACP_CHILD_ENV_ALLOW_EXACT = {
     "HERMES_REAL_HOME",
     "HERMES_HOME",
     "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
     "LC_ALL",
     "LC_CTYPE",
     "LC_MESSAGES",
@@ -390,6 +393,9 @@ def build_subprocess_env(
             else:
                 env.pop("HOMEDRIVE", None)
                 env.pop("HOMEPATH", None)
+        elif sys.platform == "darwin":
+            # On macOS, keep isolated-home unified CLI spawns off the host login Keychain (#182).
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     # Issue #267: force-disable the unified CLI's in-place self-updater so a
     # pinned binary cannot be overwritten by a newer release. Injected here,
     # after the allowlist filter (never admitted from the parent env), so a

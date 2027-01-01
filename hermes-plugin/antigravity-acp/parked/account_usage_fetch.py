@@ -58,6 +58,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import re
 import shlex
 import shutil
@@ -350,6 +351,9 @@ def _child_env(home: str | None, base: Mapping[str, str] | None = None) -> dict[
             else:
                 env.pop("HOMEDRIVE", None)
                 env.pop("HOMEPATH", None)
+        elif sys.platform == "darwin":
+            # On macOS, keep isolated-home /usage queries off the host login Keychain (#182).
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     return env
 
 

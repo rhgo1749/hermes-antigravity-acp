@@ -340,9 +340,10 @@ _ACP_CHILD_ENV_ALLOW_EXACT = {
     "HERMES_REAL_HOME",
     "HERMES_HOME",
     "GEMINI_HOME",
-    # Local addition (not upstream): keeps the official server's credentials in a file under GEMINI_HOME instead of
-    # the user's login Keychain. A boolean switch, never credential material.
+    # Local additions (not upstream): non-secret boolean/threshold switches (never credential material) —
+    # keep standalone/unified CLI credentials in files under GEMINI_HOME and honor auto-compact overrides.
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
     # POSIX locale categories, enumerated.  Rework round 2 admitted these via
     # an ``LC_`` wildcard; the maintainer P2 (historical reference) showed a
     # prefix silently authorizes arbitrary future names (``LC_API_TOKEN``).
@@ -620,6 +621,11 @@ def _build_subprocess_env(
             else:
                 env.pop("HOMEDRIVE", None)
                 env.pop("HOMEPATH", None)
+        elif sys.platform == "darwin":
+            # On macOS, unified CLI reads/writes the host user's login Keychain even when
+            # HOME/GEMINI_HOME point at an isolated home (#182) unless file token storage is forced.
+            # Injected after allowlist filtering so a parent "0" cannot leak onto the host Keychain.
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     # Issue #267: force-disable the unified CLI's in-place self-updater so a
     # pinned binary cannot be overwritten by a newer release. Injected here,
     # after the allowlist filter (never admitted from the parent env), so a

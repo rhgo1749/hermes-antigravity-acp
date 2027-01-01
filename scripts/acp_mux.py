@@ -636,6 +636,9 @@ def _pin_lane_home_env(env: dict[str, str], home: str) -> None:
         else:
             env.pop("HOMEDRIVE", None)
             env.pop("HOMEPATH", None)
+    elif sys.platform == "darwin":
+        # On macOS, keep per-lane unified CLI spawns off the shared host login Keychain (#182).
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
 
 
 def mcp_config_violation(gemini_home: str) -> str | None:

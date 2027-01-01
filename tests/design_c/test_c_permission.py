@@ -917,3 +917,58 @@ def test_vendor_planner_mode_transition_grace_and_fail_closed():
     bad_str = planner_mode_frame()
     bad_str["args"] = "not-a-dict"
     fires(bad_str, "non-dict args carrier")
+
+
+def test_routine_bridge_lifecycle_frames_log_debug_while_foreign_and_failures_warn(caplog) -> None:
+    import logging
+
+    fired: list[dict] = []
+    gate = PermissionGate("hermes-abc12345", ["read_file"], on_foreign_tool_call=fired.append)
+
+    with caplog.at_level(logging.DEBUG, logger="antigravity_acp_mcp.permission"):
+        # Pre-permission in_progress + pending frames for our own declared bridge tool -> DEBUG, no tripwire
+        gate.observe_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-own-1",
+                "name": "mcp_hermes-abc12345_read_file",
+                "status": "in_progress",
+                "title": "Run mcp_hermes-abc12345_read_file",
+                "rawInput": {"path": "a.py"},
+            }
+        )
+        gate.observe_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-own-1",
+                "status": "pending",
+                "title": "Run mcp_hermes-abc12345_read_file",
+            }
+        )
+    assert fired == []
+    own_recs = [r for r in caplog.records if "Run mcp_hermes-abc12345_read_file" in r.getMessage()]
+    assert len(own_recs) == 2 and all(r.levelno == logging.DEBUG for r in own_recs)
+
+    # Failed status on even a known bridge call, or any real foreign native tool -> still WARNING (+ tripwire)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="antigravity_acp_mcp.permission"):
+        gate.observe_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-own-1",
+                "status": "failed",
+                "title": "Run mcp_hermes-abc12345_read_file",
+            }
+        )
+        gate.observe_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-foreign-1",
+                "status": "in_progress",
+                "title": "run_command",
+            }
+        )
+    assert len(fired) == 1
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("status=failed" in r.getMessage() for r in warns)
+    assert any("title=run_command" in r.getMessage() for r in warns)

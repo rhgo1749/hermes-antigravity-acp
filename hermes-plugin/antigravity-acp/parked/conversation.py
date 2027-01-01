@@ -36,6 +36,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import weakref
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -810,7 +811,8 @@ def _replay_text_budget(max_bytes: int) -> int:
 def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                   fence: str | None = None, seen_sys: set[str] | None = None,
                   max_bytes: int = MAX_REPLAY_BYTES, routing_note: str | None = None,
-                  *, out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                  *, out: dict[str, Any] | None = None,
+                  stats: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Full replay for a fresh session as ACP prompt blocks; the system band rides at the top (no append).
 
     ``fence`` wraps tool output; a conversation passes its own (random once, then stable) so successive replays share
@@ -1371,6 +1373,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         plain_cand = scratch._sentinel_all.sub(
             lambda m: "[image]" if m.group("img") is not None else "[audio]", raw_cand)
         final_text = _utf8_head(plain_cand, target_max)
+        if stats is not None:
+            stats["lossy"] = bool(raw_history)
         logger.warning(
             "acp-mcp replay clamped: %d -> %d UTF-8 bytes (max_bytes=%d)",
             orig_bytes, _utf8_bytes(final_text), target_max,
@@ -1400,6 +1404,10 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         f", progress {len(kept_progress)}/{len(raw_progress)} ({prog_compact_count} compacted)"
         if prog_compact_count or prog_dropped else ""
     )
+    if stats is not None:
+        stats["lossy"] = bool(raw_history) and (
+            len(kept_history) < len(raw_history) or sys_texts != system
+        )
     logger.warning(
         "acp-mcp replay trimmed: %d -> %d UTF-8 bytes (kept %d/%d history msgs%s%s)",
         orig_bytes, _utf8_bytes(final_text), len(kept_history), len(raw_history), hist_note, prog_note,
@@ -1409,6 +1417,147 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
 
 MAX_REPLAY_SEGMENTS = 16
 _UNBOUNDED = 1 << 30
+MAIN_REPLAY_TARGET_BYTES = 550_000
+_MAIN_REPLAY_PROTECT_LAST_MSGS = 12
+_MAIN_REPLAY_SLIM_TIERS: tuple[tuple[int, int, int], ...] = (
+    # Start gently so older tool results retain useful detail; tighten only until the replay fits.
+    (12_000, 8_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (6_000, 4_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (3_000, 2_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (1_500, 1_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (600, 400, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (400, 300, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (250, 160, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (120, 100, 8),
+)
+
+
+def _has_tool_history(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls")):
+            return True
+    return False
+
+
+def _slim_messages_for_main_replay(
+    messages: list[dict[str, Any]],
+    *,
+    tool_cap: int,
+    args_cap: int,
+    protect_last: int = _MAIN_REPLAY_PROTECT_LAST_MSGS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Slim ONLY older bulky tool results and tool_call arguments for tool-enabled cold replays.
+
+    Preserves 100% of system prompts, user messages, assistant prose replies, inline image/audio blocks,
+    and the newest ``protect_last`` messages verbatim. Returns ``(slimmed_messages, changed)``.
+    """
+    n = len(messages)
+    cutoff = max(0, n - max(0, int(protect_last)))
+    out: list[dict[str, Any]] = []
+    changed = False
+    for idx, msg in enumerate(messages):
+        if idx >= cutoff or not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        role = msg.get("role")
+        if role == "tool":
+            content = msg.get("content")
+            if isinstance(content, str) and _utf8_bytes(content) > tool_cap:
+                m2 = dict(msg)
+                m2["content"] = _trim_utf8_middle(content, tool_cap, "old tool output")
+                out.append(m2)
+                changed = True
+                continue
+            if isinstance(content, list):
+                part_changed = False
+                new_parts: list[Any] = []
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and _utf8_bytes(part["text"]) > tool_cap
+                    ):
+                        p2 = dict(part)
+                        p2["text"] = _trim_utf8_middle(part["text"], tool_cap, "old tool output")
+                        new_parts.append(p2)
+                        part_changed = True
+                    else:
+                        new_parts.append(part)
+                if part_changed:
+                    m2 = dict(msg)
+                    m2["content"] = new_parts
+                    out.append(m2)
+                    changed = True
+                    continue
+        elif role == "assistant" and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+            tc_changed = False
+            new_tcs: list[Any] = []
+            for tc in msg["tool_calls"]:
+                if not isinstance(tc, dict):
+                    new_tcs.append(tc)
+                    continue
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str) and _utf8_bytes(raw_args) > args_cap:
+                        fn2 = dict(fn)
+                        fn2["arguments"] = _trim_utf8_middle(raw_args, args_cap, "old tool args")
+                        tc2 = dict(tc)
+                        tc2["function"] = fn2
+                        new_tcs.append(tc2)
+                        tc_changed = True
+                        continue
+                new_tcs.append(tc)
+            if tc_changed:
+                m2 = dict(msg)
+                m2["tool_calls"] = new_tcs
+                out.append(m2)
+                changed = True
+                continue
+        out.append(msg)
+    return out, changed
+
+
+def _probe_has_oversized_unit(probe: dict[str, Any], cap: int, budget: int) -> bool:
+    text, tail = probe["text"], probe["tail"]
+    if _utf8_bytes(text[tail:]) > budget:
+        return True
+    points = sorted({0, *probe["cuts"], tail, len(text)})
+    for a, b in zip(points, points[1:]):
+        limit = budget if a >= tail else cap
+        if _utf8_bytes(text[a:b]) > limit:
+            return True
+    return False
+
+
+def _split_oversized_unit(unit: str, limit: int) -> list[str]:
+    """Split one rendered unit into pieces of at most ``limit`` UTF-8 bytes; joining them restores it exactly.
+
+    Cuts fall after a newline in the second half of the window when there is one, else on a character boundary.
+    """
+    out: list[str] = []
+    while _utf8_bytes(unit) > limit:
+        head = _utf8_head(unit, limit)
+        nl = head.rfind("\n")
+        if nl >= len(head) // 2:
+            head = head[: nl + 1]
+        out.append(head)
+        unit = unit[len(head) :]
+    if unit:
+        out.append(unit)
+    return out
+
+
+def _reset_media_sink(imgs: _Images) -> None:
+    imgs.items.clear()
+    imgs._index.clear()
+    imgs._sent = 0
+    imgs.aud_items.clear()
+    imgs._aud_index.clear()
+    imgs._sent_a = 0
 
 
 def _segment_header(index: int, total: int) -> str:
@@ -1420,27 +1569,107 @@ def _segment_header(index: int, total: int) -> str:
 def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None = None,
                           fence: str | None = None, seen_sys: set[str] | None = None,
                           max_bytes: int = MAX_REPLAY_BYTES,
-                          routing_note: str | None = None) -> list[list[dict[str, Any]]]:
+                          routing_note: str | None = None,
+                          slim_target_bytes: int | None = None) -> list[list[dict[str, Any]]]:
     """The prompts that carry one replay, in order: ``[render_replay(...)]`` or numbered parts.
 
     The untrimmed replay is split only between rendered units (never inside a message), so the
-    priming parts and the final one concatenate back to it byte for byte. Whatever cannot be split
-    that way — one message, the final part or the part count over budget — falls back to
-    ``render_replay`` (upstream's trimming replay, never an error) and names the reason in a
-    warning. Priming replies are discarded unread (no ACK validation) and tool calls are refused
-    while a part is in flight; a part failing propagates exactly as a single prompt would.
-    Priming parts carry text blocks only — their ``[image #n]`` markers stay unattached — while
-    the final part is the request itself and attaches its images through ``imgs`` (the session's
-    image sink), so later turns keep numbering past the replay instead of colliding with it.
-    ``imgs`` is that per-replay sink: the probe registers into it, and a fallback re-renders from
-    a reset sink so images the trimming drops leave no stale registrations behind.
+    priming parts and the final one concatenate back to it byte for byte. For bulky tool-heavy
+    replays above ``MAIN_REPLAY_TARGET_BYTES``, older tool outputs/arguments are slimmed gently
+    in tiers first while keeping system prompts, user/assistant prose, inline media, and the
+    newest messages verbatim. When a single oversized unit (such as a >180 KB system band) would
+    otherwise cause ``render_replay`` to evict conversation history or cut system text, it is
+    split across sequential priming parts instead; non-lossy fallbacks keep upstream single-prompt
+    trimming unchanged.
     """
     fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)
     imgs = imgs if imgs is not None else _Images()
     budget = _replay_text_budget(max_bytes)
+    cap = budget - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
+    effective_messages = messages
     probe: dict[str, Any] = {}
-    render_replay(messages, imgs, fence, None, max_bytes=_UNBOUNDED, routing_note=routing_note, out=probe)
+    render_replay(effective_messages, imgs, fence, None, max_bytes=_UNBOUNDED, routing_note=routing_note, out=probe)
     text, tail = probe["text"], probe["tail"]
+    orig_raw_bytes = _utf8_bytes(text)
+
+    if orig_raw_bytes > budget and _has_tool_history(messages):
+        if slim_target_bytes is not None:
+            target_bytes = max(budget, int(slim_target_bytes))
+        elif max_bytes >= MAX_REPLAY_BYTES:
+            target_bytes = max(budget, MAIN_REPLAY_TARGET_BYTES)
+        else:
+            target_bytes = max(budget, budget * 3)
+
+        oversized = _probe_has_oversized_unit(probe, cap, budget)
+        ignore_oversized = False
+        if oversized:
+            t_cap, a_cap, p_last = _MAIN_REPLAY_SLIM_TIERS[-1]
+            floor_msgs, _ = _slim_messages_for_main_replay(
+                messages, tool_cap=t_cap, args_cap=a_cap, protect_last=p_last
+            )
+            floor_probe: dict[str, Any] = {}
+            render_replay(
+                floor_msgs, _Images(), fence, None, max_bytes=_UNBOUNDED,
+                routing_note=routing_note, out=floor_probe,
+            )
+            ignore_oversized = _probe_has_oversized_unit(floor_probe, cap, budget)
+            oversized = not ignore_oversized
+        if orig_raw_bytes > target_bytes or oversized:
+            best_messages = effective_messages
+            best_probe = probe
+            best_bytes = orig_raw_bytes
+            best_oversized = oversized
+            chosen_tier: tuple[int, int, int] | None = None
+            last_probe = probe
+            sink_dirty = False
+            for t_cap, a_cap, p_last in _MAIN_REPLAY_SLIM_TIERS:
+                cand_msgs, changed = _slim_messages_for_main_replay(
+                    messages, tool_cap=t_cap, args_cap=a_cap, protect_last=p_last
+                )
+                if not changed:
+                    continue
+                _reset_media_sink(imgs)
+                sink_dirty = True
+                cand_probe: dict[str, Any] = {}
+                render_replay(
+                    cand_msgs, imgs, fence, None, max_bytes=_UNBOUNDED,
+                    routing_note=routing_note, out=cand_probe,
+                )
+                last_probe = cand_probe
+                cand_bytes = _utf8_bytes(cand_probe["text"])
+                cand_oversized = not ignore_oversized and _probe_has_oversized_unit(cand_probe, cap, budget)
+                if cand_bytes < best_bytes or (best_oversized and not cand_oversized):
+                    best_messages = cand_msgs
+                    best_probe = cand_probe
+                    best_bytes = cand_bytes
+                    best_oversized = cand_oversized
+                    chosen_tier = (t_cap, a_cap, p_last)
+                if not cand_oversized and cand_bytes <= target_bytes:
+                    break
+            if chosen_tier is not None:
+                if best_probe is not last_probe:
+                    _reset_media_sink(imgs)
+                    best_probe = {}
+                    render_replay(
+                        best_messages, imgs, fence, None, max_bytes=_UNBOUNDED,
+                        routing_note=routing_note, out=best_probe,
+                    )
+                effective_messages = best_messages
+                probe = best_probe
+                text, tail = probe["text"], probe["tail"]
+                logger.info(
+                    "acp-mcp replay slimmed old tool outputs: %d -> %d UTF-8 bytes (tier=%d/%d, protect_last=%d)",
+                    orig_raw_bytes, best_bytes, chosen_tier[0], chosen_tier[1], chosen_tier[2],
+                )
+            elif sink_dirty:
+                _reset_media_sink(imgs)
+                probe = {}
+                render_replay(
+                    effective_messages, imgs, fence, None, max_bytes=_UNBOUNDED,
+                    routing_note=routing_note, out=probe,
+                )
+                text, tail = probe["text"], probe["tail"]
+
     if _utf8_bytes(text) <= budget:
         if not seen_sys:
             # Nothing preceded this replay, so the probe render IS the prompt: build its blocks
@@ -1448,20 +1677,91 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
             if seen_sys is not None:
                 seen_sys.update(_sys_digests(text))
             return [imgs.blocks("".join(probe["raw_pieces"]))]
-        return [render_replay(messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
+        return [render_replay(effective_messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
+
+    def rescue(reason: str) -> list[list[dict[str, Any]]] | None:
+        # When an oversized unit (typically a >180 KB system band) would force single-prompt trimming
+        # to evict conversation history or cut system text, split that unit across priming parts
+        # instead while trimming only an oversized final region. Non-lossy cases keep fallback().
+        if cap < 1_024 or tail <= 0:
+            return None
+        stats: dict[str, Any] = {}
+        render_replay(
+            effective_messages, _Images(), fence, None, max_bytes,
+            routing_note=routing_note, stats=stats,
+        )
+        if not stats.get("lossy"):
+            return None
+        cut_points = sorted({0, *probe["cuts"], tail, len(text)})
+        units = [text[a:b] for a, b in zip(cut_points, cut_points[1:]) if a < tail]
+        packed, cur, cur_bytes, split_units = [], "", 0, 0
+        for whole in units:
+            pieces = _split_oversized_unit(whole, cap)
+            split_units += len(pieces) > 1
+            for piece in pieces:
+                piece_bytes = _utf8_bytes(piece)
+                if cur and cur_bytes + piece_bytes > cap:
+                    packed.append(cur)
+                    cur, cur_bytes = "", 0
+                cur += piece
+                cur_bytes += piece_bytes
+        if cur:
+            packed.append(cur)
+        total = len(packed) + 1
+        if total > MAX_REPLAY_SEGMENTS:
+            return None
+        raw_prefix = "".join(probe["raw_pieces"][: len(units)])
+        raw_final = "".join(probe["raw_pieces"][len(units) :])
+        final_trimmed = _utf8_bytes(text[tail:]) > budget
+        if final_trimmed:
+            # Media is numbered in render order, so the prefix owns 1..k: forget what only the final
+            # region registered, then let the trimmed render register just the media it keeps.
+            for grp, items, index, off in (
+                ("img", imgs.items, imgs._index, imgs._offset),
+                ("aud", imgs.aud_items, imgs._aud_index, imgs._aud_offset),
+            ):
+                k = max(
+                    (
+                        int(m.group(grp)) - off
+                        for m in imgs._sentinel_all.finditer(raw_prefix)
+                        if m.group(grp) is not None
+                    ),
+                    default=0,
+                )
+                del items[k:]
+                for key in [key for key, number in index.items() if number - off > k]:
+                    del index[key]
+            valid = [m for m in effective_messages if isinstance(m, dict)]
+            start = max((i for i, m in enumerate(valid) if m.get("role") == "user"), default=0)
+            final_msgs = [m for m in valid[start:] if m.get("role") != "system"]
+            final_seen: set[str] = set()
+            final_blocks = render_replay(final_msgs, imgs, fence, final_seen, max_bytes)
+            if seen_sys is not None:
+                seen_sys.update(_sys_digests(text[:tail]))
+                seen_sys.update(final_seen)
+        else:
+            final_blocks = imgs.blocks(raw_final)
+            if seen_sys is not None:
+                seen_sys.update(_sys_digests(text))
+        logger.info(
+            "acp-mcp replay rescued: %s; history kept, %d unit(s) split, %d parts, final region %s",
+            reason, split_units, total, "trimmed" if final_trimmed else "intact",
+        )
+        return [[{"type": "text", "text": _segment_header(i, total) + chunk}]
+                for i, chunk in enumerate(packed, 1)] + [final_blocks]
 
     def fallback(reason: str) -> list[list[dict[str, Any]]]:
+        rescued = rescue(reason)
+        if rescued is not None:
+            return rescued
         logger.warning("acp-mcp segmented replay skipped: %s; falling back to the trimmed replay", reason)
         # The probe registered the untrimmed replay's images; the trimmed render must price
         # only the kept ones, so reset the sink before rendering again.
-        imgs.items.clear()
-        imgs._index.clear()
-        imgs._sent = 0
-        return [render_replay(messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
+        _reset_media_sink(imgs)
+        return [render_replay(effective_messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
 
     if _utf8_bytes(text[tail:]) > budget:
         return fallback(f"the final part exceeds the {budget}-byte part budget")
-    cap = budget - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
     points = sorted({0, *probe["cuts"], tail, len(text)})
     tail_bytes = _utf8_bytes(text[tail:])
     bodies, body, size, body_piece = [], "", 0, 0
@@ -1584,9 +1884,15 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
 
 
 DETACH_CANCEL_WAIT_SECONDS = 8.0  # parked call deadline is 170 s; unified CLI MCP limit is 180 s
+TOOL_TEXT_INLINE_BYTES = 10_000  # unified CLI silently cuts MCP text results above 10,240 bytes
+TOOL_TEXT_SETTLE_SECONDS = 0.5  # settle window to gather sequential sibling tools/call before cancel
 DETACHED_TEXT_PART_BYTES = 150_000
 MAX_DETACHED_TEXT_BYTES = 900_000
 MAX_DETACHED_IMAGE_PROMPT_CHARS = 16_000_000
+HELD_HANDOFF_BUSY_TEXT = (
+    "not executed: the full output of the previous tool call is arriving in the next message; "
+    "wait for it before calling tools again"
+)
 DETACHED_BUSY_TEXT = (
     "not executed: this prompt is being cancelled after a long-running tool call was detached; "
     "wait for the next message with the completed tool result"
@@ -1630,13 +1936,46 @@ def _split_utf8_text(text: str, limit: int) -> list[str]:
     return out
 
 
-def _render_detached_prompts(
+def _tool_held_stub(text_bytes: int = 0, image_count: int = 0) -> str:
+    """Compact MCP reply stub telling the model deferred text and/or images arrive in the next user message."""
+    if image_count > 0 and text_bytes > 0:
+        noun = "1 image" if image_count == 1 else f"{image_count} images"
+        return (
+            f"[Call succeeded. Not attached here: {noun} and the full text output ({text_bytes} bytes) of this result. "
+            "They arrive in the next user message, as soon as this batch of tool calls is finished. "
+            "Do not repeat the call and do not describe or judge its output before that.]"
+        )
+    if image_count > 0:
+        noun = "1 image" if image_count == 1 else f"{image_count} images"
+        verb = "It arrives" if image_count == 1 else "They arrive"
+        return (
+            f"[Call succeeded. Not attached here: {noun} from this result. "
+            f"{verb} in the next user message, as soon as this batch of tool calls is finished. "
+            "Do not repeat the call and do not describe or judge the visual content before that.]"
+        )
+    return (
+        f"[Call succeeded. Not attached here: the full text output ({text_bytes} bytes) of this result. "
+        "It arrives in the next user message, as soon as this batch of tool calls is finished. "
+        "Do not repeat the call and do not describe or judge its output before that.]"
+    )
+
+
+def _tool_text_stub(text_bytes: int) -> str:
+    """Compact MCP reply stub telling the model the full >10 KB output arrives in the next user message."""
+    return _tool_held_stub(text_bytes=text_bytes, image_count=0)
+
+
+def _render_held_prompts(
     items: list[tuple[str, str, list[tuple[str, str]]]],
     imgs: _Images,
     fence: str,
+    *,
+    preamble: str = "",
 ) -> list[list[dict[str, Any]]]:
-    """Format detached tool outputs (text + native image blocks) into one or more warm ``session/prompt`` payloads."""
-    units: list[tuple[str, int, int]] = []  # (sentinel text, utf8 bytes, base64 chars; 0 = text-only)
+    """Format held/detached tool outputs (text + native image blocks) into one or more warm ``session/prompt`` payloads."""
+    # Register images per chunk (not up front) so multi-chunk image batches exceeding MAX_PROMPT_IMAGES
+    # attach every image across sequential prompts without triggering _Images.blocks()'s newest-N skip.
+    units: list[tuple[str, tuple[str, str] | None, int, int]] = []  # (text/header, (mime,b64)|None, utf8 bytes, b64 chars)
     for label, text_out, img_items in items:
         body = text_out if text_out else ("(no output)" if not img_items else "")
         if body:
@@ -1645,36 +1984,45 @@ def _render_detached_prompts(
             for idx, piece in enumerate(pieces, 1):
                 suffix = f" (piece {idx} of {len(pieces)})" if len(pieces) > 1 else ""
                 unit = f"[Text output of {label}{suffix}]\n<<<{fence}\n{piece}\n{fence}>>>"
-                units.append((unit, _utf8_bytes(unit), 0))
+                units.append((unit, None, _utf8_bytes(unit), 0))
         for idx, (mime, data) in enumerate(img_items, 1):
             suffix = f" (image {idx} of {len(img_items)})" if len(img_items) > 1 else ""
-            unit = f"[Image from {label}{suffix}]\n{imgs.image_sentinel(mime, data)}"
-            units.append((unit, _utf8_bytes(unit), max(1, len(data))))
+            header = f"[Image from {label}{suffix}]"
+            units.append((header, (mime, data), _utf8_bytes(header) + 32, max(1, len(data))))
     if not units:
-        units.append(("(no output)", len("(no output)"), 0))
-    chunks: list[list[str]] = [[]]
+        units.append(("(no output)", None, len("(no output)"), 0))
+    chunks: list[list[tuple[str, tuple[str, str] | None]]] = [[]]
     n_img = text_bytes = img_chars = 0
-    for unit, unit_bytes, chars in units:
+    for text_or_header, img_pair, unit_bytes, chars in units:
+        is_img = img_pair is not None
         if chunks[-1] and (
-            n_img + bool(chars) > MAX_PROMPT_IMAGES
+            n_img + int(is_img) > MAX_PROMPT_IMAGES
             or img_chars + chars > MAX_DETACHED_IMAGE_PROMPT_CHARS
             or text_bytes + unit_bytes > MAX_REPLAY_BYTES - 8_192
         ):
             chunks.append([])
             n_img = text_bytes = img_chars = 0
-        chunks[-1].append(unit)
-        n_img += bool(chars)
+        chunks[-1].append((text_or_header, img_pair))
+        n_img += int(is_img)
         text_bytes += unit_bytes
         img_chars += chars
     total = len(chunks)
     prompts: list[list[dict[str, Any]]] = []
     for index, chunk in enumerate(chunks, 1):
         part = f" (part {index}/{total})" if total > 1 else ""
+        rendered_units: list[str] = []
+        for text_or_header, img_pair in chunk:
+            if img_pair is not None:
+                mime, data = img_pair
+                rendered_units.append(f"{text_or_header}\n{imgs.image_sentinel(mime, data)}")
+            else:
+                rendered_units.append(text_or_header)
         lines = [
-            DETACHED_PREAMBLE,
             f"Output of the tool calls above{part}, each item under the call it came from:",
-            *chunk,
+            *rendered_units,
         ]
+        if preamble:
+            lines.insert(0, preamble)
         if index < total:
             lines.append("More follows. Do not act on it yet and do not call tools.\nReply with exactly: ACK")
         else:
@@ -1687,6 +2035,14 @@ def _render_detached_prompts(
     return prompts
 
 
+def _render_detached_prompts(
+    items: list[tuple[str, str, list[tuple[str, str]]]],
+    imgs: _Images,
+    fence: str,
+) -> list[list[dict[str, Any]]]:
+    return _render_held_prompts(items, imgs, fence, preamble=DETACHED_PREAMBLE)
+
+
 class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
@@ -1694,6 +2050,9 @@ class Conversation:
                  collect_window: float | None = None,
                  detach_long_calls: bool | None = None,
                  detach_cancel_wait: float = DETACH_CANCEL_WAIT_SECONDS,
+                 warm_tool_text_prompt: bool | None = None,
+                 warm_tool_image_prompt: bool | None = None,
+                 tool_text_settle: float = TOOL_TEXT_SETTLE_SECONDS,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
@@ -1722,6 +2081,13 @@ class Conversation:
             bool(detach_long_calls) if detach_long_calls is not None else None
         )
         self._detach_cancel_wait = max(0.05, float(detach_cancel_wait))
+        self._warm_tool_text_prompt_override: bool | None = (
+            bool(warm_tool_text_prompt) if warm_tool_text_prompt is not None else None
+        )
+        self._warm_tool_image_prompt_override: bool | None = (
+            bool(warm_tool_image_prompt) if warm_tool_image_prompt is not None else None
+        )
+        self._tool_text_settle = max(0.0, float(tool_text_settle))
         self.terminal_tools = frozenset(terminal_tools)
         self._collect_window_override: float | None = (
             None
@@ -1769,6 +2135,10 @@ class Conversation:
         self._step_detached = False
         self._detached_cancelling = False
         self._detached_guard: set[tuple[str, str]] = set()  # refuses ONE immediate repeat of a detached call
+        self._held_tool_outputs: list[tuple[str, str, list[tuple[str, str]]]] = []
+        self._held_call_sigs: set[tuple[str, str]] = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         # Issue #201: tool activity handed off during the CURRENT user turn. A vendor
         # quota-exhaustion refusal arriving after tools executed keeps the existing
         # content_filter shape instead of triggering automatic in-turn failover (the
@@ -1996,8 +2366,11 @@ class Conversation:
                     or any(images(m.get("content")) for m in decision.steer_messages or ())
                 )
                 and not (
-                    self._step_detached
-                    and bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                    bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                    and (
+                        self._step_detached
+                        or (self._warm_tool_image_prompt_enabled() and self.prompt_thread is not None)
+                    )
                 )
             ):
                 # Issue #304: agy 1.6.4 offloads MCP ImageContent above ~10 KB to
@@ -2005,7 +2378,8 @@ class Conversation:
                 # model as a text placeholder. Replay instead: the image rides
                 # ACP session/prompt as a native block. Text-only turns keep
                 # the fast resume_held path. When a long call was already detached
-                # on an image-capable connection (issue #312), the warm follow-up
+                # (issue #312) or opt-in warm_tool_image_prompt is enabled (issue
+                # #311 Stage 2) on an image-capable connection, the warm follow-up
                 # session/prompt delivers those images as native blocks directly.
                 # _retire() clears self.handed on the replay branch below.
                 decision.kind, why = "replay", "tool-result image replay"
@@ -2057,6 +2431,22 @@ class Conversation:
                 detached_items: list[tuple[str, str, list[tuple[str, str]]]] = []
                 if detached:
                     self._detached_guard = {(c.name, canonical_args(c.arguments)) for c in self.handed}
+                    if self._held_tool_outputs:
+                        detached_items.extend(self._held_tool_outputs)
+                        self._held_tool_outputs = []
+                        self._held_call_sigs = set()
+                        self._held_outputs_due = 0.0
+                hold_long_text = (
+                    not detached
+                    and self._warm_tool_text_prompt_enabled()
+                    and self.prompt_thread is not None
+                )
+                hold_images = (
+                    not detached
+                    and self._warm_tool_image_prompt_enabled()
+                    and self.prompt_thread is not None
+                    and bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                )
                 for idx, call in enumerate(self.handed):
                     answer_text, answer_images = tool_answer(
                         decision.tool_results.get(call.id, ""), self._seen_sys_msgs
@@ -2081,13 +2471,44 @@ class Conversation:
                             (_detached_call_label(call), answer_text or "", list(answer_images or ()))
                         )
                         continue
-                    # The tool result (text AND images) enters the server
-                    # context here; _start_prompt is not called on this
-                    # branch, so images must be priced at this point too
-                    # (round-2 review P1).
+                    answer_text = answer_text or ""
+                    answer_images = list(answer_images or ())
+                    text_bytes = _utf8_bytes(answer_text)
+                    defer_text = hold_long_text and text_bytes > TOOL_TEXT_INLINE_BYTES
+                    defer_images = hold_images and bool(answer_images)
+                    if defer_images and not defer_text and answer_text and text_bytes + 256 > TOOL_TEXT_INLINE_BYTES:
+                        # Appending the image pointer stub would push a near-10 KB text reply over the
+                        # unified CLI's 10,240-byte MCP truncation cap; defer both together cleanly.
+                        defer_text = True
+                    if defer_text or defer_images:
+                        # Issue #311 (Stage 1 >10 KB text, Stage 2 inline images): answer the parked MCP
+                        # call with a compact pointer stub so sequential sibling calls in this step can
+                        # finish; _await() delivers the deferred text/images via warm session/prompt.
+                        self._held_tool_outputs.append(
+                            (
+                                _detached_call_label(call),
+                                answer_text if defer_text else "",
+                                answer_images if defer_images else [],
+                            )
+                        )
+                        self._held_call_sigs.add((call.name, canonical_args(call.arguments)))
+                        stub = _tool_held_stub(
+                            text_bytes=text_bytes if defer_text else 0,
+                            image_count=len(answer_images) if defer_images else 0,
+                        )
+                        answer_text = (
+                            stub
+                            if defer_text
+                            else (f"{answer_text}\n\n{stub}" if answer_text else stub)
+                        )
+                        if defer_images:
+                            answer_images = []
+                    # The inline MCP reply enters the server context here; _start_prompt is not
+                    # called on this branch, so inline text/images are priced here while deferred
+                    # text/images are priced when _start_prompt delivers the warm follow-up prompt.
                     self._sent_est += (
                         estimate_tokens(answer_text)
-                        + image_estimate_tokens(len(answer_images or ()))
+                        + image_estimate_tokens(len(answer_images))
                     )
                     call.answer(answer_text, answer_images)
                 self.handed = []
@@ -2100,6 +2521,8 @@ class Conversation:
                         "prev_thread": self.prompt_thread,
                         "items": detached_items,
                     }
+                elif self._held_tool_outputs:
+                    self._held_outputs_due = time.monotonic() + self._tool_text_settle
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
                 self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
@@ -2179,7 +2602,7 @@ class Conversation:
         finally:
             if on_open is not None:
                 on_open()
-        return self._await(h["messages"], gen, h["token"])
+        return self._await(h["messages"], gen, h["token"], request=h)
 
     def _deliver_detached_prompt(self, h: dict) -> int:
         """Issue #312: deliver completed results of a detached long call via a warm ``session/prompt``.
@@ -2263,6 +2686,132 @@ class Conversation:
                     conn_dead,
                 )
                 pending_usage = self._retire("detach-failed")
+                fallback_gen = self.gen
+                self.nudged = False
+                self._turn_tool_activity = False
+                self.view = _inflight_view(h["messages"])
+        self._flush_usage(pending_usage)
+        if fallback_gen is not None:
+            self._open_interruptibly(
+                fallback_gen,
+                h["messages"],
+                h["tools"],
+                h["model"],
+                h["tools_fp"],
+                h["token"],
+                h["thinking"],
+            )
+            return fallback_gen
+        return gen
+
+    def _deliver_held_tool_outputs(self, gen: int, h: dict, *, cancel: bool) -> int:
+        """Issue #311 Stage 1: deliver held >10 KB MCP tool outputs via a warm ``session/prompt``.
+
+        Runs on the request thread outside ``self.lock`` after the sibling settle window expires
+        (``cancel=True``) or after a fast post-stub ``end`` (``cancel=False``). If cancel does not
+        settle within ``_detach_cancel_wait`` or the connection died, fails closed to
+        ``_retire("warm_tool_text_handoff_failed")`` + full cold replay without leaking any partial
+        post-stub reply.
+        """
+        token: threading.Event = h["token"]
+        with self.lock:
+            if self.closed or self.gen != gen or self.session is None or not self._held_tool_outputs:
+                return gen
+            session, prev_thread = self.session, self.prompt_thread
+            self._held_handoff_cancelling = True
+            self._held_outputs_due = 0.0
+            self._prompt_seq += 1
+
+        def drain_events() -> bool:
+            """Discard stale prompt events/calls; return True when a terminal event must be handled instead."""
+            keep: list[tuple[int, str, Any]] = []
+            while True:
+                try:
+                    ev = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if ev[0] == gen and ev[1] == "call":
+                    ev[2].abandon(HELD_HANDOFF_BUSY_TEXT, drop_connection=True)
+                elif ev[0] == gen and ev[1] in ("end", "error"):
+                    continue
+                elif ev[0] == gen:
+                    keep.append(ev)
+                else:
+                    keep.append(ev)
+            for ev in keep:
+                self.events.put(ev)
+            return any(ev[0] == gen for ev in keep)
+
+        if cancel and prev_thread is not None and prev_thread.is_alive():
+            try:
+                session.cancel()
+            except (AcpError, OSError):
+                pass
+        if prev_thread is not None and prev_thread.is_alive():
+            deadline = time.monotonic() + self._detach_cancel_wait
+            while prev_thread.is_alive():
+                if token.is_set():
+                    raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+                if self.gen != gen or self.closed:
+                    return gen
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                prev_thread.join(timeout=min(0.1, rem))
+        if token.is_set():
+            raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+        if drain_events():
+            return gen  # e.g. native tool (#81) or guard-loop: _await handles it fail-closed
+
+        pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        fallback_gen: int | None = None
+        with self.lock:
+            if self.closed or self.gen != gen or self.session is not session or not self._held_tool_outputs:
+                return gen
+            thread_stuck = prev_thread is not None and prev_thread.is_alive()
+            conn_dead = bool(
+                getattr(session.conn, "closed", False) or getattr(session.conn, "exited", False)
+            )
+            if not thread_stuck and not conn_dead:
+                # Discard stray post-stub chunks and partial usage_update frames before starting fresh prompt.
+                while True:
+                    try:
+                        session.updates.get_nowait()
+                    except queue.Empty:
+                        break
+                _, pending_usage = self._rebind_session_usage(
+                    session,
+                    self._turn_session_id,
+                    getattr(session, "effective_model", None) or self._turn_model or "antigravity-acp",
+                )
+                held = self._held_tool_outputs
+                self._held_tool_outputs = []
+                self._held_call_sigs = set()
+                self._held_handoff_cancelling = False
+                self._held_outputs_due = 0.0
+                prompts = _render_held_prompts(held, self.images, self.fence)
+                self._pending_prompts = prompts[1:]
+                # Goes through _start_prompt() so _hop_wm/_hop_seg_base/_hop_dirty/_last_hop_ratio reset
+                # cleanly while PermissionGate and _turn_tool_activity remain intact.
+                self._start_prompt(gen, prompts[0])
+                logger.info(
+                    "acp-mcp: delivered %d held tool output(s) (%d bytes text, %d image(s)) via %d warm session/prompt(s)",
+                    len(held),
+                    sum(_utf8_bytes(text) for _, text, _ in held),
+                    sum(len(imgs_item) for _, _, imgs_item in held),
+                    len(prompts),
+                )
+            else:
+                has_held_images = any(imgs_item for _, _, imgs_item in self._held_tool_outputs)
+                logger.warning(
+                    "acp-mcp: warm held-output handoff degraded (thread_stuck=%s conn_dead=%s images=%s); replaying instead",
+                    thread_stuck,
+                    conn_dead,
+                    has_held_images,
+                )
+                pending_usage = self._retire(
+                    "warm_tool_image_handoff_failed" if has_held_images else "warm_tool_text_handoff_failed"
+                )
                 fallback_gen = self.gen
                 self.nudged = False
                 self._turn_tool_activity = False
@@ -2860,6 +3409,10 @@ class Conversation:
         self._hop_seg_base = None
         self._hop_dirty = False
         self._last_hop_ratio = None
+        self._held_tool_outputs = []
+        self._held_call_sigs = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         self.last_activity = time.monotonic()
         self._prompt_seq += 1
         pseq = self._prompt_seq
@@ -2900,6 +3453,10 @@ class Conversation:
         self._prompt_seq += 1
         self._step_detached = False
         self._detached_cancelling = False
+        self._held_tool_outputs = []
+        self._held_call_sigs = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
         self.view = replace(self.view, live=False, handed_out=(), retired=True)
         if session is None:
@@ -2943,6 +3500,19 @@ class Conversation:
             elif self._detached_cancelling or self._step_detached:
                 # Late call emitted by the prompt being cancelled during detach; never execute.
                 refusal = DETACHED_BUSY_TEXT
+            elif self._held_handoff_cancelling:
+                # Post-stub call arriving while held-output cancel/handoff is underway; never execute.
+                refusal = HELD_HANDOFF_BUSY_TEXT
+            elif self._held_tool_outputs and (
+                (call.name, canonical_args(call.arguments)) in self._held_call_sigs
+                or bool(self.text or self.reasoning)
+            ):
+                # Issue #311: unmatched post-stub tool retry (exact repeat of an already-stubbed call,
+                # or a new call emitted after post-stub generation began). Suppress immediately and
+                # trigger warm follow-up delivery instead of surfacing it to Hermes.
+                self._held_handoff_cancelling = True
+                self._held_outputs_due = 0.0
+                refusal = HELD_HANDOFF_BUSY_TEXT
             elif self._pending_prompts:
                 # A priming part is in flight. Refuse BEFORE self.guard: a
                 # guarded call issued twice during priming must not end the
@@ -2991,6 +3561,16 @@ class Conversation:
         if self._detach_long_calls_override is not None:
             return self._detach_long_calls_override
         return _plugin_config.detach_long_calls(source_env=self._env_source)
+
+    def _warm_tool_text_prompt_enabled(self) -> bool:
+        if self._warm_tool_text_prompt_override is not None:
+            return self._warm_tool_text_prompt_override
+        return _plugin_config.warm_tool_text_prompt(source_env=self._env_source)
+
+    def _warm_tool_image_prompt_enabled(self) -> bool:
+        if self._warm_tool_image_prompt_override is not None:
+            return self._warm_tool_image_prompt_override
+        return _plugin_config.warm_tool_image_prompt(source_env=self._env_source)
 
     def _detach_step(self, gen: int, call: ParkedCall) -> bool:
         """Opt-in (issue #312): detach a handed call that outlived the parked deadline.
@@ -3349,7 +3929,14 @@ class Conversation:
         self._gen_output_fold_base = self._gen_output_est
         return usage
 
-    def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
+    def _await(
+        self,
+        messages: list[dict[str, Any]],
+        gen: int,
+        token: threading.Event,
+        *,
+        request: dict[str, Any] | None = None,
+    ) -> dict:
         step_deadline = self.step_deadline
         while True:
             if token.is_set():
@@ -3364,8 +3951,21 @@ class Conversation:
             if conn is not None and conn.saw_rate_limit:
                 raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED"),
                                  drop_conn=True)
+            wait = 0.2
+            if self._held_tool_outputs and request is not None:
+                # Issue #311: sibling batch ends as soon as post-stub text/thought starts, a post-stub
+                # retry trips _held_handoff_cancelling, or the settle timer expires with no new sibling.
+                left = (
+                    0.0
+                    if (self.text or self.reasoning or self._held_handoff_cancelling)
+                    else self._held_outputs_due - time.monotonic()
+                )
+                if left <= 0 and self.events.empty():
+                    gen = self._deliver_held_tool_outputs(gen, request, cancel=True)
+                    continue
+                wait = min(0.2, max(0.001, left))
             try:
-                egen, kind, payload = self.events.get(timeout=0.2)
+                egen, kind, payload = self.events.get(timeout=wait)
             except queue.Empty:
                 if time.monotonic() - self.last_activity > step_deadline:
                     raise self._fail(gen, "step-timeout", StepTimeout(
@@ -3403,10 +4003,23 @@ class Conversation:
                 if not calls:
                     continue
                 self._drain_updates(gen)
+                if self._held_tool_outputs and request is not None and (
+                    self.text or self.reasoning or self._held_handoff_cancelling
+                ):
+                    # Post-stub chunks landed before we handed out a late call: suppress the call
+                    # instead of surfacing it to Hermes and deliver the held outputs immediately.
+                    with self.lock:
+                        self._held_handoff_cancelling = True
+                        self._held_outputs_due = 0.0
+                    for c in calls:
+                        c.answer(HELD_HANDOFF_BUSY_TEXT, is_error=True)
+                    continue
                 retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
                 with self.lock:
                     if self.gen != gen or token.is_set():
                         continue  # retired/cancelled meanwhile: the loop top raises
+                    if self._held_tool_outputs:
+                        self._held_outputs_due = 0.0  # pause settle timer while Hermes runs sibling call
                     self.handed = calls
                     # Issue #201: tool activity handed off this turn suppresses automatic
                     # in-turn failover for a later vendor-quota refusal (#81-class invariant).
@@ -3430,6 +4043,15 @@ class Conversation:
                 self._drain_updates(gen)
                 if payload.stop_reason == "cancelled":
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
+                if self._held_tool_outputs and request is not None and payload.stop_reason != "refusal":
+                    # Fast-end before settle timer expired: suppress the post-stub reply (charge its
+                    # tokens since it stays in native context) and deliver held outputs warmly without cancel.
+                    with self.lock:
+                        self._gen_output_est += (
+                            estimate_tokens("".join(self.text)) + estimate_tokens("".join(self.reasoning))
+                        )
+                    gen = self._deliver_held_tool_outputs(gen, request, cancel=False)
+                    continue
                 # Issues #201 / #241: the vendor's quota-exhaustion wall arrives either as
                 # stop reason ``refusal`` (legacy wall) or ``end_turn`` (unified-CLI in-band
                 # "Individual quota reached." digest) whose leading text is the quota digest.
@@ -3484,6 +4106,10 @@ class Conversation:
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
+                    self._held_tool_outputs = []
+                    self._held_call_sigs = set()
+                    self._held_outputs_due = 0.0
+                    self._held_handoff_cancelling = False
                     self.view = view_after(messages, prefix_drifted=self.view.prefix_drifted)
                     if self.server is not None:
                         self.server.clear_completed()
@@ -3556,6 +4182,29 @@ class Conversation:
             raise self._fail(gen, "error", ProviderError(detail))
 
 
+REAPER_INTERVAL_SECONDS = 60.0  # background check cadence for idle warm children (#320)
+
+
+def _registry_reaper_loop(
+    reg_ref: weakref.ReferenceType[Registry],
+    stop_event: threading.Event,
+    interval: float,
+) -> None:
+    """Periodic daemon reaper using a weak reference so unclosed registries never leak threads."""
+    while not stop_event.wait(interval):
+        reg = reg_ref()
+        if reg is None:
+            return
+        try:
+            reaped = reg.reap_idle()
+            if reaped:
+                logger.info("acp-mcp reaper: closed %d idle conversation(s)", reaped)
+        except Exception as exc:  # noqa: BLE001 - daemon reaper must never die silently
+            logger.warning("acp-mcp reaper error: %s: %s", type(exc).__name__, exc)
+        finally:
+            del reg
+
+
 class Registry:
     """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped.
 
@@ -3571,20 +4220,44 @@ class Registry:
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
                  collect_window: float | None = None,
                  detach_long_calls: bool | None = None,
+                 warm_tool_text_prompt: bool | None = None,
+                 warm_tool_image_prompt: bool | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
-                 resume_scope: str = ""):
+                 resume_scope: str = "",
+                 reaper_interval: float = REAPER_INTERVAL_SECONDS):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
         self._collect_window = collect_window
         self._detach_long_calls = detach_long_calls
+        self._warm_tool_text_prompt = warm_tool_text_prompt
+        self._warm_tool_image_prompt = warm_tool_image_prompt
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
+        self._reaper_interval = max(0.0, float(reaper_interval))
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        self._reaper_finalizer = weakref.finalize(self, self._reaper_stop.set)
+
+    def _ensure_reaper_locked(self) -> None:
+        if self._reaper_interval <= 0.0:
+            return
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._reaper_stop.clear()
+        t = threading.Thread(
+            target=_registry_reaper_loop,
+            args=(weakref.ref(self), self._reaper_stop, self._reaper_interval),
+            name="acp-idle-reaper",
+            daemon=True,
+        )
+        t.start()
+        self._reaper_thread = t
 
     def _limits(self) -> tuple[float, int]:
         ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
@@ -3598,7 +4271,9 @@ class Registry:
             return Conversation("", self._spawn, stateless=True,
                                 max_failovers=self._max_failovers,
                                 collect_window=self._collect_window,
-                                detach_long_calls=self._detach_long_calls)
+                                detach_long_calls=self._detach_long_calls,
+                                warm_tool_text_prompt=self._warm_tool_text_prompt,
+                                warm_tool_image_prompt=self._warm_tool_image_prompt)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
@@ -3621,6 +4296,8 @@ class Registry:
                                   max_failovers=self._max_failovers,
                                   collect_window=self._collect_window,
                                   detach_long_calls=self._detach_long_calls,
+                                  warm_tool_text_prompt=self._warm_tool_text_prompt,
+                                  warm_tool_image_prompt=self._warm_tool_image_prompt,
                                   env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
                                   resume_scope=self._resume_scope)
@@ -3630,11 +4307,14 @@ class Registry:
                                                             max_failovers=self._max_failovers,
                                                             collect_window=self._collect_window,
                                                             detach_long_calls=self._detach_long_calls,
+                                                            warm_tool_text_prompt=self._warm_tool_text_prompt,
+                                                            warm_tool_image_prompt=self._warm_tool_image_prompt,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
                                                             resume_scope=self._resume_scope)
             elif self._env_source is not None:
                 conv._env_source = dict(self._env_source)
+            self._ensure_reaper_locked()
         if reaped:
             logger.info("acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
                         len(reaped), ttl, cap)
@@ -3652,11 +4332,44 @@ class Registry:
             max_failovers=self._max_failovers,
             collect_window=self._collect_window,
             detach_long_calls=self._detach_long_calls,
+            warm_tool_text_prompt=self._warm_tool_text_prompt,
+            warm_tool_image_prompt=self._warm_tool_image_prompt,
             env_source=env_source,
         )
 
+    def reap_idle(self, *, exclude_key: str | None = None, now: float | None = None) -> int:
+        """Close idle warm conversations whose age exceeds ``idle_ttl_seconds`` without racing live turns."""
+        ts = time.monotonic() if now is None else now
+        ttl, _cap = self._limits()
+        with self._lock:
+            idle_keys: list[str] = []
+            for k, conv in self._conversations.items():
+                if exclude_key is not None and k == exclude_key:
+                    continue
+                with conv.lock:
+                    reapable = (
+                        not conv.view.live
+                        and not conv.closed
+                        and not conv.handed
+                        and (ts - conv.last_used) > ttl
+                    )
+                if reapable:
+                    idle_keys.append(k)
+            reaped = [self._conversations.pop(k) for k in idle_keys]
+        for conv in reaped:
+            try:
+                conv.close()
+            except Exception as exc:  # noqa: BLE001 - keep reaping remaining entries
+                logger.warning("acp-mcp reaper close failed: %s: %s", type(exc).__name__, exc)
+        return len(reaped)
+
     def close_all(self) -> None:
+        self._reaper_stop.set()
         with self._lock:
             convs, self._conversations = list(self._conversations.values()), {}
+            reaper = self._reaper_thread
+            self._reaper_thread = None
+        if reaper is not None and reaper is not threading.current_thread():
+            reaper.join(timeout=1.0)
         for conv in convs:
             conv.close()

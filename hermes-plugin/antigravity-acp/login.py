@@ -224,6 +224,9 @@ def _child_env(*, isolated_home: str | None = None) -> dict[str, str]:
             else:
                 env.pop("HOMEDRIVE", None)
                 env.pop("HOMEPATH", None)
+        elif sys.platform == "darwin":
+            # On macOS, keep isolated-home unified CLI login off the host login Keychain (#182).
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     return env
 
 
