@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -376,40 +377,127 @@ def _parse_envelope(text: str) -> dict[str, Any] | None:
 
 
 _MODELS_SUFFIX_RE = re.compile(r"\s+models$", re.IGNORECASE)
-
-
 def _short_group(group_name: str) -> str:
     """Trim a trailing ' models' suffix from a group label; empty result keeps the original."""
     shortened = _MODELS_SUFFIX_RE.sub("", group_name, count=1).strip()
     return shortened or group_name
 
 
+def _short_window(window_name: str) -> str:
+    """Normalize verbose window tokens to compact forms (``weekly`` → ``7d``)."""
+    if window_name.lower() == "weekly":
+        return "7d"
+    return window_name
+
+
+def _bucket_display(bucket: Mapping[str, Any]) -> str:
+    raw = (str(bucket.get("window") or "").strip()
+           or str(bucket.get("name") or "").strip()
+           or str(bucket.get("id") or "").strip()
+           or "limit")
+    return _short_window(raw)
+
+
+def _window_sort_key(bucket: Mapping[str, Any]) -> int:
+    token = _bucket_display(bucket).lower()
+    if token == "5h":
+        return 0
+    if token == "7d":
+        return 1
+    return 2
+
+
+def _group_prefix(tag: str | None, group_name: str) -> str:
+    grp = _short_group(group_name) if group_name else ""
+    if tag and grp:
+        return f"{tag} ({grp})"
+    if tag:
+        return tag
+    return grp
+
+
 def _lane_windows(tag: str | None, group_name: str, bucket: Mapping[str, Any]) -> dict[str, Any] | None:
     """One measured bucket → prepared window dict (assembly types stay core-side)."""
     fraction = bucket.get("remaining_fraction")
-    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(fraction):
         return None
-    used_percent = max(0.0, min(100.0, (1.0 - float(fraction)) * 100.0))
-    display = (str(bucket.get("window") or "").strip()
-               or str(bucket.get("name") or "").strip()
-               or str(bucket.get("id") or "").strip()
-               or "limit")
-    grp = _short_group(group_name) if group_name else ""
-    if tag and grp:
-        label = f"{tag} · {grp} · {display}"
-    elif tag:
-        label = f"{tag} · {display}"
-    elif grp:
-        label = f"{grp} · {display}"
-    else:
-        label = display
+    used_percent = round(max(0.0, min(100.0, (1.0 - float(fraction)) * 100.0)), 4)
+    display = _bucket_display(bucket)
+    prefix = _group_prefix(tag, group_name)
+    label = f"{prefix} {display}" if prefix else display
+    reset_at = _parse_reset(bucket.get("reset_time"))
     return {
         "label": label,
-        "used_percent": round(used_percent, 4),
-        "reset_at": _parse_reset(bucket.get("reset_time")),
+        "used_percent": used_percent,
+        "reset_at": reset_at,
         "detail": str(bucket.get("description") or ""),
         "scope": "model",
     }
+
+
+def _format_inline_reset(reset):
+    """Render the gateway-local clock, retaining a date when it is not today."""
+    from datetime import datetime
+
+    local = reset.astimezone()
+    today = datetime.now().astimezone().date()
+    if local.date() == today:
+        fmt = "%H:%M"
+    elif local.year == today.year:
+        fmt = "%m/%d %H:%M"
+    else:
+        fmt = "%Y-%m-%d %H:%M"
+    zone = local.tzname() or local.strftime("UTC%z")
+    return f"{local.strftime(fmt)} {zone}"
+
+
+def _merge_group_window(
+    tag: str | None, group_name: str, buckets: list[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Collapse a model group's buckets into one bottleneck window row.
+
+    When ``7d`` is exhausted (displays as ``0% left``), ``5h`` is omitted so the
+    row shows only the exhausted ``7d`` window and its reset time. Otherwise the
+    tightest window stays at the end (where the UI appends ``: N% left``) and
+    sibling windows ride inline ahead of it (e.g. ``5h 91% / 7d``).
+    """
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    ordered = sorted(buckets, key=_window_sort_key)
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for bucket in ordered:
+        window = _lane_windows(tag, group_name, bucket)
+        if window is not None and (window["reset_at"] is None or window["reset_at"] > now):
+            entries.append((_bucket_display(bucket), window))
+    if not entries:
+        return None
+    weekly_exhausted = any(
+        display.lower() == "7d" and math.floor(100.0 - w["used_percent"] + 0.5) == 0
+        for display, w in entries
+    )
+    if weekly_exhausted:
+        entries = [(display, w) for display, w in entries if display.lower() != "5h"]
+        if not entries:
+            return None
+    if len(entries) == 1:
+        return entries[0][1]
+    primary_idx = max(range(len(entries)), key=lambda i: (entries[i][1]["used_percent"], i))
+    primary_display, primary_window = entries[primary_idx]
+    other_parts = []
+    for i, (display, w) in enumerate(entries):
+        if i == primary_idx:
+            continue
+        remaining = max(0, min(100, math.floor(100.0 - w["used_percent"] + 0.5)))
+        reset = w["reset_at"]
+        # Inline times identify the gateway zone; the desktop may use another zone.
+        when = f" resets {_format_inline_reset(reset)}" if reset else ""
+        other_parts.append(f"{display} {remaining}%{when}")
+    window_expr = " / ".join([*other_parts, primary_display])
+    prefix = _group_prefix(tag, group_name)
+    merged = dict(primary_window)
+    merged["label"] = f"{prefix} {window_expr}" if prefix else window_expr
+    return merged
 
 
 def _parse_reset(value: Any):
@@ -426,6 +514,30 @@ def _parse_reset(value: Any):
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _windows_from_data(tag: str | None, data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    windows = []
+    for group in data.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        group_name = str(group.get("name") or "").strip()
+        buckets = [b for b in (group.get("buckets") or []) if isinstance(b, dict)]
+        window = _merge_group_window(tag, group_name, buckets)
+        if window is not None:
+            windows.append(window)
+    return windows
+
+
+def _refresh_cached_windows(prepared: dict[str, Any], multi: bool) -> dict[str, Any]:
+    refreshed = dict(prepared)
+    raw = prepared.get("raw") or {}
+    if multi:
+        refreshed["windows"] = [window for tag, data in raw.get("lanes", {}).items()
+                                for window in _windows_from_data(tag, data)]
+    else:
+        refreshed["windows"] = _windows_from_data(None, raw)
+    return refreshed
 
 
 def _fetch_lane(
@@ -461,15 +573,7 @@ def _fetch_lane(
     if data is None:
         outcome["cause"] = "parse"
         return outcome
-    for group in data.get("groups") or []:
-        if not isinstance(group, dict):
-            continue
-        group_name = str(group.get("name") or "").strip()
-        for bucket in group.get("buckets") or []:
-            if isinstance(bucket, dict):
-                window = _lane_windows(tag, group_name, bucket)
-                if window is not None:
-                    outcome["windows"].append(window)
+    outcome["windows"] = _windows_from_data(tag, data)
     outcome["data"] = data
     return outcome
 
@@ -527,7 +631,7 @@ def prepare_usage_payload(
     now = time.monotonic()
     cached = _CACHE.get(cache_key)
     if cached is not None and cached[0] > now:
-        return dict(cached[1])
+        return _refresh_cached_windows(cached[1], multi)
 
     deadline = now + USAGE_BUDGET_S
     seen_tags: set[str] = set()
