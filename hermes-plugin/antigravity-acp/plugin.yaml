@@ -84,7 +84,12 @@ config_schema:
     type: bool
     default: false
     label: "Parked: warm follow-up for tool images"
-    description: "Opt-in (default off): when a Parked-MCP tool result (or /steer message during resume_held) carries inline images on an image-capable connection, answer the MCP call with a compact stub, wait for any sequential sibling tool calls to settle, then deliver the native ACP image blocks via a warm follow-up session/prompt on the same session instead of cold-replaying (#305). Fails closed back to cold replay if promptCapabilities.image is absent, cancel does not settle, or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_IMAGE_PROMPT=1." 
+    description: "Opt-in (default off): when a Parked-MCP tool result (or /steer message during resume_held) carries inline images on an image-capable connection, answer the MCP call with a compact stub, wait for any sequential sibling tool calls to settle, then deliver the native ACP image blocks via a warm follow-up session/prompt on the same session instead of cold-replaying (#305). Fails closed back to cold replay if promptCapabilities.image is absent, cancel does not settle, or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_IMAGE_PROMPT=1."
+  standby_warm:
+    type: bool
+    default: false
+    label: "Parked: pre-warm one standby child"
+    description: "Opt-in (default off): keep one background standby ACP child pre-warmed (spawn + initialize + session/new) for the active (model, thinking, tools_fp, scope) tuple to hide ~2s cold-start latency on new keyed conversations. Reuses idle_ttl_seconds and honors max_idle_warm (disabled when max_idle_warm=0); zero-tool and stateless/auxiliary calls are excluded. Disclosure: when enabled, keeps 1 extra idle ACP subprocess resident (~300-400 MB RSS) until claimed, mismatched, expired, or closed. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_STANDBY_WARM=1." 
   initialize_timeout_seconds:
     type: float
     default: 60.0

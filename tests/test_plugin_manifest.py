@@ -77,6 +77,7 @@ EXPECTED_CONFIG_SCHEMA_TYPES = {
     "detach_long_calls": "bool",
     "warm_tool_text_prompt": "bool",
     "warm_tool_image_prompt": "bool",
+    "standby_warm": "bool",
     "initialize_timeout_seconds": "float",
     "discovery_ttl_seconds": "float",
     "max_failovers": "int",

@@ -696,6 +696,27 @@ def warm_tool_image_prompt(
     )
 
 
+STANDBY_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STANDBY_WARM"
+
+
+def standby_warm(
+    *,
+    default: bool = False,
+    source_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Opt-in (default off, issue #319): pre-warm one background standby ACP child for new conversations.
+
+    Resolved via ``HERMES_ANTIGRAVITY_ACP_MCP_STANDBY_WARM`` (``"1"`` enables)
+    > ``config.yaml`` ``standby_warm`` > ``default`` (``False``).
+    """
+    return resolve_bool_flag(
+        "standby_warm",
+        STANDBY_WARM_ENV,
+        default=default,
+        source_env=source_env,
+    )
+
+
 def collapse_effort_models() -> bool:
     """Opt-out (default on, issue #185): present ``<base>-<level>`` sibling model ids as one ``<base>`` row.
 

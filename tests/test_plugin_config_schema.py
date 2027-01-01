@@ -687,6 +687,46 @@ def test_warm_tool_image_prompt_defaults_off_and_honors_config_and_env(monkeypat
     assert pc.warm_tool_image_prompt(source_env={env_key: "1"}) is True
 
 
+def test_standby_warm_defaults_off_and_honors_config_and_env(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "hermes"
+    _clear_acp_env(monkeypatch)
+    _load_standalone_parked(monkeypatch, home)
+    pc = sys.modules["antigravity_acp_mcp.plugin_config"]
+
+    assert pc.standby_warm() is False
+
+    cfg = _write_config(
+        home,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        standby_warm: true\n",
+    )
+    assert pc.standby_warm() is True
+
+    _bump_write(
+        cfg,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        standby_warm: false\n",
+    )
+    assert pc.standby_warm() is False
+
+    env_key = "HERMES_ANTIGRAVITY_ACP_MCP_STANDBY_WARM"
+    monkeypatch.setenv(env_key, "1")
+    assert pc.standby_warm() is True
+    monkeypatch.setenv(env_key, "0")
+    assert pc.standby_warm() is False
+    monkeypatch.setenv(env_key, "false")
+    assert pc.standby_warm() is False
+    monkeypatch.setenv(env_key, "off")
+    assert pc.standby_warm() is False
+    assert pc.standby_warm(source_env={env_key: "1"}) is True
+
+
 def test_resolve_int_accepts_whole_number_float_and_rejects_fractional(
     monkeypatch, tmp_path
 ) -> None:

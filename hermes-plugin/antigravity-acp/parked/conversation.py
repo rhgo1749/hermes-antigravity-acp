@@ -2046,6 +2046,431 @@ def _render_detached_prompts(
     return _render_held_prompts(items, imgs, fence, preamble=DETACHED_PREAMBLE)
 
 
+STANDBY_REFILL_DELAY_SECONDS = 0.6  # brief settle pause after open/resume before background pre-warm (#319)
+
+
+class _CallbackRelay:
+    """Thread-safe rebound callback holder for a pre-warmed standby MCP server + permission gate."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._on_call: Callable[[ParkedCall], None] | None = None
+        self._on_deadline: Callable[[ParkedCall], None] | None = None
+        self._on_foreign: Callable[[Any], None] | None = None
+
+    def bind(
+        self,
+        *,
+        on_call: Callable[[ParkedCall], None],
+        on_deadline: Callable[[ParkedCall], None],
+        on_foreign: Callable[[Any], None],
+    ) -> None:
+        with self._lock:
+            self._on_call = on_call
+            self._on_deadline = on_deadline
+            self._on_foreign = on_foreign
+
+    def on_call(self, call: ParkedCall) -> None:
+        with self._lock:
+            fn = self._on_call
+        if fn is not None:
+            fn(call)
+        else:
+            call.answer("standby session not claimed", is_error=True)
+
+    def on_deadline(self, call: ParkedCall) -> None:
+        with self._lock:
+            fn = self._on_deadline
+        if fn is not None:
+            fn(call)
+
+    def on_foreign(self, update: Any) -> None:
+        with self._lock:
+            fn = self._on_foreign
+        if fn is not None:
+            fn(update)
+
+
+class _StandbyEntry:
+    """One pre-warmed (spawn + initialize + session/new) ACP session ready for immediate handoff."""
+
+    def __init__(
+        self,
+        *,
+        conn: AcpConnection,
+        cwd: str,
+        server: ParkedMcpServer,
+        gate: PermissionGate,
+        relay: _CallbackRelay,
+        session: AcpSession,
+        tools_fp: str,
+        model_key: str,
+        req_model: str,
+        env_scope: str,
+        created_at: float,
+    ) -> None:
+        self.conn = conn
+        self.cwd = cwd
+        self.server = server
+        self.gate = gate
+        self.relay = relay
+        self.session = session
+        self.tools_fp = tools_fp
+        self.model_key = model_key
+        self.req_model = req_model
+        self.env_scope = env_scope
+        self.created_at = created_at
+        self._closed = False
+
+    def match_key(self) -> tuple[str, str, str, str]:
+        return (self.tools_fp, self.model_key, self.req_model, self.env_scope)
+
+    def is_healthy(self, now: float, ttl: float) -> bool:
+        if self._closed or ttl <= 0.0 or (now - self.created_at) > ttl:
+            return False
+        return not (getattr(self.conn, "exited", False) or getattr(self.conn, "closed", False))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.server.retire()
+            self.server.close()
+        except Exception:
+            pass
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.cwd, ignore_errors=True)
+
+
+class _StandbyPool:
+    """Opt-in single-slot background pre-warmer owned by Registry (issue #319).
+
+    Hides ~2s cold open latency (spawn + initialize + session/new) on new keyed
+    conversations while preserving ``--process-per-session`` isolation. Reuses
+    ``idle_ttl_seconds`` and honors ``max_idle_warm`` (disabled when ``<= 0``).
+    Zero-tool and stateless/auxiliary calls are excluded.
+    """
+
+    def __init__(
+        self,
+        spawn: Callable[..., AcpConnection],
+        *,
+        limits_provider: Callable[[], tuple[float, int]],
+        enabled_override: bool | None = None,
+        env_source: Mapping[str, str] | None = None,
+        refill_delay: float = STANDBY_REFILL_DELAY_SECONDS,
+    ) -> None:
+        self._spawn = spawn
+        self._limits_provider = limits_provider
+        try:
+            sig = inspect.signature(spawn)
+            self._spawn_accepts_model = (
+                "model" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._spawn_accepts_model = False
+        self._enabled_override = bool(enabled_override) if enabled_override is not None else None
+        self._env_source = dict(env_source) if env_source is not None else None
+        self._refill_delay = max(0.0, float(refill_delay))
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._closed = False
+        self._slot: _StandbyEntry | None = None
+        self._epoch = 0
+        self._inflight_key: tuple[str, str, str, str] | None = None
+        self._inflight_done: threading.Event | None = None
+        self._inflight_wake: threading.Event | None = None
+        self._worker: threading.Thread | None = None
+
+    def set_env_source(self, env_source: Mapping[str, str] | None) -> None:
+        with self._lock:
+            self._env_source = dict(env_source) if env_source is not None else None
+
+    def _is_enabled(self) -> bool:
+        if self._enabled_override is not None:
+            enabled = self._enabled_override
+        else:
+            with self._lock:
+                env = self._env_source
+            enabled = _plugin_config.standby_warm(source_env=env)
+        if not enabled:
+            return False
+        ttl, cap = self._limits_provider()
+        return ttl > 0.0 and cap > 0
+
+    def _pop_slot_locked(
+        self, *, key: tuple[str, str, str, str], ts: float, ttl: float
+    ) -> tuple[_StandbyEntry | None, _StandbyEntry | None]:
+        """Return ``(claimed, stale_to_close)``; mismatched or unhealthy slots are always reaped."""
+        slot = self._slot
+        if slot is None:
+            return None, None
+        if not slot.is_healthy(ts, ttl):
+            self._slot = None
+            return None, slot
+        if slot.match_key() == key:
+            self._slot = None
+            return slot, None
+        # Mismatch on (tools_fp, model/thinking, req_model, env_scope): reap immediately so no stale child lingers.
+        self._slot = None
+        return None, slot
+
+    def claim(
+        self,
+        *,
+        tools_fp: str,
+        model_key: str,
+        req_model: str,
+        env_scope: str,
+        now: float | None = None,
+        cancel_token: threading.Event | None = None,
+        wait_inflight: bool = True,
+        max_wait_seconds: float = 6.0,
+    ) -> _StandbyEntry | None:
+        if not self._is_enabled():
+            self.reap_expired(now=now)
+            return None
+        ts = time.monotonic() if now is None else now
+        ttl, _cap = self._limits_provider()
+        key = (tools_fp, model_key, req_model, env_scope)
+        wait_done: threading.Event | None = None
+        wake_ev: threading.Event | None = None
+        with self._lock:
+            claimed, stale = self._pop_slot_locked(key=key, ts=ts, ttl=ttl)
+            if (
+                claimed is None
+                and wait_inflight
+                and not self._closed
+                and self._inflight_key == key
+                and self._inflight_done is not None
+            ):
+                wait_done = self._inflight_done
+                wake_ev = self._inflight_wake
+        if stale is not None:
+            stale.close()
+        if claimed is not None or wait_done is None:
+            return claimed
+        if wake_ev is not None:
+            wake_ev.set()
+        deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+        while not wait_done.is_set():
+            if self._closed or (cancel_token is not None and cancel_token.is_set()):
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            wait_done.wait(min(0.05, rem))
+        if self._closed or (cancel_token is not None and cancel_token.is_set()):
+            return None
+        ts2 = time.monotonic() if now is None else now
+        with self._lock:
+            claimed2, stale2 = self._pop_slot_locked(key=key, ts=ts2, ttl=ttl)
+        if stale2 is not None:
+            stale2.close()
+        return claimed2
+
+    def schedule_refill(
+        self,
+        *,
+        tools: list[dict[str, Any]] | None,
+        tools_fp: str,
+        model: str | None,
+        thinking: str | None,
+        req_model: str,
+        env_scope: str,
+        call_deadline: float,
+    ) -> None:
+        if not tools or not self._is_enabled():
+            return
+        ttl, cap = self._limits_provider()
+        if ttl <= 0.0 or cap <= 0:
+            return
+        model_key = f"{model or ''}|{thinking or ''}"
+        key = (tools_fp, model_key, req_model, env_scope)
+        tools_copy = list(tools)
+        now = time.monotonic()
+        stale_mismatch: _StandbyEntry | None = None
+        with self._lock:
+            if self._closed:
+                return
+            if self._slot is not None:
+                if self._slot.is_healthy(now, ttl) and self._slot.match_key() == key:
+                    return
+                stale_mismatch, self._slot = self._slot, None
+            if self._inflight_key == key:
+                return
+            self._epoch += 1
+            my_epoch = self._epoch
+            self._inflight_key = key
+            done_ev = threading.Event()
+            wake_ev = threading.Event()
+            prev_wake = self._inflight_wake
+            self._inflight_done = done_ev
+            self._inflight_wake = wake_ev
+            if prev_wake is not None:
+                prev_wake.set()
+
+            def warm_worker() -> None:
+                entry: _StandbyEntry | None = None
+                stale_old: _StandbyEntry | None = None
+                cwd: str | None = None
+                conn: AcpConnection | None = None
+                server: ParkedMcpServer | None = None
+                session: AcpSession | None = None
+                try:
+                    if self._refill_delay > 0.0:
+                        wake_ev.wait(self._refill_delay)
+                        if self._stop.is_set():
+                            return
+                    with self._lock:
+                        if self._closed or self._epoch != my_epoch:
+                            return
+                    with _acp_open_guard():
+                        with self._lock:
+                            if self._closed or self._epoch != my_epoch:
+                                return
+                        cwd = _make_acp_cwd()
+                        if self._spawn_accepts_model:
+                            conn = self._spawn("", cwd, model=req_model or None)
+                        else:
+                            conn = self._spawn("", cwd)
+                        relay = _CallbackRelay()
+                        server = ParkedMcpServer(
+                            mcp_tools(tools_copy),
+                            relay.on_call,
+                            deadline=call_deadline,
+                            on_deadline=relay.on_deadline,
+                        ).start()
+                        gate = PermissionGate(
+                            server.server_name,
+                            server.tool_names,
+                            on_foreign_tool_call=relay.on_foreign,
+                            on_our_tool_completed=server.mark_completed,
+                            schema_read_root_provider=lambda c=conn: getattr(c, "child_home", None),
+                        )
+                        session = new_session(
+                            conn,
+                            mcp_server=server.acp_mcp_server_config(),
+                            gate=gate,
+                            model=model,
+                            thinking=thinking,
+                        )
+                        entry = _StandbyEntry(
+                            conn=conn,
+                            cwd=cwd,
+                            server=server,
+                            gate=gate,
+                            relay=relay,
+                            session=session,
+                            tools_fp=tools_fp,
+                            model_key=model_key,
+                            req_model=req_model,
+                            env_scope=env_scope,
+                            created_at=time.monotonic(),
+                        )
+                    cur_ttl, cur_cap = self._limits_provider()
+                    discard = False
+                    with self._lock:
+                        if (
+                            self._closed
+                            or self._epoch != my_epoch
+                            or cur_cap <= 0
+                            or not entry.is_healthy(time.monotonic(), cur_ttl)
+                        ):
+                            discard = True
+                        else:
+                            stale_old, self._slot = self._slot, entry
+                    if discard:
+                        entry.close()
+                    else:
+                        logger.info(
+                            "acp-mcp standby: warmed slot model=%s thinking=%s",
+                            model or "-",
+                            thinking or "-",
+                        )
+                    if stale_old is not None:
+                        stale_old.close()
+                except Exception as exc:  # noqa: BLE001 - background pre-warm must never disrupt callers
+                    logger.debug("acp-mcp standby warm skipped: %s: %s", type(exc).__name__, exc)
+                    if entry is not None:
+                        entry.close()
+                    else:
+                        if server is not None:
+                            try:
+                                server.retire()
+                                server.close()
+                            except Exception:
+                                pass
+                        if session is not None:
+                            try:
+                                session.close()
+                            except Exception:
+                                pass
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                        if cwd is not None:
+                            shutil.rmtree(cwd, ignore_errors=True)
+                finally:
+                    with self._lock:
+                        if self._epoch == my_epoch and self._inflight_key == key:
+                            self._inflight_key = None
+                            if self._inflight_done is done_ev:
+                                self._inflight_done = None
+                            if self._inflight_wake is wake_ev:
+                                self._inflight_wake = None
+                    done_ev.set()
+
+            t = threading.Thread(target=warm_worker, name="acp-standby-warm", daemon=True)
+            self._worker = t
+            t.start()
+        if stale_mismatch is not None:
+            stale_mismatch.close()
+
+    def reap_expired(self, *, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        ttl, cap = self._limits_provider()
+        stale: _StandbyEntry | None = None
+        with self._lock:
+            if self._slot is not None and (cap <= 0 or not self._slot.is_healthy(ts, ttl)):
+                stale, self._slot = self._slot, None
+        if stale is not None:
+            stale.close()
+            return 1
+        return 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._epoch += 1
+            self._inflight_key = None
+            wake_ev, self._inflight_wake = self._inflight_wake, None
+            done_ev, self._inflight_done = self._inflight_done, None
+            slot, self._slot = self._slot, None
+            worker = self._worker
+            self._worker = None
+        self._stop.set()
+        if wake_ev is not None:
+            wake_ev.set()
+        if done_ev is not None:
+            done_ev.set()
+        if slot is not None:
+            slot.close()
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=1.0)
+
+
 class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
@@ -2061,11 +2486,13 @@ class Conversation:
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
-                 resume_scope: str = ""):
+                 resume_scope: str = "",
+                 standby: _StandbyPool | None = None):
         self.key = key
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
+        self._standby = standby if not stateless else None
         self._ckpt_persisted = False
         self._spawn = spawn  # (key, cwd[, model=...]) -> started + initialized AcpConnection
         try:
@@ -3130,6 +3557,17 @@ class Conversation:
             server.close()
             session.close()
             raise abort
+        if self._standby is not None and not self.stateless and tools:
+            req_model = _mux_model_env_value(model) if self._spawn_accepts_model else ""
+            self._standby.schedule_refill(
+                tools=tools,
+                tools_fp=tools_fp,
+                model=model,
+                thinking=thinking,
+                req_model=req_model,
+                env_scope=self._resume_scope,
+                call_deadline=self.call_deadline,
+            )
         return None
 
     def cancel(self, token: threading.Event | None = None) -> None:
@@ -3310,40 +3748,71 @@ class Conversation:
         """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
         open_exc: Exception | None = None
         session: AcpSession | None = None
-        with _acp_open_guard():
+        conn: AcpConnection | None = None
+        server: ParkedMcpServer | None = None
+        standby_entry: _StandbyEntry | None = None
+        standby_hit = False
+        req_model = _mux_model_env_value(model) if self._spawn_accepts_model else ""
+        model_key = f"{model or ''}|{thinking or ''}"
+
+        if self._standby is not None and not self.stateless and tools:
             with self.lock:
-                cancelled = token.is_set() or self.closed
-                superseded = self.gen != gen
-            if cancelled:
-                raise CancelledByUser("request cancelled while waiting for ACP open lock")
-            if superseded:
-                raise ProviderError("superseded while waiting for ACP open lock")
-            conn = self._connection(model)
-            server_name = _stable_mcp_server_name(self.key) if self.key and not self.stateless else None
-            server = ParkedMcpServer(
-                mcp_tools(tools),
-                lambda call: self._on_call(gen, call),
-                deadline=self.call_deadline,
-                on_deadline=lambda call: self._on_deadline(gen, call),
-                server_name=server_name,
-            ).start()
-            gate = PermissionGate(server.server_name, server.tool_names,
-                                  on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
-                                  on_our_tool_completed=server.mark_completed,
-                                  schema_read_root_provider=lambda: getattr(conn, "child_home", None))
-            try:
-                session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
-                                      thinking=thinking)
-            except Exception as exc:
-                open_exc = exc
+                can_claim = self.conn is None and not self.closed and not token.is_set() and self.gen == gen
+            if can_claim:
+                cand = self._standby.claim(
+                    tools_fp=tools_fp,
+                    model_key=model_key,
+                    req_model=req_model,
+                    env_scope=self._resume_scope,
+                    cancel_token=token,
+                )
+                if cand is not None:
+                    if token.is_set() or self.closed or self.gen != gen:
+                        cand.close()
+                        raise CancelledByUser("request cancelled while claiming standby ACP session")
+                    standby_entry = cand
+                    conn = cand.conn
+                    server = cand.server
+                    session = cand.session
+                    standby_hit = True
+
+        if not standby_hit:
+            with _acp_open_guard():
+                with self.lock:
+                    cancelled = token.is_set() or self.closed
+                    superseded = self.gen != gen
+                if cancelled:
+                    raise CancelledByUser("request cancelled while waiting for ACP open lock")
+                if superseded:
+                    raise ProviderError("superseded while waiting for ACP open lock")
+                conn = self._connection(model)
+                server_name = _stable_mcp_server_name(self.key) if self.key and not self.stateless else None
+                server = ParkedMcpServer(
+                    mcp_tools(tools),
+                    lambda call: self._on_call(gen, call),
+                    deadline=self.call_deadline,
+                    on_deadline=lambda call: self._on_deadline(gen, call),
+                    server_name=server_name,
+                ).start()
+                gate = PermissionGate(server.server_name, server.tool_names,
+                                      on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
+                                      on_our_tool_completed=server.mark_completed,
+                                      schema_read_root_provider=lambda: getattr(conn, "child_home", None))
+                try:
+                    session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
+                                          thinking=thinking)
+                except Exception as exc:
+                    open_exc = exc
         if open_exc is not None:
             exc = open_exc
             with self.lock:
                 if self.conn is conn:
                     self._conn_sessions += 1
+            assert server is not None
             server.close()
             failure = _provider_failure_class(exc)
             if failure in ("model-unsupported", "quota", "auth", "replay-suppressed"):
+                assert conn is not None
                 self._drop_failed_connection(conn)
             if failure == "model-unsupported":
                 raise _OpenFailure(
@@ -3361,22 +3830,36 @@ class Conversation:
                     ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
                 ) from None
             raise open_exc
-        assert session is not None
+        assert session is not None and server is not None and conn is not None
         abort: BaseException | None = None
+        old_owned_cwd: str | None = None
         with self.lock:
-            if self.conn is conn:
+            if not standby_hit and self.conn is conn:
                 self._conn_sessions += 1
-            if self.gen != gen or token.is_set():  # cancelled or superseded while opening
-                abort = CancelledByUser("request cancelled") if token.is_set() else ProviderError(
+            if self.gen != gen or token.is_set() or self.closed:  # cancelled or superseded while opening
+                abort = CancelledByUser("request cancelled") if (token.is_set() or self.closed) else ProviderError(
                     "superseded by a newer request")
             else:
+                if standby_entry is not None:
+                    standby_entry.relay.bind(
+                        on_call=lambda call: self._on_call(gen, call),
+                        on_deadline=lambda call: self._on_deadline(gen, call),
+                        on_foreign=lambda _u: self.events.put((gen, "foreign", None)),
+                    )
+                    if self._owns_cwd and self.cwd and self.cwd != standby_entry.cwd:
+                        old_owned_cwd = self.cwd
+                    self.cwd = standby_entry.cwd
+                    self._owns_cwd = True
+                    self.conn = conn
+                    self._conn_model = standby_entry.req_model
+                    self._conn_sessions = 1
                 self.server, self.session = server, session
                 self._rebind_session_usage(
                     session,
                     self._turn_session_id,
                     getattr(session, "effective_model", None) or self._turn_model or "antigravity-acp",
                 )
-                self.tools_fp, self.model = tools_fp, f"{model or ''}|{thinking or ''}"
+                self.tools_fp, self.model = tools_fp, model_key
                 self.guard, self.guard_refusals, self._detached_guard = trailing_tool_round(messages), 0, set()
                 self.view = _inflight_view(messages)
                 self.images = _Images()
@@ -3389,14 +3872,34 @@ class Conversation:
                     messages, self.images, self.fence, self._seen_sys_msgs,
                     routing_note=BRIDGE_TOOL_ROUTING_NOTE if server.tool_names else NO_TOOLS_ROUTING_NOTE)
                 self._pending_prompts = prompts[1:]
-                logger.info("acp-mcp open: model=%s thinking=%s images=%d", model or "-", thinking or "-",
-                            sum(1 for part in prompts for b in part if b.get("type") == "image"))
+                logger.info(
+                    "acp-mcp open: model=%s thinking=%s images=%d standby=%s",
+                    model or "-",
+                    thinking or "-",
+                    sum(1 for part in prompts for b in part if b.get("type") == "image"),
+                    "hit" if standby_hit else "cold",
+                )
                 self._start_prompt(gen, prompts[0])
+        if old_owned_cwd is not None:
+            shutil.rmtree(old_owned_cwd, ignore_errors=True)
         if abort is not None:
-            server.retire()
-            server.close()
-            session.close()  # outside self.lock: session/close may wait on agy
+            if standby_entry is not None:
+                standby_entry.close()
+            else:
+                server.retire()
+                server.close()
+                session.close()  # outside self.lock: session/close may wait on agy
             raise abort
+        if self._standby is not None and not self.stateless and tools:
+            self._standby.schedule_refill(
+                tools=tools,
+                tools_fp=tools_fp,
+                model=model,
+                thinking=thinking,
+                req_model=req_model,
+                env_scope=self._resume_scope,
+                call_deadline=self.call_deadline,
+            )
 
     def _start_prompt(self, gen: int, blocks: list[dict[str, Any]]) -> None:  # lock held
         session = self.session
@@ -4255,7 +4758,9 @@ class Registry:
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = "",
-                 reaper_interval: float = REAPER_INTERVAL_SECONDS):
+                 reaper_interval: float = REAPER_INTERVAL_SECONDS,
+                 standby_warm: bool | None = None,
+                 standby_refill_delay: float = STANDBY_REFILL_DELAY_SECONDS):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
@@ -4269,6 +4774,13 @@ class Registry:
         self._resume_scope = str(resume_scope or "").strip()
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
+        self._standby = _StandbyPool(
+            spawn,
+            limits_provider=self._limits,
+            enabled_override=standby_warm,
+            env_source=self._env_source,
+            refill_delay=standby_refill_delay,
+        )
         self._reaper_interval = max(0.0, float(reaper_interval))
         self._reaper_stop = threading.Event()
         self._reaper_thread: threading.Thread | None = None
@@ -4306,6 +4818,7 @@ class Registry:
                                 warm_tool_image_prompt=self._warm_tool_image_prompt)
         now = time.monotonic()
         ttl, cap = self._limits()
+        self._standby.reap_expired(now=now)
         with self._lock:
             idle = [k for k, c in self._conversations.items()
                     if k != key and not c.live and not c.closed and now - c.last_used > ttl]
@@ -4330,7 +4843,8 @@ class Registry:
                                   warm_tool_image_prompt=self._warm_tool_image_prompt,
                                   env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
-                                  resume_scope=self._resume_scope)
+                                  resume_scope=self._resume_scope,
+                                  standby=self._standby)
                 self._conversations[key] = conv
             elif conv is None:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
@@ -4341,7 +4855,8 @@ class Registry:
                                                             warm_tool_image_prompt=self._warm_tool_image_prompt,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
-                                                            resume_scope=self._resume_scope)
+                                                            resume_scope=self._resume_scope,
+                                                            standby=self._standby)
             elif self._env_source is not None:
                 conv._env_source = dict(self._env_source)
             self._ensure_reaper_locked()
@@ -4371,6 +4886,7 @@ class Registry:
         """Close idle warm conversations whose age exceeds ``idle_ttl_seconds`` without racing live turns."""
         ts = time.monotonic() if now is None else now
         ttl, _cap = self._limits()
+        self._standby.reap_expired(now=ts)
         with self._lock:
             idle_keys: list[str] = []
             for k, conv in self._conversations.items():
@@ -4395,6 +4911,7 @@ class Registry:
 
     def close_all(self) -> None:
         self._reaper_stop.set()
+        self._standby.close()
         with self._lock:
             convs, self._conversations = list(self._conversations.values()), {}
             reaper = self._reaper_thread
