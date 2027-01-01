@@ -461,6 +461,22 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
         for item in raw_seen[:_MAX_SEEN_SYS_DIGESTS]:
             if isinstance(item, str) and len(item) == 64:
                 seen_sys_msgs.append(item)
+    raw_durable_fp = str(raw.get("durable_prefix_fp") or "").strip().lower()
+    durable_prefix_fp = (
+        raw_durable_fp
+        if len(raw_durable_fp) == 64 and all(c in "0123456789abcdef" for c in raw_durable_fp)
+        else ""
+    )
+    raw_img_hashes = raw.get("prefix_image_hashes")
+    prefix_image_hashes: list[str] = []
+    if isinstance(raw_img_hashes, list):
+        for item in raw_img_hashes[:256]:
+            if (
+                isinstance(item, str)
+                and len(item) == 16
+                and all(c in "0123456789abcdef" for c in item.lower())
+            ):
+                prefix_image_hashes.append(item.lower())
     raw_server_name = raw.get("mcp_server_name")
     mcp_server_name = ""
     if isinstance(raw_server_name, str):
@@ -487,6 +503,10 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
         "seen_sys_msgs": seen_sys_msgs,
         "updated_at": float(updated_at),
     }
+    if durable_prefix_fp:
+        entry["durable_prefix_fp"] = durable_prefix_fp
+    if prefix_image_hashes:
+        entry["prefix_image_hashes"] = prefix_image_hashes
     if mcp_server_name:
         entry["mcp_server_name"] = mcp_server_name
     return entry

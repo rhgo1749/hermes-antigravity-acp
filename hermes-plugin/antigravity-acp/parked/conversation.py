@@ -93,6 +93,9 @@ from .matcher import (
     audios,
     canonical_args,
     classify,
+    collect_image_hashes_from_seen,
+    disk_prefix_matches,
+    durable_fingerprint_from_seen,
     explain_mismatch,
     fingerprint,
     images,
@@ -2305,9 +2308,14 @@ class Conversation:
         resume_ckpt: dict[str, Any] | None = None
         invalidate_ckpt = False
         pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        pruned_dir = (
+            Path(self._env_source["HERMES_HOME"]).expanduser() / "cache" / "pruned"
+            if self._env_source and str(self._env_source.get("HERMES_HOME") or "").strip()
+            else None
+        )
         with self.lock:
-            decision = classify(messages, self.view, tools)
-            why = ""
+            decision = classify(messages, self.view, tools, pruned_dir=pruned_dir)
+            why = decision.reason
             if (
                 only is None
                 and decision.kind == "replay"
@@ -2319,16 +2327,22 @@ class Conversation:
             ):
                 msgs_clean = [m for m in messages if isinstance(m, dict)]
                 ckpt_consumed = int(disk_ckpt["consumed"])
-                if (
-                    disk_ckpt["tools_fp"] == tools_digest
-                    and 0 < ckpt_consumed < len(msgs_clean)
-                    and fingerprint(msgs_clean[:ckpt_consumed]) == disk_ckpt["prefix_fp"]
-                ):
-                    cand_delta = msgs_clean[ckpt_consumed:]
-                    if any(m.get("role") == "user" for m in cand_delta):
-                        decision.kind = "disk_resume"
-                        resume_ckpt = disk_ckpt
-                        resume_delta = cand_delta
+                if disk_ckpt["tools_fp"] == tools_digest and 0 < ckpt_consumed < len(msgs_clean):
+                    disk_ok, disk_durable = disk_prefix_matches(
+                        msgs_clean[:ckpt_consumed],
+                        expected_prefix_fp=disk_ckpt["prefix_fp"],
+                        expected_durable_fp=str(disk_ckpt.get("durable_prefix_fp") or ""),
+                        expected_image_hashes=disk_ckpt.get("prefix_image_hashes") or (),
+                        pruned_dir=pruned_dir,
+                    )
+                    if disk_ok:
+                        cand_delta = msgs_clean[ckpt_consumed:]
+                        if any(m.get("role") == "user" for m in cand_delta):
+                            decision.kind = "disk_resume"
+                            resume_ckpt = disk_ckpt
+                            resume_delta = cand_delta
+                            if disk_durable:
+                                logger.info("acp-mcp disk_resume: matched via verified durable prefix hash")
             if decision.kind == "continue" and tools_fp != self.tools_fp:
                 decision.kind, why = "replay", "tool list changed"  # fixed per session
             elif decision.kind == "continue" and f"{model or ''}|{thinking or ''}" != self.model:
@@ -2347,6 +2361,12 @@ class Conversation:
                 raise ProviderError("duplicate tool-result request while the step it answers is still running")
             if decision.kind == "resume_held" and (self.session is None or not self.handed):
                 decision.kind = "replay"  # no session, or the held calls were already answered
+            if decision.pruned_compatible and decision.kind in ("continue", "resume_held", "supersede"):
+                logger.info(
+                    "acp-mcp: reconciled %d verified pruned/evicted/deduped prefix row(s) on %s",
+                    decision.pruned_compatible,
+                    decision.kind,
+                )
             if (
                 self.view.live
                 and not self.stateless
@@ -4129,6 +4149,16 @@ class Conversation:
                             "consumed": self.view.consumed,
                             "prefix_fp": self.view.prefix_fp,
                             "prefix_drifted": self.view.prefix_drifted,
+                            "durable_prefix_fp": durable_fingerprint_from_seen(
+                                self.view.seen,
+                                resolve_archives=True,
+                                pruned_dir=(
+                                    Path(self._env_source["HERMES_HOME"]).expanduser() / "cache" / "pruned"
+                                    if self._env_source and str(self._env_source.get("HERMES_HOME") or "").strip()
+                                    else None
+                                ),
+                            ),
+                            "prefix_image_hashes": collect_image_hashes_from_seen(self.view.seen)[:256],
                             "tools_fp": hashlib.sha256(self.tools_fp.encode("utf-8")).hexdigest(),
                             "model": self.model,
                             "effective_model": self.session.effective_model,
