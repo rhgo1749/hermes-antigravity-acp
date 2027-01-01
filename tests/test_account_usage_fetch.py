@@ -204,33 +204,133 @@ def test_nonfinite_fractions_are_rejected():
         assert AAF._lane_windows(None, "G", {"remaining_fraction": value}) is None
 
 
-def test_cached_raw_reparsed_after_either_window_expires(tmp_path, monkeypatch):
+def test_cache_refetches_when_any_cached_window_resets(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
 
     declared, _, _ = _fixture(tmp_path, lanes=(("lane-a",),))
-    envelope = json.loads(_fake_envelope())
-    buckets = envelope["command"]["data"]["groups"][0]["buckets"]
-    now = datetime.now(timezone.utc)
-    original_parse = AAF._parse_reset
-    shift = [0]
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    parse_reset = AAF._parse_reset
     def shifted_parse(value):
-        parsed = original_parse(value)
-        return parsed - timedelta(seconds=shift[0]) if parsed else None
+        parsed = parse_reset(value)
+        return parsed - timedelta(seconds=clock[0] - 100) if parsed else None
     monkeypatch.setattr(AAF, "_parse_reset", shifted_parse)
-    for expired_index in (0, 1):
-        shift[0] = 0
+    now = datetime.now(timezone.utc)
+    for reset_indexes in ((0,), (1,), (0, 1)):
+        clock[0] = 100.0
+        envelope = json.loads(_fake_envelope())
+        buckets = envelope["command"]["data"]["groups"][0]["buckets"]
         for i, bucket in enumerate(buckets):
-            bucket["reset_time"] = (now + timedelta(seconds=10 if i == expired_index else 120)).isoformat()
-        rec = _SpawnRecorder(lambda n, env: _FakeProc(0, json.dumps(envelope)))
+            bucket["reset_time"] = (now + timedelta(seconds=10 if i in reset_indexes else 120)).isoformat()
+        rec = _SpawnRecorder(lambda n, env: _FakeProc(
+            0, json.dumps(envelope) if n == 1 else _fake_envelope(0.4, 0.9)))
         monkeypatch.setattr(AAF, "_spawn_usage", rec)
         AAF.clear_usage_cache()
-        first = AAF.prepare_usage_payload(declared)
-        assert " / " in first["windows"][0]["label"]
-        shift[0] = 20
-        second = AAF.prepare_usage_payload(declared)
-        assert " / " not in second["windows"][0]["label"]
-        assert second["windows"][0]["label"].endswith("5h" if expired_index == 0 else "7d")
+        assert AAF.prepare_usage_payload(declared) is not None
+        clock[0] += 5
+        assert AAF.prepare_usage_payload(declared) is not None
         assert len(rec.calls) == 1
+        clock[0] += 6
+        refreshed = AAF.prepare_usage_payload(declared)
+        assert refreshed["windows"][0]["used_percent"] == 60.0
+        assert len(rec.calls) == 2  # reset, not the 90-second TTL, caused a fetch
+
+
+def test_reset_during_lane_fetch_forces_next_request_to_refetch(tmp_path, monkeypatch):
+    import datetime as datetime_module
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    real_datetime = datetime_module.datetime
+    start = real_datetime(2030, 1, 1, tzinfo=timezone.utc)
+    clock = [0.0]
+
+    class FakeDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = start + datetime_module.timedelta(seconds=clock[0])
+            if clock[0] == 0:
+                clock[0] = 2.0  # time passes after sampling the wall clock
+            return current
+
+    class SequentialExecutor:
+        def __init__(self, max_workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, fn, *args):
+            future = Future()
+            future.set_result(fn(*args))
+            return future
+
+    monkeypatch.setattr(datetime_module, "datetime", FakeDatetime)
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: 100.0 + clock[0]))
+    monkeypatch.setattr(AAF, "ThreadPoolExecutor", SequentialExecutor)
+    declared, _, _ = _fixture(tmp_path)
+    envelope = json.loads(_fake_envelope())
+    envelope["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = (
+        start + datetime_module.timedelta(seconds=5)).isoformat()
+
+    def respond(n, env):
+        if n == 2:
+            clock[0] = 6.0  # first lane already parsed, second lane finishes after reset
+        return _FakeProc(0, json.dumps(envelope))
+
+    rec = _SpawnRecorder(respond)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    first = AAF.prepare_usage_payload(declared)
+    assert first["windows"][0]["reset_at"] is not None
+    assert len(rec.calls) == 2
+    assert AAF.prepare_usage_payload(declared) is not None
+    assert len(rec.calls) == 4
+
+
+def test_already_expired_vendor_windows_do_not_cause_respawn_loop(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    declared, _, _ = _fixture(tmp_path, lanes=(("lane-a",),))
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    envelope = json.loads(_fake_envelope())
+    for bucket in envelope["command"]["data"]["groups"][0]["buckets"]:
+        bucket["reset_time"] = "2000-01-01T00:00:00Z"
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(0, json.dumps(envelope)))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared)["windows"] == []
+    clock[0] += 1
+    assert AAF.prepare_usage_payload(declared)["windows"] == []
+    assert len(rec.calls) == 1
+    clock[0] += AAF.USAGE_CACHE_TTL_S
+    assert AAF.prepare_usage_payload(declared)["windows"] == []
+    assert len(rec.calls) == 2
+
+
+def test_reset_refetch_failure_remains_silent_and_retries(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    declared, _, _ = _fixture(tmp_path, lanes=(("lane-a",),))
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    envelope = json.loads(_fake_envelope())
+    envelope["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = (
+        datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat()
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(1) if n == 2 else _FakeProc(0, json.dumps(envelope)))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is not None
+    clock[0] += 11
+    assert AAF.prepare_usage_payload(declared) is None
+    assert AAF.prepare_usage_payload(declared) is not None
+    assert len(rec.calls) == 3
 
 
 def test_inline_percentage_uses_desktop_half_up_rounding():
@@ -279,10 +379,10 @@ def test_group_label_trims_models_suffix():
     assert AAF._short_group("Group A") == "Group A"                                         # no suffix untouched
 
 
-def test_reset_time_only_shown_when_exhausted_and_5h_hidden_when_7d_exhausted(tmp_path, monkeypatch):
+def test_primary_reset_preserved_and_5h_hidden_when_7d_exhausted(tmp_path, monkeypatch):
     declared, _homes, _cli = _fixture(tmp_path, lanes=(("lane-a",),))
     # Gemini 7d is exhausted (0.0) → 5h hidden and 7d keeps reset_at.
-    # Claude and GPT 7d has quota left (0.5) → single merged row with 5h inline, reset_at omitted.
+    # Claude and GPT 7d has quota left (0.5) → single merged row with 5h inline and primary reset_at retained.
     # Group C has tighter 5h (12% left vs 7d 60% left) → 5h becomes bottleneck at end.
     envelope = json.dumps({
         "status": "SUCCESS",
@@ -323,18 +423,10 @@ def test_reset_time_only_shown_when_exhausted_and_5h_hidden_when_7d_exhausted(tm
     AAF.clear_usage_cache()
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
-    from datetime import datetime
-    def expected_time(value):
-        local = AAF._parse_reset(value).astimezone()
-        today = datetime.now().astimezone().date()
-        fmt = "%H:%M" if local.date() == today else ("%m/%d %H:%M" if local.year == today.year else "%Y-%m-%d %H:%M")
-        return local.strftime(fmt) + " " + (local.tzname() or local.strftime("UTC%z"))
-    other_5h = expected_time("2099-12-20T09:36:00Z")
-    other_7d = expected_time("2099-12-24T02:12:56Z")
     assert [w["label"] for w in prepared["windows"]] == [
         "lane-a (Gemini) 7d",
-        f"lane-a (Claude and GPT) 5h 100% resets {other_5h} / 7d",
-        f"lane-a (Group C) 7d 60% resets {other_7d} / 5h",
+        "lane-a (Claude and GPT) 5h 100% / 7d",
+        "lane-a (Group C) 7d 60% / 5h",
     ]
     assert prepared["windows"][0]["used_percent"] == 100.0
     assert prepared["windows"][0]["reset_at"] is not None
@@ -352,33 +444,6 @@ def test_reset_time_only_shown_when_exhausted_and_5h_hidden_when_7d_exhausted(tm
         "window": "weekly", "remaining_fraction": 0.005, "reset_time": "2099-12-20T02:12:56Z",
     })
     assert one_pct is not None and one_pct["reset_at"] is not None
-
-
-def test_inline_reset_compact_same_day_and_explicit_other_year():
-    from datetime import datetime
-
-    now = datetime.now().astimezone()
-    other_year = now.replace(year=now.year + 1, day=1)
-    zone = now.tzname() or now.strftime("UTC%z")
-    assert AAF._format_inline_reset(now) == now.strftime("%H:%M") + " " + zone
-    assert AAF._format_inline_reset(other_year) == other_year.strftime("%Y-%m-%d %H:%M") + " " + zone
-
-
-def test_inline_reset_identifies_gateway_timezone(monkeypatch):
-    import time
-    from datetime import datetime, timezone
-    from unittest.mock import patch
-
-    if not hasattr(time, "tzset"):
-        return
-    try:
-        with patch.dict(os.environ, {"TZ": "Asia/Seoul"}):
-            time.tzset()
-            text = AAF._format_inline_reset(datetime(2099, 12, 20, 14, 20, tzinfo=timezone.utc))
-            assert "23:20 KST" in text
-            assert "+0900" not in text
-    finally:
-        time.tzset()
 
 
 def test_partial_failure_renders_successful_lanes_only(tmp_path, monkeypatch):
@@ -552,7 +617,11 @@ def test_lane_env_replica_pins(tmp_path, monkeypatch):
 
 
 def test_ttl_cache_serves_without_respawning(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
     declared, _homes, _cli = _fixture(tmp_path)
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     rec = _SpawnRecorder(_default_responder)
     monkeypatch.setattr(AAF, "_spawn_usage", rec)
     AAF.clear_usage_cache()
@@ -562,15 +631,9 @@ def test_ttl_cache_serves_without_respawning(tmp_path, monkeypatch):
     third = AAF.prepare_usage_payload(declared)     # …and none while the TTL window holds
     assert len(rec.calls) == 2
     assert first is not None and second is not None and third is not None
-    # expiry semantics: the window is fixed at STORE time, so re-window short before respawning
-    monkeypatch.setattr(AAF, "USAGE_CACHE_TTL_S", 0.05)
-    import time as _time
-    AAF.clear_usage_cache()
+    clock[0] += AAF.USAGE_CACHE_TTL_S               # fixed at store time
     AAF.prepare_usage_payload(declared)
     assert len(rec.calls) == 4
-    _time.sleep(0.12)                               # short window elapses → next read re-spawns
-    AAF.prepare_usage_payload(declared)
-    assert len(rec.calls) == 6
 
 
 def test_lane_tag_sanitization_and_dedupe():

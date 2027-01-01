@@ -439,22 +439,6 @@ def _lane_windows(tag: str | None, group_name: str, bucket: Mapping[str, Any]) -
     }
 
 
-def _format_inline_reset(reset):
-    """Render the gateway-local clock, retaining a date when it is not today."""
-    from datetime import datetime
-
-    local = reset.astimezone()
-    today = datetime.now().astimezone().date()
-    if local.date() == today:
-        fmt = "%H:%M"
-    elif local.year == today.year:
-        fmt = "%m/%d %H:%M"
-    else:
-        fmt = "%Y-%m-%d %H:%M"
-    zone = local.tzname() or local.strftime("UTC%z")
-    return f"{local.strftime(fmt)} {zone}"
-
-
 def _merge_group_window(
     tag: str | None, group_name: str, buckets: list[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
@@ -493,10 +477,7 @@ def _merge_group_window(
         if i == primary_idx:
             continue
         remaining = max(0, min(100, math.floor(100.0 - w["used_percent"] + 0.5)))
-        reset = w["reset_at"]
-        # Inline times identify the gateway zone; the desktop may use another zone.
-        when = f" resets {_format_inline_reset(reset)}" if reset else ""
-        other_parts.append(f"{display} {remaining}%{when}")
+        other_parts.append(f"{display} {remaining}%")
     window_expr = " / ".join([*other_parts, primary_display])
     prefix = _group_prefix(tag, group_name)
     merged = dict(primary_window)
@@ -637,6 +618,11 @@ def prepare_usage_payload(
     if cached is not None and cached[0] > now:
         return _refresh_cached_windows(cached[1], multi)
 
+    from datetime import datetime, timezone
+
+    # Sample monotonic first so conversion of wall-clock resets is conservative.
+    fetch_mono = time.monotonic()
+    fetch_at = datetime.now(timezone.utc)
     deadline = now + USAGE_BUDGET_S
     seen_tags: set[str] = set()
     rows_inputs = lanes
@@ -680,7 +666,23 @@ def prepare_usage_payload(
             _CACHE.pop(stale_key, None)
         while len(_CACHE) >= _CACHE_CAP:
             _CACHE.pop(next(iter(_CACHE)), None)
-    _CACHE[cache_key] = (time.monotonic() + USAGE_CACHE_TTL_S, dict(prepared))
+    # Only resets still in the future at fetch time shorten the TTL. Vendors can
+    # return already-expired buckets; treating those as new expirations would
+    # respawn on every read. Include hidden siblings and otherwise empty groups.
+    stored_mono = time.monotonic()
+    expiry = stored_mono + USAGE_CACHE_TTL_S
+    for row in ok:
+        for group in (row["data"] or {}).get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            for bucket in group.get("buckets") or []:
+                if not isinstance(bucket, dict):
+                    continue
+                window = _lane_windows(None, "", bucket)
+                reset = window["reset_at"] if window else None
+                if reset is not None and reset > fetch_at:
+                    expiry = min(expiry, fetch_mono + (reset - fetch_at).total_seconds())
+    _CACHE[cache_key] = (expiry, dict(prepared))
     return dict(prepared)
 
 

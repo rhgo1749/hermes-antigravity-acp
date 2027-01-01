@@ -1404,12 +1404,7 @@ def test_account_usage_seam_multi_group_labels_distinct(monkeypatch, tmp_path):
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
     # window tokens first; trailing " Models" trimmed from the group segment only
-    from datetime import datetime
-    local_reset = mod._parse_reset("2099-12-14T14:09:59Z").astimezone()
-    today = datetime.now().astimezone().date()
-    fmt = "%H:%M" if local_reset.date() == today else ("%m/%d %H:%M" if local_reset.year == today.year else "%Y-%m-%d %H:%M")
-    reset_5h = local_reset.strftime(fmt) + " " + (local_reset.tzname() or local_reset.strftime("UTC%z"))
-    assert labels == [f"lane-a (Group A) 5h 75% resets {reset_5h} / 7d",
-                      f"lane-a (Claude and GPT) 5h 75% resets {reset_5h} / 7d"]
+    assert labels == ["lane-a (Group A) 5h 75% / 7d",
+                      "lane-a (Claude and GPT) 5h 75% / 7d"]
     assert len(set(labels)) == 2
     assert prepared["details"] == ()                # boilerplate description never rides along
