@@ -4,6 +4,33 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## v0.13.17 — 2027-01-02
+
+- **#328:** Neutralize whitespace-delimited built-in and server-advertised
+  slash commands in ACP prompt text for both Parked and Replay, preventing
+  unintended command expansion in user text, replayed history, and tool output.
+- **#317:** On macOS, force file token storage for isolated unified CLI homes
+  and mux lanes; allow `AGY_CLI_AUTO_COMPACT_OVERRIDE` through managed spawns.
+- **#318:** Log routine declared MCP bridge lifecycle frames at DEBUG instead
+  of WARNING while retaining warnings and permission enforcement for unsafe
+  or unverified tool activity.
+- **#322:** Reap idle warm Parked children periodically in the background,
+  respecting the existing idle TTL and protecting active or handed-off turns.
+- **#323:** Split oversized cold-replay units into priming prompts and apply
+  tiered slimming to older tool content to preserve more conversation history.
+- **#326:** Reconcile verified Core history rewrites with warm sessions and
+  durable `disk_resume` hashes; unverified edits still fail closed and legacy
+  checkpoints retain exact-prefix matching.
+- **#324:** Group model-picker quota windows by model group, show the limiting
+  window, and refresh cached windows at reset.
+- **#316:** Add opt-in `warm_tool_text_prompt` (default `false`) to deliver
+  large MCP tool text through warm follow-up prompts, with cold-replay fallback.
+- **#321:** Add opt-in `warm_tool_image_prompt` (default `false`) for native
+  image delivery on image-capable warm sessions, with cold-replay fallback.
+- **#327:** Add opt-in `standby_warm` (default `false`), a single pre-warmed
+  child for matching keyed conversations; it honors the idle limits and adds
+  approximately 300–400 MB of idle RSS when enabled.
+
 ## v0.13.16 — 2026-12-31
 
 - **#310:** `disk_resume` checkpoints now preserve a deterministic
