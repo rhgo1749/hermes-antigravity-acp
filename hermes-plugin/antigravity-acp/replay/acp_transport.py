@@ -42,6 +42,7 @@ from ..hermes_compat import (
     windows_hide_flags,
 )
 from ..native_limit_state import native_limit_registry
+from ..parked.session import extract_available_command_names, neutralize_slash_commands
 from ..parked.usage_contract import nonnegative_usage_number, usage_update_valid
 from ..parked.vendor_digest import (
     VENDOR_CONNECTION_PREFIX as _VENDOR_CONNECTION_PREFIX,  # noqa: F401 — re-exported by the root client seam (:132)
@@ -2700,13 +2701,17 @@ def run_prompt_once(
                 effective_model=effective_model,
             )
         try:
+            wire_prompt_text = neutralize_slash_commands(
+                prompt_text,
+                activity_stats.get("available_slash_commands"),
+            )
             prompt_result = request(
                 "session/prompt",
                 {
                     "sessionId": session_id,
                     "prompt": [
                         *image_blocks,
-                        {"type": "text", "text": prompt_text},
+                        {"type": "text", "text": wire_prompt_text},
                     ],
                 },
                 text_parts=text_parts,
@@ -2818,6 +2823,12 @@ def handle_server_message(
                 update_kind = "unknown"
             kinds = activity_stats.setdefault("update_kinds", {})
             kinds[update_kind] = int(kinds.get(update_kind) or 0) + 1
+            cmd_names = extract_available_command_names(update)
+            if cmd_names:
+                existing = activity_stats.setdefault("available_slash_commands", [])
+                for name in sorted(cmd_names):
+                    if name not in existing:
+                        existing.append(name)
         capture_usage_delta_fn(update, activity_stats)
         _capture_turn_usage(update, activity_stats)
         _capture_context_occupancy(update, activity_stats)

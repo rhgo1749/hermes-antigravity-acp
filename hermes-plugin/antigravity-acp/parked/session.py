@@ -4,9 +4,12 @@ tools disabled, model selection, prompt with stopReason mapping, cancel."""
 from __future__ import annotations
 
 import collections
+import functools
 import logging
 import queue
+import re
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +52,82 @@ STOP_REASON_FINISH = {
     "cancelled": "cancelled",
 }
 
+# Issue #325: agy acp has no --disable-slash-commands flag (only print mode does),
+# and expands whitespace-delimited /<command> tokens anywhere in session/prompt text
+# blocks — including replayed history, tool output, and fenced code blocks.
+# Measured on agy 1.6.4: inserting U+200B after '/' blocks server expansion while
+# preserving model comprehension and leaving URLs, paths, inline code, and
+# punctuation-bounded tokens untouched.
+BUILTIN_SLASH_COMMANDS: frozenset[str] = frozenset({
+    "goal",
+    "compact",
+    "schedule",
+    "browser",
+    "plan",
+    "grill-me",
+    "teamwork",
+    "learn",
+    "boost",
+    "agy-customizations",
+    "antigravity-guide",
+    "run-workflow",
+    "swarm",
+    "usage",
+})
+_SLASH_NEUTRALIZER = "\u200b"
+
+
+@functools.lru_cache(maxsize=32)
+def _compiled_slash_pattern(commands: frozenset[str]) -> re.Pattern[str]:
+    ordered = sorted(commands, key=lambda name: (-len(name), name))
+    alternation = "|".join(re.escape(name) for name in ordered)
+    return re.compile(rf"(?<![^\s])/({alternation})(?=\s|$)")
+
+
+def extract_available_command_names(update: Any) -> frozenset[str]:
+    """Return slash-command names from an ACP ``available_commands_update`` payload."""
+    if not isinstance(update, dict) or update.get("sessionUpdate") != "available_commands_update":
+        return frozenset()
+    raw = update.get("availableCommands")
+    if not isinstance(raw, list):
+        return frozenset()
+    names: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip().lstrip("/")
+        if name:
+            names.add(name)
+    return frozenset(names)
+
+
+def neutralize_slash_commands(text: str, commands: Iterable[str] | None = None) -> str:
+    """Defang whitespace-delimited ACP slash commands so quoted text cannot trigger workflows."""
+    if not isinstance(text, str) or "/" not in text:
+        return text
+    active: frozenset[str] = BUILTIN_SLASH_COMMANDS
+    if commands:
+        extras = {str(name).strip().lstrip("/") for name in commands if str(name or "").strip()}
+        if extras and not extras.issubset(active):
+            active = active | frozenset(extras)
+    return _compiled_slash_pattern(active).sub(rf"/{_SLASH_NEUTRALIZER}\1", text)
+
+
+def neutralize_prompt_blocks(
+    blocks: list[dict[str, Any]],
+    commands: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return prompt blocks with text payloads neutralized without mutating caller dicts."""
+    out: list[dict[str, Any]] = []
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+            text = block["text"]
+            safe = neutralize_slash_commands(text, commands)
+            out.append({**block, "text": safe} if safe != text else block)
+        else:
+            out.append(block)
+    return out
+
 
 @dataclass(frozen=True)
 class PromptResult:
@@ -73,6 +152,7 @@ class AcpSession:
         self._usage_model = ""
         self._usage_step_seq = 0
         self._pending_usage: collections.deque[tuple[dict[str, Any], str, str, str, int]] = collections.deque()
+        self._slash_commands: set[str] = set()
         self.effective_model = ""
         # Issue #180: the session/new model surface (models + configOptions), cached so a
         # mid-session switch resolves against the same ids the server authored at creation.
@@ -121,12 +201,24 @@ class AcpSession:
             self._pending_usage.clear()
             return self._usage_step_seq, drained
 
+    def record_available_commands(self, update: dict[str, Any]) -> None:
+        names = extract_available_command_names(update)
+        if not names:
+            return
+        with self._usage_lock:
+            self._slash_commands.update(names)
+
+    def active_slash_commands(self) -> frozenset[str]:
+        with self._usage_lock:
+            return frozenset(self._slash_commands)
+
     def prompt(self, blocks: str | list[dict[str, Any]], timeout: float | None = None) -> PromptResult:
         if isinstance(blocks, str):
             blocks = [{"type": "text", "text": blocks}]
         if not self.conn.supports_images and any(b.get("type") == "image" for b in blocks):
             logger.warning("acp-mcp: agent did not declare image prompts; images dropped from this prompt")
             blocks = [b for b in blocks if b.get("type") != "image"]
+        wire_blocks = neutralize_prompt_blocks(blocks, self.active_slash_commands())
 
         def end_prompt() -> None:
             self.prompt_active = False
@@ -135,7 +227,7 @@ class AcpSession:
         try:
             result = self.conn.request(
                 "session/prompt",
-                {"sessionId": self.session_id, "prompt": blocks},
+                {"sessionId": self.session_id, "prompt": wire_blocks},
                 timeout=timeout,
                 on_response=end_prompt,
             )
@@ -195,6 +287,8 @@ def new_session(
 
     def on_update(update: dict[str, Any]) -> None:
         gate.observe_update(update)
+        if update.get("sessionUpdate") == "available_commands_update":
+            session.record_available_commands(update)
         if update.get("sessionUpdate") == "usage_update":
             session.record_usage_update(update)
             return
@@ -261,6 +355,8 @@ def resume_session(
 
     def on_update(update: dict[str, Any]) -> None:
         gate.observe_update(update)
+        if update.get("sessionUpdate") == "available_commands_update":
+            session.record_available_commands(update)
         if update.get("sessionUpdate") == "usage_update":
             session.record_usage_update(update)
             return
