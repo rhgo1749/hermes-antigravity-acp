@@ -23,140 +23,141 @@ requires_env: []
 python_dependencies: []
 # Optional operator settings exposed in Settings > Plugins and `hermes plugins config`.
 # Non-empty HERMES_ANTIGRAVITY_ACP_* environment variables keep precedence over these entries.
+# Full reference and env-var override matrix: docs/configuration.md.
 config_schema:
   thinking_level:
     type: str
     default: "auto"
     choices: ["auto", "low", "medium", "high", "xhigh"]
     label: "Thinking level"
-    description: "Reasoning level for Antigravity ACP (auto uses each request reasoning effort or server default; xhigh maps to high on Replay). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL or HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL."
+    description: "Reasoning level for ACP turns (auto follows request effort or server default; xhigh maps to high on Replay)."
   collapse_effort_models:
     type: bool
     default: true
     label: "Parked: collapse effort model variants"
-    description: "List -low/-medium/-high/-xhigh sibling models as one base model and pick the sibling from the request reasoning effort or thinking level (Parked-MCP only; on by default). Note: changing reasoning effort mid-conversation keeps the same picker model ID (so Hermes' model-switch context warning will not trigger), and Parked-MCP re-selects on the live ACP session — the server records the selection and rebuilds its agent at the start of the next turn with the persisted trajectory, so no history replay; a fresh session with a full replay happens only when the tool list changes or the switch RPC fails. Multi-account mux compatibility: the multiplexer matches a collapsed base id against each lane's cached effort-sibling group (2+ variants), preserving ACP_MUX_MODEL pre-filtering, affinity pinning, and lru and quota-aware routing. Opt out (keep the sibling rows) by setting this setting to false or HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS to 0/false/off — an explicit opt-out is never overridden; =1 forces collapsing on."
+    description: "Group -low/-medium/-high/-xhigh sibling models under one base picker entry (Parked-MCP only). Turn off to keep each effort variant separate."
   max_idle_warm:
     type: int
     default: 4
     label: "Parked idle warm child limit"
-    description: "Maximum idle Parked-MCP conversations retaining a warm server child process (0 disables idle retention). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM."
+    description: "Max idle Parked-MCP conversations retaining a warm server child (0 disables retention)."
   idle_ttl_seconds:
     type: float
     default: 1800.0
     label: "Parked idle TTL (seconds)"
-    description: "Seconds an idle Parked-MCP warm child is kept before reaping (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS."
+    description: "Seconds to keep an idle Parked-MCP warm child before reaping (minimum 0)."
   parked_disk_resume:
     type: bool
     default: true
     label: "Parked: disk-backed session resume"
-    description: "Persist idle Parked-MCP resume checkpoints (0600 JSON, hashed keys/fingerprints plus raw native session_id, zero prompt/reply text) under <hermes_home>/cache/antigravity-acp-parked-sessions.json so idle conversations resume via session/resume after restarts or idle reaping. Opt out via false or HERMES_ANTIGRAVITY_ACP_PARKED_DISK_RESUME=0."
+    description: "Save 0600 resume checkpoints (hashed keys and native session ID, no prompt text) so idle Parked-MCP threads resume after restarts."
   parked_resume_ttl_seconds:
     type: float
     default: 604800.0
     label: "Parked disk-resume TTL (seconds)"
-    description: "Retention TTL in seconds for persisted Parked-MCP disk-resume checkpoints (default 7 days; 0 disables disk resume). Overridden by HERMES_ANTIGRAVITY_ACP_PARKED_RESUME_TTL_SECONDS."
+    description: "Seconds to retain Parked-MCP disk-resume checkpoints (default 7 days; 0 disables disk resume)."
   max_sessions_per_conn:
     type: int
     default: 3
     label: "Parked sessions per child"
-    description: "Maximum ACP sessions opened on one Parked-MCP child process before recycling it (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN."
+    description: "Max ACP sessions opened on one Parked-MCP child process before recycling (minimum 1)."
   step_deadline_seconds:
     type: float
     default: 300.0
     label: "Parked step deadline (seconds)"
-    description: "Seconds without ACP activity before a Parked-MCP model step times out (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS."
+    description: "Seconds of ACP inactivity before a Parked-MCP model step times out (minimum 1)."
   collect_window_seconds:
     type: float
     default: 0.05
     label: "Parked tool-call collect window (seconds)"
-    description: "Seconds to gather near-simultaneous Parked-MCP tools/call requests into one tool_calls turn (clamped 0.0 to 5.0). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS."
+    description: "Seconds to batch near-simultaneous Parked-MCP tool calls into one turn (0.0 to 5.0)."
   detach_long_calls:
     type: bool
     default: false
     label: "Parked: detach long-running tool calls"
-    description: "Opt-in (default off): when a handed Parked-MCP tool call outlives the 170s parked deadline, cancel only the native ACP prompt and keep the warm session/connection alive so the completed result is delivered via a warm follow-up session/prompt instead of retiring and cold-replaying. Fails closed back to retire + cold replay if cancel does not settle or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS=1."
+    description: "Opt-in (default off): cancel only the native prompt after 170s on a Parked-MCP tool call and deliver the result via warm follow-up. Falls back to cold replay if cancel fails."
   warm_tool_text_prompt:
     type: bool
     default: false
     label: "Parked: warm follow-up for >10 KB tool text"
-    description: "Opt-in (default off): when a Parked-MCP text tool result exceeds 10,000 UTF-8 bytes (above the unified CLI's 10,240-byte MCP truncation cap), answer the MCP call with a compact stub, wait for any sequential sibling tool calls to settle, then deliver the full fenced text via a warm follow-up session/prompt on the same session. Fails closed back to retire + cold replay if cancel does not settle or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_TEXT_PROMPT=1."
+    description: "Opt-in (default off): deliver Parked-MCP text tool results over 10,000 bytes via warm follow-up on the same session. Falls back to cold replay if cancel fails."
   warm_tool_image_prompt:
     type: bool
     default: false
     label: "Parked: warm follow-up for tool images"
-    description: "Opt-in (default off): when a Parked-MCP tool result (or /steer message during resume_held) carries inline images on an image-capable connection, answer the MCP call with a compact stub, wait for any sequential sibling tool calls to settle, then deliver the native ACP image blocks via a warm follow-up session/prompt on the same session instead of cold-replaying (#305). Fails closed back to cold replay if promptCapabilities.image is absent, cancel does not settle, or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_IMAGE_PROMPT=1."
+    description: "Opt-in (default off): deliver Parked-MCP tool and /steer images via warm follow-up on image-capable sessions. Falls back to cold replay if unsupported or cancel fails."
   standby_warm:
     type: bool
     default: false
     label: "Parked: pre-warm one standby child"
-    description: "Opt-in (default off): keep one background standby ACP child pre-warmed (spawn + initialize + session/new) for the active (model, thinking, tools_fp, scope) tuple to hide ~2s cold-start latency on new keyed conversations. Reuses idle_ttl_seconds and honors max_idle_warm (disabled when max_idle_warm=0); zero-tool and stateless/auxiliary calls are excluded. Disclosure: when enabled, keeps 1 extra idle ACP subprocess resident (~300-400 MB RSS) until claimed, mismatched, expired, or closed. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_STANDBY_WARM=1." 
+    description: "Opt-in (default off): pre-warm one idle Parked-MCP child for matching new keyed conversations; honors idle_ttl_seconds and max_idle_warm. Keeps one extra idle child process tree resident (~525 MiB RSS measured)."
   initialize_timeout_seconds:
     type: float
     default: 60.0
     label: "Parked initialize timeout (seconds)"
-    description: "Seconds allowed for the Parked-MCP ACP child initialize handshake (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_INITIALIZE_TIMEOUT_SECONDS."
+    description: "Seconds allowed for the Parked-MCP child initialize handshake (minimum 1)."
   discovery_ttl_seconds:
     type: float
     default: 600.0
     label: "Parked model cache TTL (seconds)"
-    description: "Seconds live Parked-MCP model discovery results remain cached (0 to 86400). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS."
+    description: "Seconds to cache live Parked-MCP model discovery results (0 to 86400)."
   max_failovers:
     type: int
     default: 1
     label: "Parked in-turn quota failovers"
-    description: "Bounded in-turn quota failovers per Parked-MCP turn (clamped 0 to 2). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS."
+    description: "Max in-turn quota failovers per Parked-MCP turn (0 to 2)."
   warm_max_total:
     type: int
     default: 6
     label: "Replay warm pool total cap"
-    description: "Process-wide maximum idle Replay server children kept in the warm pool (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL."
+    description: "Process-wide max idle Replay server children in the warm pool (minimum 0)."
   warm_max_per_key:
     type: int
     default: 2
     label: "Replay warm pool per-key cap"
-    description: "Maximum idle Replay server children cached per conversation affinity key (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY."
+    description: "Max idle Replay server children cached per conversation key (minimum 0)."
   warm_ttl_seconds:
     type: float
     default: 30.0
     label: "Replay warm pool TTL (seconds)"
-    description: "Seconds an idle Replay warm-pool child stays parked before reaping (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS."
+    description: "Seconds an idle Replay warm-pool child stays parked before reaping (minimum 0)."
   rate_limit_retries:
     type: int
     default: 2
     label: "Replay rate-limit retries"
-    description: "Bounded failover retries on Replay rate-limit failures (clamped 0 to 8). Overridden by HERMES_ANTIGRAVITY_ACP_RATE_LIMIT_RETRIES."
+    description: "Max failover retries on Replay rate-limit failures (0 to 8)."
   probe_timeout_seconds:
     type: float
     default: 60.0
     label: "Login probe timeout (seconds)"
-    description: "Seconds allowed for the Replay profile login state probe (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_PROBE_TIMEOUT_SECONDS."
+    description: "Seconds allowed for the Replay login state probe (must be positive)."
   discovery_timeout_seconds:
     type: float
     default: 60.0
     label: "Replay model discovery timeout (seconds)"
-    description: "Seconds allowed for Replay live model surface discovery (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_DISCOVERY_TIMEOUT_SECONDS."
+    description: "Seconds allowed for Replay live model discovery (must be positive)."
   state_ttl_seconds:
     type: int
     default: 86400
     label: "Conversation state TTL (seconds)"
-    description: "Retention TTL in seconds for persisted Replay conversation state entries (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS."
+    description: "Seconds to retain persisted Replay conversation state entries (must be positive)."
   state_max_entries:
     type: int
     default: 512
     label: "Conversation state max entries"
-    description: "Maximum number of Replay conversation state entries kept on disk (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES."
+    description: "Max Replay conversation state entries kept on disk (must be positive)."
   limit_ttl_seconds:
     type: int
     default: 604800
     label: "Native limit cache TTL (seconds)"
-    description: "Retention TTL in seconds for learned per-model native session token limits (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS."
+    description: "Seconds to retain learned per-model native session token limits (must be positive)."
   trace:
     type: bool
     default: false
     label: "Enable stage trace logging"
-    description: "Write privacy-safe ACP lifecycle stage trace events to acp-stage-trace.jsonl. Overridden by HERMES_ANTIGRAVITY_ACP_TRACE=1."
+    description: "Write privacy-safe ACP lifecycle stage trace events to acp-stage-trace.jsonl (default off)."
   trace_silence_seconds:
     type: float
     default: 60.0
     label: "Trace silence heartbeat (seconds)"
-    description: "Seconds of silence between stage-trace heartbeat events when tracing is enabled (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS."
+    description: "Seconds between stage-trace heartbeat events while tracing is enabled (must be positive)."
